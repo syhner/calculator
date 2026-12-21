@@ -1,0 +1,184 @@
+//! SH7305 Compare Match Timer (CMT) mapped at `0xA44A_0000..0xA44A_007F`.
+//!
+//! Six 32-bit up-counting channels (`CMT0..CMT5`, stride `0x10` starting at `+0x10`):
+//! - `+0x00`: `CMSTR` (16-bit): bit `n` starts/stops channel `n` (remains set after match)
+//! - Channel `n` base = `0x10 + n * 0x10` (e.g., `CMT5` = `0x60`):
+//!   - `+0x00`: `CMCSR` (16-bit): bit 15 = `CMF` (write 0 to clear), bit 14 = `OVF`,
+//!     bit 5 = `CMIE`, bits 2..0 = `CKS` (`4 = Pphi/8`, `5 = Pphi/32`, `6 = Pphi/128`, `7 = Pphi/512`)
+//!   - `+0x04`: `CMCNT` (32-bit up-counter)
+//!   - `+0x08`: `CMCOR` (32-bit compare match constant)
+//!
+//! Calibrated against physical fx-9860GII SH7305 silicon: `CMT5` with `CKS = 5`
+//! counts at `Pphi / 32` (`460.8 kHz`, measured 28,801 ticks / 62.5 ms) and keeps
+//! `CMSTR` bit 5 set after setting `CMF`.
+
+#[derive(Clone, Copy)]
+pub(crate) struct CmtChannel {
+    pub(crate) cmcsr: u16,
+    pub(crate) cmcnt: u32,
+    pub(crate) cmcor: u32,
+    pub(crate) prescale_acc: u32,
+}
+
+impl Default for CmtChannel {
+    fn default() -> Self {
+        Self {
+            cmcsr: 0,
+            cmcnt: 0,
+            cmcor: 0xFFFF_FFFF,
+            prescale_acc: 0,
+        }
+    }
+}
+
+impl CmtChannel {
+    fn divider(&self) -> u32 {
+        match self.cmcsr & 0x07 {
+            4 | 0 => 8,
+            5 | 1 => 32,
+            6 | 2 => 128,
+            _ => 512,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Cmt {
+    pub(crate) cmstr: u16,
+    pub(crate) channels: [CmtChannel; 6],
+}
+
+impl Cmt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn decode(addr: u32) -> Option<(usize, u32)> {
+        if !(0xA44A_0010..=0xA44A_006F).contains(&addr) {
+            return None;
+        }
+        let rel = addr - 0xA44A_0010;
+        let ch = (rel >> 4) as usize;
+        let reg = rel & 0x0F;
+        if ch < 6 { Some((ch, reg)) } else { None }
+    }
+
+    /// Advances all running CMT channels given `pphi_cycles`.
+    pub fn tick(&mut self, pphi_cycles: u32) {
+        if pphi_cycles == 0 || (self.cmstr & 0x3F) == 0 {
+            return;
+        }
+        for (i, ch) in self.channels.iter_mut().enumerate() {
+            if (self.cmstr & (1 << i)) == 0 {
+                continue;
+            }
+            let div = ch.divider();
+            ch.prescale_acc += pphi_cycles;
+            let ticks = ch.prescale_acc / div;
+            ch.prescale_acc %= div;
+            if ticks == 0 {
+                continue;
+            }
+
+            let target = ch.cmcor as u64;
+            let cur = ch.cmcnt as u64;
+            let next = cur + (ticks as u64);
+            if cur <= target && next >= target {
+                ch.cmcsr |= 0x8000; // CMF
+                let period = target + 1;
+                ch.cmcnt = if period == 0 {
+                    0
+                } else {
+                    ((next - target) % period) as u32
+                };
+            } else {
+                if next > 0xFFFF_FFFF {
+                    ch.cmcsr |= 0x4000; // OVF
+                }
+                ch.cmcnt = next as u32;
+            }
+        }
+    }
+
+    pub fn read16(&self, addr: u32) -> u16 {
+        if addr == 0xA44A_0000 {
+            return self.cmstr;
+        }
+        let Some((ch, reg)) = Self::decode(addr) else {
+            return 0;
+        };
+        match reg {
+            0x00 => self.channels[ch].cmcsr,
+            _ => 0,
+        }
+    }
+
+    pub fn write16(&mut self, addr: u32, value: u16) {
+        if addr == 0xA44A_0000 {
+            self.cmstr = value & 0x003F;
+            return;
+        }
+        let Some((ch, reg)) = Self::decode(addr) else {
+            return;
+        };
+        if reg == 0x00 {
+            // CMF (bit 15) and OVF (bit 14) are write-0-to-clear flags
+            let flags = self.channels[ch].cmcsr & (value & 0xC000);
+            self.channels[ch].cmcsr = flags | (value & 0x03FF);
+        }
+    }
+
+    pub fn read32(&self, addr: u32) -> u32 {
+        let Some((ch, reg)) = Self::decode(addr) else {
+            return 0;
+        };
+        match reg {
+            0x04 => self.channels[ch].cmcnt,
+            0x08 => self.channels[ch].cmcor,
+            _ => 0,
+        }
+    }
+
+    pub fn write32(&mut self, addr: u32, value: u32) {
+        let Some((ch, reg)) = Self::decode(addr) else {
+            return;
+        };
+        match reg {
+            0x04 => self.channels[ch].cmcnt = value,
+            0x08 => self.channels[ch].cmcor = value,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmt5_counts_at_pphi_div_32_and_sets_cmf_keeping_str() {
+        let mut cmt = Cmt::new();
+        cmt.write16(0xA44A_0060, 0x0005); // CKS = 5 (Pphi/32)
+        cmt.write32(0xA44A_0064, 0); // CMCNT5 = 0
+        cmt.write32(0xA44A_0068, 50); // CMCOR5 = 50
+        cmt.write16(0xA44A_0000, 0x0020); // Start CMT5
+
+        // 49 ticks -> 49 * 32 = 1568 Pphi cycles (no match yet)
+        cmt.tick(49 * 32);
+        assert_eq!(cmt.read32(0xA44A_0064), 49);
+        assert_eq!(cmt.read16(0xA44A_0060) & 0x8000, 0);
+
+        // 1 more tick -> matches CMCOR5 = 50, sets CMF, keeps STR5 set
+        cmt.tick(32);
+        assert_eq!(cmt.read16(0xA44A_0060), 0x8005);
+        assert_eq!(cmt.read16(0xA44A_0000), 0x0020);
+
+        // Write-0 clears CMF
+        cmt.write16(0xA44A_0060, 0x0005);
+        assert_eq!(cmt.read16(0xA44A_0060), 0x0005);
+    }
+}

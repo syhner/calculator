@@ -381,9 +381,16 @@ fn real_rom_addins_over_mmu() {
         assert_healthy(&m, &format!("exit {name}"));
     }
 
-    // Power off (SHIFT + AC/ON) and wake back up (AC/ON)
+    // Power off (SHIFT + AC/ON) and wake back up (AC/ON);
+    // real CMT5 holds the "CASIO" shutdown splash briefly before powering down the LCD.
     tap_key(&mut m, KEY_SHIFT, 4);
     tap_key(&mut m, KEY_AC, 20);
+    for _ in 0..120 {
+        if !m.bus.lcd.is_on() && m.cpu.sleeping {
+            break;
+        }
+        run_frames(&mut m, 1);
+    }
     assert_healthy(&m, "power off");
     assert!(!m.bus.lcd.is_on(), "LCD should turn off after SHIFT+AC/ON");
     tap_key(&mut m, KEY_AC, 25);
@@ -433,6 +440,12 @@ fn real_rom_factory_diagnostic_rom_and_flash_selftest() {
     // Power off (SHIFT + AC/ON), then wake with OPTN + EXP + AC/ON to enter Factory Diagnostic Mode
     tap_key(&mut m, KEY_SHIFT, 4);
     tap_key(&mut m, KEY_AC, 20);
+    for _ in 0..120 {
+        if !m.bus.lcd.is_on() && m.cpu.sleeping {
+            break;
+        }
+        run_frames(&mut m, 1);
+    }
     assert!(!m.bus.lcd.is_on(), "LCD should turn off after SHIFT+AC/ON");
 
     m.set_key(KEY_OPTN.0, KEY_OPTN.1, true);

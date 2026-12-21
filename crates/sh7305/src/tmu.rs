@@ -27,17 +27,16 @@ impl Channel {
         }
     }
 
-    /// Prescaler divider in peripheral clock ticks (Pphi/4, /16, /64, /256, /1024, or RTC 32.768 kHz).
-    fn divider(&self, pphi_hz: u32) -> u32 {
+    /// Prescaler divider in peripheral clock ticks (Pphi/4, /16, /64, /256, /1024).
+    /// Verified on real SH7305 silicon: `TPSC >= 5` does not tick (external/unclocked).
+    fn divider(&self) -> Option<u32> {
         match self.tcr & 0x07 {
-            0 => 4,
-            1 => 16,
-            2 => 64,
-            3 => 256,
-            4 => 1024,
-            // RTC_CLK (32.768 kHz) relative to live Pphi
-            5 => (pphi_hz / 32_768).max(1),
-            _ => 4,
+            0 => Some(4),
+            1 => Some(16),
+            2 => Some(64),
+            3 => Some(256),
+            4 => Some(1024),
+            _ => None,
         }
     }
 
@@ -76,11 +75,12 @@ impl Tmu {
 
     /// Advances active timers by `pphi_cycles`. Returns a bitmask (bits 0..2) of
     /// channels that currently have an enabled underflow interrupt pending.
-    pub fn tick(&mut self, pphi_cycles: u32, pphi_hz: u32) -> u8 {
+    pub fn tick(&mut self, pphi_cycles: u32, _pphi_hz: u32) -> u8 {
         let mut irq_mask = 0u8;
         for (i, ch) in self.channels.iter_mut().enumerate() {
-            if (self.tstr & (1 << i)) != 0 {
-                let div = ch.divider(pphi_hz);
+            if (self.tstr & (1 << i)) != 0
+                && let Some(div) = ch.divider()
+            {
                 ch.prescale_acc += pphi_cycles;
                 let ticks = ch.prescale_acc / div;
                 ch.prescale_acc %= div;

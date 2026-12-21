@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::bcd::Bcd;
+use crate::cmt::Cmt;
 use crate::cpg::Cpg;
 use crate::etmu::Etmu;
 use crate::intc::Intc;
@@ -145,6 +146,7 @@ pub struct Bus {
     pub keysc: Keysc,
     pub tmu: Tmu,
     pub etmu: Etmu,
+    pub cmt: Cmt,
     pub intc: Intc,
     pub rtc: Rtc,
     pub bcd: Bcd,
@@ -209,6 +211,7 @@ impl Bus {
             keysc: Keysc::new(),
             tmu: Tmu::new(),
             etmu: Etmu::new(),
+            cmt: Cmt::new(),
             intc: Intc::new(),
             rtc: Rtc::new(),
             bcd: Bcd::new(),
@@ -279,6 +282,7 @@ impl Bus {
         self.keysc.reset();
         self.tmu.reset();
         self.etmu.reset();
+        self.cmt.reset();
         self.intc.reset();
         self.rtc.reset();
         self.bcd.reset();
@@ -1023,7 +1027,7 @@ impl Bus {
     fn read16_mmio(&mut self, addr: u32) -> u16 {
         match addr {
             0xA449_0000..=0xA449_002F => self.tmu.read16(addr - 0xA449_0000),
-            0xA44A_0000..=0xA44A_007F => self.read16_cmt(addr),
+            0xA44A_0000..=0xA44A_007F => self.cmt.read16(addr),
             0xA44B_0000..=0xA44B_001F => self.keysc.read16(addr - 0xA44B_0000),
             0xA452_0000 => self.wdt_cnt as u16,
             0xA452_0004 => self.wdt_csr as u16,
@@ -1050,7 +1054,7 @@ impl Bus {
         match addr {
             0xA415_0000..=0xA415_0064 => self.cpg.read32(addr),
             0xA449_0000..=0xA449_002F => self.tmu.read32(addr - 0xA449_0000),
-            0xA44A_0000..=0xA44A_007F => self.mmio_fallback.get(&addr).copied().unwrap_or(0),
+            0xA44A_0000..=0xA44A_007F => self.cmt.read32(addr),
             0xA44D_0030..=0xA44D_00EF => self.etmu.read32(addr),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.read32(addr),
             0xA414_0000..=0xA414_00FF => self.intc.read32(addr),
@@ -1061,34 +1065,6 @@ impl Bus {
                 }
                 v
             }
-        }
-    }
-
-    /// SH7305 Compare Match Timer (`0xA44A_0000..0xA44A_007F`, used by Casio OS for CMT5 delays).
-    fn read16_cmt(&self, addr: u32) -> u16 {
-        let aligned = addr & !3;
-        let word = self.mmio_fallback.get(&aligned).copied().unwrap_or(0);
-        if (addr & 2) == 0 {
-            (word >> 16) as u16
-        } else {
-            word as u16
-        }
-    }
-
-    fn write16_cmt(&mut self, addr: u32, value: u16) {
-        let mut v = value;
-        // Writing STR5 (bit 5) to CMSTR (0xA44A_0000) completes compare match -> set CMF (bit 15) in CMCSR5 (0xA44A_0060)
-        if addr == 0xA44A_0000 && (v & 0x0020) != 0 {
-            v &= !0x0020;
-            let st = self.mmio_fallback.entry(0xA44A_0060).or_insert(0);
-            *st |= 0x8000 << 16;
-        }
-        let aligned = addr & !3;
-        let entry = self.mmio_fallback.entry(aligned).or_insert(0);
-        if (addr & 2) == 0 {
-            *entry = (*entry & 0x0000_FFFF) | ((v as u32) << 16);
-        } else {
-            *entry = (*entry & 0xFFFF_0000) | (v as u32);
         }
     }
 
@@ -1258,7 +1234,7 @@ impl Bus {
     fn write16_mmio(&mut self, addr: u32, value: u16) {
         match addr {
             0xA449_0000..=0xA449_002F => self.tmu.write16(addr - 0xA449_0000, value),
-            0xA44A_0000..=0xA44A_007F => self.write16_cmt(addr, value),
+            0xA44A_0000..=0xA44A_007F => self.cmt.write16(addr, value),
             0xA44B_0000..=0xA44B_001F => self.keysc.write16(addr - 0xA44B_0000, value),
             0xA452_0000 => {
                 // RWTCNT requires 0x5A password in upper byte
@@ -1303,9 +1279,7 @@ impl Bus {
                 self.cpg.write32(addr, value);
             }
             0xA449_0000..=0xA449_002F => self.tmu.write32(addr - 0xA449_0000, value),
-            0xA44A_0000..=0xA44A_007F => {
-                self.mmio_fallback.insert(addr, value);
-            }
+            0xA44A_0000..=0xA44A_007F => self.cmt.write32(addr, value),
             0xA44D_0030..=0xA44D_00EF => self.etmu.write32(addr, value),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.write32(addr, value),
             0xA414_0000..=0xA414_00FF => self.intc.write32(addr, value),
@@ -1696,10 +1670,14 @@ mod tests {
     #[test]
     fn cmt_and_adc_complete_with_healthy_battery() {
         let mut bus = Bus::new();
-        // CMT5 compare match completes and auto-clears STR5; unused 0xA44A_0004 reads 0
+        // CMT5 counts at Pphi/32 and sets CMF on compare match while keeping STR5 set
+        bus.write16(0xA44A_0060, 0x0005).unwrap();
+        bus.write32(0xA44A_0064, 0).unwrap();
+        bus.write32(0xA44A_0068, 10).unwrap();
         bus.write16(0xA44A_0000, 0x0020).unwrap();
-        assert_eq!(bus.read16(0xA44A_0000).unwrap(), 0x0000);
-        assert_ne!(bus.read16(0xA44A_0060).unwrap() & 0x8000, 0);
+        bus.cmt.tick(10 * 32);
+        assert_eq!(bus.read16(0xA44A_0000).unwrap(), 0x0020);
+        assert_eq!(bus.read16(0xA44A_0060).unwrap(), 0x8005);
         assert_eq!(bus.read16(0xA44A_0004).unwrap(), 0x0000);
 
         // ADC channel 1 (ADDRB at 0xA461_0082) converts while unused channel 0 (ADDRA) stays 0

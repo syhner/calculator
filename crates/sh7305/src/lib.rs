@@ -2,6 +2,7 @@
 
 pub mod bcd;
 pub mod bus;
+pub mod cmt;
 pub mod cpg;
 pub mod cpu;
 pub mod disasm;
@@ -122,6 +123,7 @@ impl Machine {
                     self.bus.intc.clear(intevt);
                 }
             }
+            self.bus.cmt.tick(pphi);
         }
 
         let etmu_irqs = self.bus.etmu.tick(cpu_cycles, cpu_hz);

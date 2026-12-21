@@ -840,10 +840,10 @@ impl Cpu {
                     let sum = (self.macl as i32 as i64) + prod;
                     if sum > i32::MAX as i64 {
                         self.macl = i32::MAX as u32;
-                        self.mach |= 1;
+                        self.mach = 1;
                     } else if sum < i32::MIN as i64 {
                         self.macl = i32::MIN as u32;
-                        self.mach |= 1;
+                        self.mach = 1;
                     } else {
                         self.macl = sum as i32 as u32;
                     }
@@ -1551,12 +1551,12 @@ mod tests {
         cpu.r[1] = 0x8800_0000;
         cpu.r[2] = 0x8800_0002;
         cpu.macl = 0x7FFF_0000; // near i32::MAX
-        cpu.mach = 0x0000_0000;
+        cpu.mach = 0x1234_5678;
         // 0058: sets; 412F: mac.w @r2+, @r1+
         load_ops(&mut bus, &[0x0058, 0x412F]);
 
         cpu.step(&mut bus); // SETS
-        cpu.step(&mut bus); // MAC.W (overflows i32::MAX -> clamps, sets MACH bit 0)
+        cpu.step(&mut bus); // MAC.W (overflows i32::MAX -> clamps, sets MACH = 1 per SH7305 silicon)
         assert_eq!(cpu.macl, i32::MAX as u32);
         assert_eq!(cpu.mach, 1);
     }

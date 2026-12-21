@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::Machine;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 struct Writer(Vec<u8>);
 
@@ -206,6 +206,15 @@ impl Machine {
             w.u32(ch.tcor);
             w.u32(ch.tcnt);
             w.u8(ch.tcr);
+        }
+
+        // CMT
+        w.u16(self.bus.cmt.cmstr);
+        for ch in &self.bus.cmt.channels {
+            w.u16(ch.cmcsr);
+            w.u32(ch.cmcnt);
+            w.u32(ch.cmcor);
+            w.u32(ch.prescale_acc);
         }
 
         // INTC
@@ -413,6 +422,15 @@ impl Machine {
             ch.tcor = r.u32()?;
             ch.tcnt = r.u32()?;
             ch.tcr = r.u8()?;
+        }
+
+        // CMT
+        next.bus.cmt.cmstr = r.u16()?;
+        for ch in &mut next.bus.cmt.channels {
+            ch.cmcsr = r.u16()?;
+            ch.cmcnt = r.u32()?;
+            ch.cmcor = r.u32()?;
+            ch.prescale_acc = r.u32()?;
         }
 
         // INTC

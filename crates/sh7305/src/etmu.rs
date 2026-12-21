@@ -85,7 +85,14 @@ impl Etmu {
             return 0;
         };
         match reg {
-            0x00 => self.channels[ch].tstr,
+            // Verified on real SH7305 silicon: TSTR reads 0x03 while running (bit 1 mirrors active state).
+            0x00 => {
+                if (self.channels[ch].tstr & 1) != 0 {
+                    0x03
+                } else {
+                    0x00
+                }
+            }
             0x0C => self.channels[ch].tcr,
             _ => 0,
         }
@@ -141,6 +148,7 @@ mod tests {
         etmu.write32(0xA44D_0098, 10);
         etmu.write8(0xA44D_009C, 0x01);
         etmu.write8(0xA44D_0090, 0x01);
+        assert_eq!(etmu.read8(0xA44D_0090), 0x03);
 
         // ~1 ms at 32.768 kHz (~32 ticks) -> underflows
         let irqs = etmu.tick(58_982, 58_982_400);

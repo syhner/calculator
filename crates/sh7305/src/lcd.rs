@@ -141,7 +141,7 @@ impl Lcd {
                 self.step_counter();
                 out
             }
-            sel if (sel as usize) < self.regs.len() => self.regs[sel as usize],
+            // Verified on real fx-9860GII PG2 silicon: control registers R0..R6/R8 are write-only (read 0).
             _ => 0,
         }
     }
@@ -263,6 +263,8 @@ mod tests {
         lcd.write_data(0x80 | 3);
         lcd.write_data(16);
         lcd.write_select(0x07);
+        // Control registers R0..R6/R8 are write-only (read back as 0x00 on real silicon)
+        lcd.write_select(0x01);
         assert_eq!(lcd.read_data(), 0x00);
     }
 }
