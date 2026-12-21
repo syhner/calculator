@@ -1,0 +1,8 @@
+[package]
+name = "sh7305"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room SH-4A (SH7305) hardware emulator core for monochrome graphing calculators"
+
+[dependencies]

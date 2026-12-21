@@ -1,0 +1,1447 @@
+//! SH7305 memory bus, address translation (P0..P4 + 64-entry UTLB),
+//! NOR flash, RAM, on-chip memories, and MMIO peripheral routing.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::bcd::Bcd;
+use crate::etmu::Etmu;
+use crate::intc::Intc;
+use crate::keysc::Keysc;
+use crate::lcd::Lcd;
+use crate::rtc::Rtc;
+use crate::tmu::Tmu;
+
+pub const FLASH_SIZE: usize = 4 * 1024 * 1024; // 4 MiB NOR Flash
+pub const RAM_SIZE: usize = 512 * 1024; // 512 KiB Main RAM
+pub const XRAM_SIZE: usize = 8 * 1024;
+pub const YRAM_SIZE: usize = 8 * 1024;
+pub const ILRAM_SIZE: usize = 16 * 1024;
+pub const RSRAM_SIZE: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusError {
+    TlbMiss { addr: u32, is_write: bool },
+    TlbProtection { addr: u32, is_write: bool },
+    InitialPageWrite { addr: u32 },
+    AddressError { addr: u32, is_write: bool },
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TlbEntry {
+    pub vpn: u32, // bits 31..10
+    pub asid: u8, // bits 7..0
+    pub valid: bool,
+    pub shared: bool,
+    pub ppn: u32, // bits 28..10
+    pub size: u8, // 0=1K, 1=4K, 2=64K, 3=1M
+    pub dirty: bool,
+    pub pr: u8,   // bits 6..5 of PTEL: 0=priv R, 1=priv RW, 2=all R, 3=all RW
+    pub c: bool,  // cacheable (bit 3)
+    pub wt: bool, // write-through (bit 0)
+}
+
+impl TlbEntry {
+    fn page_mask(&self) -> u32 {
+        match self.size & 3 {
+            0 => 0xFFFF_FC00, // 1 KiB
+            1 => 0xFFFF_F000, // 4 KiB
+            2 => 0xFFFF_0000, // 64 KiB
+            _ => 0xFFF0_0000, // 1 MiB
+        }
+    }
+
+    fn matches(&self, vaddr: u32, current_asid: u8, single_vm: bool) -> bool {
+        if !self.valid {
+            return false;
+        }
+        if !single_vm && !self.shared && self.asid != current_asid {
+            return false;
+        }
+        let mask = self.page_mask();
+        (self.vpn & mask) == (vaddr & mask)
+    }
+
+    fn allows(&self, is_write: bool, privileged: bool) -> bool {
+        match self.pr & 3 {
+            0 => privileged && !is_write,
+            1 => privileged,
+            2 => !is_write,
+            _ => true,
+        }
+    }
+
+    fn translate(&self, vaddr: u32) -> u32 {
+        let mask = self.page_mask();
+        (self.ppn & mask) | (vaddr & !mask)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlashState {
+    ReadArray,
+    Unlock1,
+    Unlock2,
+    Autoselect,
+    CfiQuery,
+    Program,
+    /// Set when programming tries to flip a `0` bit back to `1`: reads return `DQ5=1` + inverted `DQ7` until `0xF0` reset.
+    ProgramError {
+        status: u16,
+    },
+    UnlockBypass,
+    UnlockBypassProgram,
+    UnlockBypassErase,
+    UnlockBypassReset,
+    WriteBufferCount,
+    WriteBufferData {
+        remaining: usize,
+        entries: Vec<(u32, u16, usize)>,
+    },
+    WriteBufferConfirm {
+        entries: Vec<(u32, u16, usize)>,
+    },
+    EraseSetup,
+    EraseUnlock1,
+    EraseUnlock2,
+}
+
+#[derive(Clone)]
+pub struct Bus {
+    pub flash: Vec<u8>,
+    pub ram: Vec<u8>,
+    pub xram: Vec<u8>,
+    pub yram: Vec<u8>,
+    pub ilram: Vec<u8>,
+    pub rsram: Vec<u8>,
+
+    pub lcd: Lcd,
+    pub keysc: Keysc,
+    pub tmu: Tmu,
+    pub etmu: Etmu,
+    pub intc: Intc,
+    pub rtc: Rtc,
+    pub bcd: Bcd,
+
+    // CCN / MMU control registers (0xFF00_0000..0xFF00_0080)
+    pub pteh: u32,
+    pub ptel: u32,
+    pub ttb: u32,
+    pub tea: u32,
+    pub mmucr: u32,
+    pub ccr: u32,
+    pub tra: u32,
+    pub expevt: u32,
+    pub intevt: u32,
+    pub ptea: u32,
+    pub qacr0: u32,
+    pub qacr1: u32,
+    pub pascr: u32,
+    pub irmcr: u32,
+
+    pub utlb: [TlbEntry; 64],
+    /// Current CPU privilege mode (`SR.MD`), used for P1..P4 and UTLB `PR` checks.
+    pub privileged: bool,
+
+    // NOR flash command state machine (AMD/Spansion S29GL032N)
+    flash_state: FlashState,
+    /// Bitmask of 64 KiB flash sectors modified since last `load_rom` / `take_flash_dirty`.
+    pub flash_dirty_sectors: u64,
+
+    // Scratchpad for unimplemented MMIO registers (CPG, BSC, PFC, USB, etc.)
+    pub(crate) mmio_fallback: BTreeMap<u32, u32>,
+    // Recent unimplemented MMIO accesses for debugger visibility
+    mmio_log: VecDeque<String>,
+}
+
+impl Default for Bus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Bus {
+    pub fn new() -> Self {
+        let mut bus = Self {
+            flash: vec![0xFF; FLASH_SIZE],
+            ram: vec![0; RAM_SIZE],
+            xram: vec![0; XRAM_SIZE],
+            yram: vec![0; YRAM_SIZE],
+            ilram: vec![0; ILRAM_SIZE],
+            rsram: vec![0; RSRAM_SIZE],
+            lcd: Lcd::new(),
+            keysc: Keysc::new(),
+            tmu: Tmu::new(),
+            etmu: Etmu::new(),
+            intc: Intc::new(),
+            rtc: Rtc::new(),
+            bcd: Bcd::new(),
+            pteh: 0,
+            ptel: 0,
+            ttb: 0,
+            tea: 0,
+            mmucr: 0,
+            ccr: 0,
+            tra: 0,
+            expevt: 0,
+            intevt: 0,
+            ptea: 0,
+            qacr0: 0,
+            qacr1: 0,
+            pascr: 0,
+            irmcr: 0,
+            utlb: [TlbEntry::default(); 64],
+            privileged: true,
+            flash_state: FlashState::ReadArray,
+            flash_dirty_sectors: 0,
+            mmio_fallback: BTreeMap::new(),
+            mmio_log: VecDeque::with_capacity(64),
+        };
+        bus.init_mmio_defaults();
+        bus
+    }
+
+    fn init_mmio_defaults(&mut self) {
+        self.mmio_fallback.clear();
+        // Reasonable defaults for SH7305 CPG (FRQCR / PLL) so OS clock checks see valid ratios
+        self.mmio_fallback.insert(0xA415_0000, 0x0E1A_3511); // FRQCR
+        self.mmio_fallback.insert(0xA415_0024, 0x0000_5000); // PLLCR (PLL locked)
+        self.mmio_fallback.insert(0xA415_0050, 0x0000_4384); // FLLFRQ
+        // SH7305 board defaults:
+        // - Port N (0xA405_0138): bit 4 (0x10) = LCD backlight (active-low: 1 = off, 0 = on)
+        // - Port P (0xA405_013A): bit 0 (0x01) = fx-9860GII SH-4A hardware-ID strap pin
+        self.mmio_fallback.insert(0xA405_0138, 0x3F00_0100);
+    }
+
+    /// Returns true when the SH7305 LCD backlight GPIO (Port N `0xA405_0138` bit 4, active-low) is driven ON.
+    pub fn is_backlight_on(&self) -> bool {
+        let word = self
+            .mmio_fallback
+            .get(&0xA405_0138)
+            .copied()
+            .unwrap_or(0x3F00_0100);
+        let pndr = (word >> 24) as u8;
+        (pndr & 0x10) == 0
+    }
+
+    pub fn reset_volatile(&mut self) {
+        self.ram.fill(0);
+        self.xram.fill(0);
+        self.yram.fill(0);
+        self.ilram.fill(0);
+        self.rsram.fill(0);
+        self.lcd.reset();
+        self.keysc.reset();
+        self.tmu.reset();
+        self.etmu.reset();
+        self.intc.reset();
+        self.rtc.reset();
+        self.bcd.reset();
+        self.pteh = 0;
+        self.ptel = 0;
+        self.ttb = 0;
+        self.tea = 0;
+        self.mmucr = 0;
+        self.ccr = 0;
+        self.tra = 0;
+        self.expevt = 0;
+        self.intevt = 0;
+        self.utlb = [TlbEntry::default(); 64];
+        self.privileged = true;
+        self.flash_state = FlashState::ReadArray;
+        self.init_mmio_defaults();
+        self.mmio_log.clear();
+    }
+
+    pub fn load_rom(&mut self, data: &[u8]) {
+        self.flash.fill(0xFF);
+        let len = data.len().min(self.flash.len());
+        self.flash[..len].copy_from_slice(&data[..len]);
+        self.flash_state = FlashState::ReadArray;
+        self.flash_dirty_sectors = 0;
+    }
+
+    pub fn take_flash_dirty(&mut self) -> u64 {
+        let mask = self.flash_dirty_sectors;
+        self.flash_dirty_sectors = 0;
+        mask
+    }
+
+    pub fn mmio_log_lines(&self) -> Vec<String> {
+        self.mmio_log.iter().cloned().collect()
+    }
+
+    fn log_mmio(&mut self, msg: String) {
+        if self.mmio_log.len() >= 64 {
+            self.mmio_log.pop_front();
+        }
+        self.mmio_log.push_back(msg);
+    }
+
+    /// Executes the SH-4A `LDTLB` instruction using current `PTEH`, `PTEL`, and `MMUCR.URC`.
+    pub fn ldtlb(&mut self) {
+        let urc = ((self.mmucr >> 10) & 0x3F) as usize;
+        let urb = ((self.mmucr >> 18) & 0x3F) as usize;
+        let sz = ((((self.ptel >> 7) & 1) << 1) | ((self.ptel >> 4) & 1)) as u8;
+
+        self.utlb[urc] = TlbEntry {
+            vpn: self.pteh & 0xFFFF_FC00,
+            asid: (self.pteh & 0xFF) as u8,
+            valid: (self.ptel & (1 << 8)) != 0,
+            shared: (self.ptel & (1 << 1)) != 0,
+            ppn: self.ptel & 0x1FFF_FC00,
+            size: sz,
+            dirty: (self.ptel & (1 << 2)) != 0,
+            pr: ((self.ptel >> 5) & 3) as u8,
+            c: (self.ptel & (1 << 3)) != 0,
+            wt: (self.ptel & 1) != 0,
+        };
+
+        // Increment URC, wrapping at URB (if URB > 0) or 64
+        let next_urc = if urb > 0 && urc + 1 >= urb {
+            0
+        } else {
+            (urc + 1) & 0x3F
+        };
+        self.mmucr = (self.mmucr & !(0x3F << 10)) | ((next_urc as u32) << 10);
+    }
+
+    /// Translates virtual address to physical address (or P4 direct address).
+    pub fn translate(&mut self, vaddr: u32, is_write: bool) -> Result<u32, BusError> {
+        // User mode cannot access P1..P4 (0x8000_0000..0xFFFF_FFFF)
+        if !self.privileged && vaddr >= 0x8000_0000 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write,
+            });
+        }
+        // P4: 0xE000_0000..0xFFFF_FFFF (direct on-chip space)
+        if vaddr >= 0xE000_0000 {
+            return Ok(vaddr);
+        }
+        // P1 (0x8000_0000..0x9FFF_FFFF) & P2 (0xA000_0000..0xBFFF_FFFF): unmapped direct
+        if (0x8000_0000..0xC000_0000).contains(&vaddr) {
+            return Ok(vaddr & 0x1FFF_FFFF);
+        }
+        // P0 or P3: check MMUCR.AT (bit 0)
+        if (self.mmucr & 1) == 0 {
+            return Ok(vaddr & 0x1FFF_FFFF);
+        }
+        let asid = (self.pteh & 0xFF) as u8;
+        let single_vm = (self.mmucr & (1 << 8)) != 0;
+        for entry in &self.utlb {
+            if entry.matches(vaddr, asid, single_vm) {
+                if !entry.allows(is_write, self.privileged) {
+                    self.tea = vaddr;
+                    self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
+                    return Err(BusError::TlbProtection {
+                        addr: vaddr,
+                        is_write,
+                    });
+                }
+                if is_write && !entry.dirty {
+                    self.tea = vaddr;
+                    self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
+                    return Err(BusError::InitialPageWrite { addr: vaddr });
+                }
+                return Ok(entry.translate(vaddr));
+            }
+        }
+        // TLB miss: latch TEA and PTEH.VPN
+        self.tea = vaddr;
+        self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
+        Err(BusError::TlbMiss {
+            addr: vaddr,
+            is_write,
+        })
+    }
+
+    pub fn read8(&mut self, vaddr: u32) -> Result<u8, BusError> {
+        let paddr = self.translate(vaddr, false)?;
+        Ok(self.read8_phys(paddr))
+    }
+
+    pub fn read16(&mut self, vaddr: u32) -> Result<u16, BusError> {
+        if (vaddr & 1) != 0 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: false,
+            });
+        }
+        let paddr = self.translate(vaddr, false)?;
+        Ok(self.read16_phys(paddr))
+    }
+
+    pub fn read32(&mut self, vaddr: u32) -> Result<u32, BusError> {
+        if (vaddr & 3) != 0 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: false,
+            });
+        }
+        let paddr = self.translate(vaddr, false)?;
+        Ok(self.read32_phys(paddr))
+    }
+
+    pub fn write8(&mut self, vaddr: u32, value: u8) -> Result<(), BusError> {
+        let paddr = self.translate(vaddr, true)?;
+        self.write8_phys(paddr, value);
+        Ok(())
+    }
+
+    pub fn write16(&mut self, vaddr: u32, value: u16) -> Result<(), BusError> {
+        if (vaddr & 1) != 0 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: true,
+            });
+        }
+        let paddr = self.translate(vaddr, true)?;
+        self.write16_phys(paddr, value);
+        Ok(())
+    }
+
+    pub fn write32(&mut self, vaddr: u32, value: u32) -> Result<(), BusError> {
+        if (vaddr & 3) != 0 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: true,
+            });
+        }
+        let paddr = self.translate(vaddr, true)?;
+        self.write32_phys(paddr, value);
+        Ok(())
+    }
+
+    /// Non-mutating debug read for the inspector UI (reads P1/P2/physical directly).
+    pub fn peek8(&self, vaddr: u32) -> u8 {
+        let paddr = if vaddr >= 0xE000_0000 {
+            vaddr
+        } else {
+            vaddr & 0x1FFF_FFFF
+        };
+        if (paddr as usize) < self.flash.len() {
+            return self.flash[paddr as usize];
+        }
+        if (0x0800_0000..0x0800_0000 + self.ram.len() as u32).contains(&paddr) {
+            return self.ram[(paddr - 0x0800_0000) as usize];
+        }
+        if (0xE500_7000..0xE500_7000 + XRAM_SIZE as u32).contains(&paddr) {
+            return self.xram[(paddr - 0xE500_7000) as usize];
+        }
+        if (0xE501_7000..0xE501_7000 + YRAM_SIZE as u32).contains(&paddr) {
+            return self.yram[(paddr - 0xE501_7000) as usize];
+        }
+        if (0xE520_0000..0xE520_0000 + ILRAM_SIZE as u32).contains(&paddr) {
+            return self.ilram[(paddr - 0xE520_0000) as usize];
+        }
+        if (0xFD80_0000..0xFD80_0000 + RSRAM_SIZE as u32).contains(&paddr) {
+            return self.rsram[(paddr - 0xFD80_0000) as usize];
+        }
+        0
+    }
+
+    pub fn peek16(&self, vaddr: u32) -> u16 {
+        let hi = self.peek8(vaddr) as u16;
+        let lo = self.peek8(vaddr.wrapping_add(1)) as u16;
+        (hi << 8) | lo
+    }
+
+    // ---- Physical / P4 dispatch ----
+
+    fn read8_phys(&mut self, addr: u32) -> u8 {
+        // Flash ROM (0x0000_0000..0x0040_0000)
+        if (addr as usize) < self.flash.len() {
+            return self.flash_read8(addr as usize);
+        }
+        // Main RAM (0x0800_0000..0x0808_0000, mirrored to 0x0810_0000)
+        if (0x0800_0000..0x0810_0000).contains(&addr) {
+            return self.ram[((addr - 0x0800_0000) as usize) % self.ram.len()];
+        }
+        // T6K11 LCD (physical 0x1400_0000 / 0x1401_0000 -> P2 0xB400_0000 / 0xB401_0000)
+        if addr == 0x1400_0000 {
+            return self.lcd.read_status();
+        }
+        if addr == 0x1401_0000 {
+            return self.lcd.read_data();
+        }
+        // On-chip RAMs in P4
+        if (0xE500_7000..0xE500_7000 + XRAM_SIZE as u32).contains(&addr) {
+            return self.xram[(addr - 0xE500_7000) as usize];
+        }
+        if (0xE501_7000..0xE501_7000 + YRAM_SIZE as u32).contains(&addr) {
+            return self.yram[(addr - 0xE501_7000) as usize];
+        }
+        if (0xE520_0000..0xE520_0000 + ILRAM_SIZE as u32).contains(&addr) {
+            return self.ilram[(addr - 0xE520_0000) as usize];
+        }
+        if (0xFD80_0000..0xFD80_0000 + RSRAM_SIZE as u32).contains(&addr) {
+            return self.rsram[(addr - 0xFD80_0000) as usize];
+        }
+        // Peripherals (physical 0x04xx_xxxx -> P2 0xA4xx_xxxx)
+        if (0x0400_0000..0x0500_0000).contains(&addr) {
+            let p2 = addr | 0xA000_0000;
+            return self.read8_mmio(p2);
+        }
+        0
+    }
+
+    fn read16_phys(&mut self, addr: u32) -> u16 {
+        if (addr as usize) + 1 < self.flash.len() {
+            match self.flash_state {
+                FlashState::Autoselect => return self.flash_autoselect16(addr),
+                FlashState::CfiQuery => return self.flash_cfi16(addr),
+                FlashState::ProgramError { status } => return status,
+                _ => {}
+            }
+            let i = addr as usize;
+            return u16::from_be_bytes([self.flash[i], self.flash[i + 1]]);
+        }
+        if (0x0800_0000..0x0810_0000).contains(&addr) {
+            let i = ((addr - 0x0800_0000) as usize) % self.ram.len();
+            return u16::from_be_bytes([self.ram[i], self.ram[(i + 1) % self.ram.len()]]);
+        }
+        if (0x0400_0000..0x0500_0000).contains(&addr) {
+            let p2 = addr | 0xA000_0000;
+            return self.read16_mmio(p2);
+        }
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            let w = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
+            return if (addr & 2) == 0 {
+                (w >> 16) as u16
+            } else {
+                w as u16
+            };
+        }
+        let hi = self.read8_phys(addr) as u16;
+        let lo = self.read8_phys(addr.wrapping_add(1)) as u16;
+        (hi << 8) | lo
+    }
+
+    fn read32_phys(&mut self, addr: u32) -> u32 {
+        if (addr as usize) + 3 < self.flash.len() && self.flash_state == FlashState::ReadArray {
+            let i = addr as usize;
+            return u32::from_be_bytes([
+                self.flash[i],
+                self.flash[i + 1],
+                self.flash[i + 2],
+                self.flash[i + 3],
+            ]);
+        }
+        if (0x0800_0000..0x0810_0000).contains(&addr) {
+            let i = ((addr - 0x0800_0000) as usize) % self.ram.len();
+            let len = self.ram.len();
+            return u32::from_be_bytes([
+                self.ram[i],
+                self.ram[(i + 1) % len],
+                self.ram[(i + 2) % len],
+                self.ram[(i + 3) % len],
+            ]);
+        }
+        if (0xFF00_0000..0xFF00_0100).contains(&addr) {
+            return self.read_ccn(addr);
+        }
+        // Memory-mapped UTLB arrays (0xF600_0000 addr array, 0xF700_0000 data array)
+        if (0xF600_0000..0xF700_0000).contains(&addr) {
+            let idx = ((addr >> 8) & 0x3F) as usize;
+            let e = &self.utlb[idx];
+            return (e.vpn & 0xFFFF_FC00)
+                | (if e.dirty { 1 << 9 } else { 0 })
+                | (if e.valid { 1 << 8 } else { 0 })
+                | (e.asid as u32);
+        }
+        if (0xF700_0000..0xF800_0000).contains(&addr) {
+            let idx = ((addr >> 8) & 0x3F) as usize;
+            let e = &self.utlb[idx];
+            return (e.ppn & 0x1FFF_FC00)
+                | (if e.valid { 1 << 8 } else { 0 })
+                | (((e.size as u32 >> 1) & 1) << 7)
+                | (((e.pr as u32) & 3) << 5)
+                | (((e.size as u32) & 1) << 4)
+                | (if e.c { 1 << 3 } else { 0 })
+                | (if e.dirty { 1 << 2 } else { 0 })
+                | (if e.shared { 1 << 1 } else { 0 })
+                | (if e.wt { 1 } else { 0 });
+        }
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            return self.mmio_fallback.get(&addr).copied().unwrap_or(0);
+        }
+        if (0x0400_0000..0x0500_0000).contains(&addr) {
+            let p2 = addr | 0xA000_0000;
+            return self.read32_mmio(p2);
+        }
+        let hi = self.read16_phys(addr) as u32;
+        let lo = self.read16_phys(addr.wrapping_add(2)) as u32;
+        (hi << 16) | lo
+    }
+
+    fn write8_phys(&mut self, addr: u32, value: u8) {
+        if (addr as usize) < self.flash.len() {
+            self.flash_write_cmd(addr, value as u16, 1);
+            return;
+        }
+        if (0x0800_0000..0x0810_0000).contains(&addr) {
+            let i = ((addr - 0x0800_0000) as usize) % self.ram.len();
+            self.ram[i] = value;
+            return;
+        }
+        if addr == 0x1400_0000 {
+            self.lcd.write_select(value);
+            return;
+        }
+        if addr == 0x1401_0000 {
+            self.lcd.write_data(value);
+            return;
+        }
+        if (0xE500_7000..0xE500_7000 + XRAM_SIZE as u32).contains(&addr) {
+            self.xram[(addr - 0xE500_7000) as usize] = value;
+            return;
+        }
+        if (0xE501_7000..0xE501_7000 + YRAM_SIZE as u32).contains(&addr) {
+            self.yram[(addr - 0xE501_7000) as usize] = value;
+            return;
+        }
+        if (0xE520_0000..0xE520_0000 + ILRAM_SIZE as u32).contains(&addr) {
+            self.ilram[(addr - 0xE520_0000) as usize] = value;
+            return;
+        }
+        if (0xFD80_0000..0xFD80_0000 + RSRAM_SIZE as u32).contains(&addr) {
+            self.rsram[(addr - 0xFD80_0000) as usize] = value;
+            return;
+        }
+        if (0x0400_0000..0x0500_0000).contains(&addr) {
+            let p2 = addr | 0xA000_0000;
+            self.write8_mmio(p2, value);
+        }
+    }
+
+    fn write16_phys(&mut self, addr: u32, value: u16) {
+        if (addr as usize) + 1 < self.flash.len() {
+            self.flash_write_cmd(addr, value, 2);
+            return;
+        }
+        if (0x0800_0000..0x0810_0000).contains(&addr) {
+            let len = self.ram.len();
+            let i = ((addr - 0x0800_0000) as usize) % len;
+            let bytes = value.to_be_bytes();
+            self.ram[i] = bytes[0];
+            self.ram[(i + 1) % len] = bytes[1];
+            return;
+        }
+        if addr == 0x1400_0000 {
+            self.lcd.write_select(value as u8);
+            return;
+        }
+        if addr == 0x1401_0000 {
+            self.lcd.write_data(value as u8);
+            return;
+        }
+        if (0x0400_0000..0x0500_0000).contains(&addr) {
+            let p2 = addr | 0xA000_0000;
+            self.write16_mmio(p2, value);
+            return;
+        }
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            let aligned = addr & !3;
+            let entry = self.mmio_fallback.entry(aligned).or_insert(0);
+            if (addr & 2) == 0 {
+                *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+            } else {
+                *entry = (*entry & 0xFFFF_0000) | (value as u32);
+            }
+            return;
+        }
+        let bytes = value.to_be_bytes();
+        self.write8_phys(addr, bytes[0]);
+        self.write8_phys(addr.wrapping_add(1), bytes[1]);
+    }
+
+    fn write32_phys(&mut self, addr: u32, value: u32) {
+        if (0x0800_0000..0x0810_0000).contains(&addr) {
+            let i = ((addr - 0x0800_0000) as usize) % self.ram.len();
+            let len = self.ram.len();
+            let bytes = value.to_be_bytes();
+            self.ram[i] = bytes[0];
+            self.ram[(i + 1) % len] = bytes[1];
+            self.ram[(i + 2) % len] = bytes[2];
+            self.ram[(i + 3) % len] = bytes[3];
+            return;
+        }
+        if (0xFF00_0000..0xFF00_0100).contains(&addr) {
+            self.write_ccn(addr, value);
+            return;
+        }
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            self.write32_dmac(addr, value);
+            return;
+        }
+        // Memory-mapped UTLB arrays (0xF600_0000 addr array, 0xF700_0000 data array)
+        if (0xF600_0000..0xF700_0000).contains(&addr) {
+            let associative = (addr & 0x80) != 0;
+            let vpn = value & 0xFFFF_FC00;
+            let asid = (value & 0xFF) as u8;
+            let valid = (value & (1 << 8)) != 0;
+            let dirty = (value & (1 << 9)) != 0;
+            if associative {
+                let single_vm = (self.mmucr & (1 << 8)) != 0;
+                for e in &mut self.utlb {
+                    if e.matches(vpn, asid, single_vm) {
+                        e.valid = valid;
+                        e.dirty = dirty;
+                    }
+                }
+            } else {
+                let idx = ((addr >> 8) & 0x3F) as usize;
+                self.utlb[idx].vpn = vpn;
+                self.utlb[idx].asid = asid;
+                self.utlb[idx].valid = valid;
+                self.utlb[idx].dirty = dirty;
+            }
+            return;
+        }
+        if (0xF700_0000..0xF800_0000).contains(&addr) {
+            let idx = ((addr >> 8) & 0x3F) as usize;
+            let sz = ((((value >> 7) & 1) << 1) | ((value >> 4) & 1)) as u8;
+            self.utlb[idx].ppn = value & 0x1FFF_FC00;
+            self.utlb[idx].valid = (value & (1 << 8)) != 0;
+            self.utlb[idx].pr = ((value >> 5) & 3) as u8;
+            self.utlb[idx].c = (value & (1 << 3)) != 0;
+            self.utlb[idx].shared = (value & (1 << 1)) != 0;
+            self.utlb[idx].wt = (value & 1) != 0;
+            self.utlb[idx].size = sz;
+            self.utlb[idx].dirty = (value & (1 << 2)) != 0;
+            return;
+        }
+        if (0x0400_0000..0x0500_0000).contains(&addr) {
+            let p2 = addr | 0xA000_0000;
+            self.write32_mmio(p2, value);
+            return;
+        }
+        let bytes = value.to_be_bytes();
+        self.write8_phys(addr, bytes[0]);
+        self.write8_phys(addr.wrapping_add(1), bytes[1]);
+        self.write8_phys(addr.wrapping_add(2), bytes[2]);
+        self.write8_phys(addr.wrapping_add(3), bytes[3]);
+    }
+
+    // ---- CCN / MMU control registers ----
+
+    fn read_ccn(&self, addr: u32) -> u32 {
+        match addr {
+            0xFF00_0000 => self.pteh,
+            0xFF00_0004 => self.ptel,
+            0xFF00_0008 => self.ttb,
+            0xFF00_000C => self.tea,
+            0xFF00_0010 => self.mmucr,
+            0xFF00_001C => self.ccr,
+            0xFF00_0020 => self.tra,
+            0xFF00_0024 => self.expevt,
+            0xFF00_0028 => self.intevt,
+            0xFF00_0030 => 0x1030_0B00, // PVR: SH-4A (SH7305)
+            0xFF00_0034 => self.ptea,
+            0xFF00_0038 => self.qacr0,
+            0xFF00_003C => self.qacr1,
+            0xFF00_0044 => 0x0000_2C00, // PRR: SH7305
+            0xFF00_0070 => self.pascr,
+            0xFF00_0078 => self.irmcr,
+            _ => 0,
+        }
+    }
+
+    fn write_ccn(&mut self, addr: u32, value: u32) {
+        match addr {
+            0xFF00_0000 => self.pteh = value,
+            0xFF00_0004 => self.ptel = value,
+            0xFF00_0008 => self.ttb = value,
+            0xFF00_000C => self.tea = value,
+            0xFF00_0010 => {
+                // MMUCR.TI (bit 2): invalidate all UTLB entries
+                if (value & (1 << 2)) != 0 {
+                    for e in &mut self.utlb {
+                        e.valid = false;
+                    }
+                }
+                self.mmucr = value & !(1 << 2);
+            }
+            0xFF00_001C => self.ccr = value,
+            0xFF00_0020 => self.tra = value,
+            0xFF00_0024 => self.expevt = value,
+            0xFF00_0028 => self.intevt = value,
+            0xFF00_0034 => self.ptea = value,
+            0xFF00_0038 => self.qacr0 = value,
+            0xFF00_003C => self.qacr1 = value,
+            0xFF00_0070 => self.pascr = value,
+            0xFF00_0078 => self.irmcr = value,
+            _ => {}
+        }
+    }
+
+    // ---- MMIO peripheral dispatch (0xA4xx_xxxx) ----
+
+    fn read8_mmio(&mut self, addr: u32) -> u8 {
+        match addr {
+            0xA449_0000..=0xA449_002F => self.tmu.read8(addr - 0xA449_0000),
+            0xA44D_0030..=0xA44D_00EF => self.etmu.read8(addr),
+            0xA44B_0000..=0xA44B_001F => self.keysc.read8(addr - 0xA44B_0000),
+            0xA413_FEC0..=0xA413_FEDF => self.rtc.read8(addr - 0xA413_FEC0),
+            0xA408_0080..=0xA408_00FF | 0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
+                self.intc.read8(addr)
+            }
+            _ => {
+                let word = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
+                let shift = (3 - (addr & 3)) * 8;
+                (word >> shift) as u8
+            }
+        }
+    }
+
+    fn read16_mmio(&mut self, addr: u32) -> u16 {
+        match addr {
+            0xA449_0000..=0xA449_002F => self.tmu.read16(addr - 0xA449_0000),
+            0xA44A_0000..=0xA44A_007F => self.read16_adc(addr),
+            0xA44B_0000..=0xA44B_001F => self.keysc.read16(addr - 0xA44B_0000),
+            0xA461_0080..=0xA461_009F => self.read16_adc2(addr),
+            0xA413_FEC0..=0xA413_FEDF => self.rtc.read16(addr - 0xA413_FEC0),
+            0xA4CB_0010..=0xA4CB_001F => self.bcd.read16(addr),
+            0xA408_0000..=0xA408_007F | 0xA414_0010..=0xA414_003F => self.intc.read16(addr),
+            _ => {
+                let word = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
+                if (addr & 2) == 0 {
+                    (word >> 16) as u16
+                } else {
+                    word as u16
+                }
+            }
+        }
+    }
+
+    fn read32_mmio(&mut self, addr: u32) -> u32 {
+        match addr {
+            0xA449_0000..=0xA449_002F => self.tmu.read32(addr - 0xA449_0000),
+            0xA44D_0030..=0xA44D_00EF => self.etmu.read32(addr),
+            0xA4CB_0010..=0xA4CB_001F => self.bcd.read32(addr),
+            0xA414_0000..=0xA414_00FF => self.intc.read32(addr),
+            _ => self.mmio_fallback.get(&addr).copied().unwrap_or(0),
+        }
+    }
+
+    /// Minimal SH7305 ADC (`0xA44A_0000`): completes conversions immediately and reports
+    /// a healthy battery voltage level so boot self-checks pass.
+    fn read16_adc(&self, addr: u32) -> u16 {
+        let aligned = addr & !3;
+        let word = self.mmio_fallback.get(&aligned).copied().unwrap_or(0);
+        let stored = if (addr & 2) == 0 {
+            (word >> 16) as u16
+        } else {
+            word as u16
+        };
+        match addr {
+            0xA44A_0060 => stored,
+            // ADC conversion data channels (10-bit left-aligned full battery: 0x03FF << 6 = 0xFFC0)
+            0xA44A_0004 | 0xA44A_0008 | 0xA44A_000C | 0xA44A_0010 | 0xA44A_0070..=0xA44A_007E => {
+                0xFFC0
+            }
+            _ => stored,
+        }
+    }
+
+    fn write16_adc(&mut self, addr: u32, value: u16) {
+        let aligned = addr & !3;
+        let entry = self.mmio_fallback.entry(aligned).or_insert(0);
+        if (addr & 2) == 0 {
+            *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+        } else {
+            *entry = (*entry & 0xFFFF_0000) | (value as u32);
+        }
+        // Writing ADST (bit 5) to 0xA44A_0000 completes conversion -> set ADF (bit 15) in 0xA44A_0060
+        if addr == 0xA44A_0000 && (value & 0x0020) != 0 {
+            let st = self.mmio_fallback.entry(0xA44A_0060).or_insert(0);
+            *st |= 0x8000 << 16;
+        }
+    }
+
+    /// Secondary SH7305 ADC/battery monitor block (`0xA461_0080..0xA461_009F`).
+    fn read16_adc2(&self, addr: u32) -> u16 {
+        let aligned = addr & !3;
+        let word = self.mmio_fallback.get(&aligned).copied().unwrap_or(0);
+        let stored = if (addr & 2) == 0 {
+            (word >> 16) as u16
+        } else {
+            word as u16
+        };
+        match addr {
+            0xA461_0080..=0xA461_0086 | 0xA461_008A | 0xA461_008C | 0xA461_008E => 0xFFC0,
+            _ => stored,
+        }
+    }
+
+    fn write16_adc2(&mut self, addr: u32, value: u16) {
+        let mut v = value;
+        // Starting conversion (bit 13 = 0x2000) completes immediately -> set ADF (bit 15 = 0x8000)
+        if addr == 0xA461_0088 && (v & 0x2000) != 0 {
+            v |= 0x8000;
+        }
+        let aligned = addr & !3;
+        let entry = self.mmio_fallback.entry(aligned).or_insert(0);
+        if (addr & 2) == 0 {
+            *entry = (*entry & 0x0000_FFFF) | ((v as u32) << 16);
+        } else {
+            *entry = (*entry & 0xFFFF_0000) | (v as u32);
+        }
+    }
+
+    /// SH7305 DMAC (`0xFE00_8000..0xFE00_80FF`): channels at +0x20, +0x30, +0x40, +0x50, +0x70, +0x80.
+    /// Executes synchronous DMA copy when `CHCR.DE` (bit 0) is enabled and `TE` (bit 1) is clear.
+    fn write32_dmac(&mut self, addr: u32, value: u32) {
+        self.mmio_fallback.insert(addr, value);
+        let off = addr - 0xFE00_8000;
+        // CHCR offsets for channels 0..5 are 0x2C, 0x3C, 0x4C, 0x5C, 0x7C, 0x8C
+        let Some(intevt) = (match off {
+            0x2C => Some(0x800u32),
+            0x3C => Some(0x820),
+            0x4C => Some(0x840),
+            0x5C => Some(0x860),
+            0x7C => Some(0xB80),
+            0x8C => Some(0xBA0),
+            _ => None,
+        }) else {
+            return;
+        };
+        let de = (value & 1) != 0;
+        let te = (value & 2) != 0;
+        let ie = (value & 4) != 0;
+        if !te {
+            self.intc.clear(intevt);
+        }
+        if !de || te {
+            return;
+        }
+        let base = addr - 0x0C;
+        let mut sar = self.mmio_fallback.get(&base).copied().unwrap_or(0);
+        let mut dar = self.mmio_fallback.get(&(base + 4)).copied().unwrap_or(0);
+        let count = self.mmio_fallback.get(&(base + 8)).copied().unwrap_or(0) & 0x00FF_FFFF;
+
+        // TS bits: (bit 20 << 2) | bits 4..3 -> 0=1B, 1=2B, 2=4B, 3=16B, 4=32B
+        let ts = (((value >> 20) & 1) << 2) | ((value >> 3) & 3);
+        let unit: u32 = match ts {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 16,
+            4 => 32,
+            _ => 1,
+        };
+        let sm = (value >> 12) & 3; // 1=inc, 2=dec, 0=fixed
+        let dm = (value >> 14) & 3; // 1=inc, 2=dec, 0=fixed
+
+        let total_transfers = count.min(0x40000);
+        for _ in 0..total_transfers {
+            let src_p = sar & 0x1FFF_FFFF;
+            let dst_p = dar & 0x1FFF_FFFF;
+            match unit {
+                1 => {
+                    let b = self.read8_phys(src_p);
+                    self.write8_phys(dst_p, b);
+                }
+                2 => {
+                    let w = self.read16_phys(src_p);
+                    self.write16_phys(dst_p, w);
+                }
+                4 => {
+                    let l = self.read32_phys(src_p);
+                    self.write32_phys(dst_p, l);
+                }
+                _ => {
+                    for k in (0..unit).step_by(4) {
+                        let l = self.read32_phys(src_p.wrapping_add(k));
+                        self.write32_phys(dst_p.wrapping_add(k), l);
+                    }
+                }
+            }
+            match sm {
+                1 => sar = sar.wrapping_add(unit),
+                2 => sar = sar.wrapping_sub(unit),
+                _ => {}
+            }
+            match dm {
+                1 => dar = dar.wrapping_add(unit),
+                2 => dar = dar.wrapping_sub(unit),
+                _ => {}
+            }
+        }
+
+        self.mmio_fallback.insert(base, sar);
+        self.mmio_fallback.insert(base + 4, dar);
+        self.mmio_fallback.insert(base + 8, 0);
+        // Set TE (bit 1) = Transfer End!
+        self.mmio_fallback.insert(addr, value | 2);
+        if ie {
+            self.intc.raise(intevt);
+        }
+    }
+
+    fn write8_mmio(&mut self, addr: u32, value: u8) {
+        match addr {
+            0xA449_0000..=0xA449_002F => self.tmu.write8(addr - 0xA449_0000, value),
+            0xA44D_0030..=0xA44D_00EF => self.etmu.write8(addr, value),
+            0xA44B_0000..=0xA44B_001F => self.keysc.write8(addr - 0xA44B_0000, value),
+            0xA413_FEC0..=0xA413_FEDF => self.rtc.write8(addr - 0xA413_FEC0, value),
+            0xA408_0080..=0xA408_00FF | 0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
+                self.intc.write8(addr, value)
+            }
+            _ => {
+                let aligned = addr & !3;
+                let shift = (3 - (addr & 3)) * 8;
+                let entry = self.mmio_fallback.entry(aligned).or_insert(0);
+                *entry = (*entry & !(0xFF << shift)) | ((value as u32) << shift);
+                self.log_mmio(format!("W8  0x{addr:08X} = 0x{value:02X}"));
+            }
+        }
+    }
+
+    fn write16_mmio(&mut self, addr: u32, value: u16) {
+        match addr {
+            0xA449_0000..=0xA449_002F => self.tmu.write16(addr - 0xA449_0000, value),
+            0xA44A_0000..=0xA44A_007F => self.write16_adc(addr, value),
+            0xA44B_0000..=0xA44B_001F => self.keysc.write16(addr - 0xA44B_0000, value),
+            0xA461_0080..=0xA461_009F => self.write16_adc2(addr, value),
+            0xA413_FEC0..=0xA413_FEDF => self.rtc.write16(addr - 0xA413_FEC0, value),
+            0xA4CB_0010..=0xA4CB_001F => self.bcd.write16(addr, value),
+            0xA408_0000..=0xA408_007F | 0xA414_0010..=0xA414_003F => self.intc.write16(addr, value),
+            _ => {
+                let aligned = addr & !3;
+                let entry = self.mmio_fallback.entry(aligned).or_insert(0);
+                if (addr & 2) == 0 {
+                    *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+                } else {
+                    *entry = (*entry & 0xFFFF_0000) | (value as u32);
+                }
+                self.log_mmio(format!("W16 0x{addr:08X} = 0x{value:04X}"));
+            }
+        }
+    }
+
+    fn write32_mmio(&mut self, addr: u32, value: u32) {
+        match addr {
+            0xA449_0000..=0xA449_002F => self.tmu.write32(addr - 0xA449_0000, value),
+            0xA44D_0030..=0xA44D_00EF => self.etmu.write32(addr, value),
+            0xA4CB_0010..=0xA4CB_001F => self.bcd.write32(addr, value),
+            0xA414_0000..=0xA414_00FF => self.intc.write32(addr, value),
+            _ => {
+                self.mmio_fallback.insert(addr, value);
+                self.log_mmio(format!("W32 0x{addr:08X} = 0x{value:08X}"));
+            }
+        }
+    }
+
+    // ---- NOR Flash (AMD/Spansion S29GL032N command set) ----
+
+    fn flash_read8(&self, offset: usize) -> u8 {
+        match self.flash_state {
+            FlashState::Autoselect => {
+                let w = self.flash_autoselect16(offset as u32);
+                return if (offset & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                };
+            }
+            FlashState::CfiQuery => {
+                let w = self.flash_cfi16(offset as u32);
+                return if (offset & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                };
+            }
+            FlashState::ProgramError { status } => {
+                return if (offset & 1) == 0 {
+                    (status >> 8) as u8
+                } else {
+                    status as u8
+                };
+            }
+            _ => {}
+        }
+        self.flash[offset]
+    }
+
+    fn flash_autoselect16(&self, addr: u32) -> u16 {
+        match addr & 0xFF {
+            0x00 => 0x0001, // Spansion/AMD manufacturer ID
+            0x02 => 0x227E, // S29GL032N / 4 MiB device ID
+            0x04 => 0x0000, // Sector protect status: unprotected
+            0x1C => 0x221A,
+            0x1E => 0x2201,
+            _ => 0x0000,
+        }
+    }
+
+    fn flash_cfi16(&self, addr: u32) -> u16 {
+        match (addr >> 1) & 0xFF {
+            0x10 => b'Q' as u16,
+            0x11 => b'R' as u16,
+            0x12 => b'Y' as u16,
+            0x13 => 0x0002, // Primary OEM command set (AMD/Fujitsu)
+            0x14 => 0x0000,
+            0x15 => 0x0040, // Primary extended table address
+            0x16 => 0x0000,
+            0x27 => 0x0016, // Device size: 2^22 = 4 MiB
+            0x28 => 0x0002, // x16 asynchronous interface
+            0x29 => 0x0000,
+            0x2A => 0x0005, // Max write buffer size: 2^5 = 32 bytes
+            0x2B => 0x0000,
+            0x2C => 0x0001, // 1 erase block region
+            0x2D => 0x003F, // 64 sectors (N - 1 = 63)
+            0x2E => 0x0000,
+            0x2F => 0x0000, // Sector size = 0x0100 * 256 = 64 KiB
+            0x30 => 0x0001,
+            _ => 0x0000,
+        }
+    }
+
+    /// Programs a 16-bit word or 8-bit byte (`1 -> 0` only).
+    /// Returns `Some(status)` with `DQ5=1` and inverted `DQ7` if any `0 -> 1` bit flip was attempted.
+    fn flash_program_unit(&mut self, addr: u32, value: u16, width: usize) -> Option<u16> {
+        let off = addr as usize;
+        if width == 2 && off + 1 < self.flash.len() {
+            let existing = u16::from_be_bytes([self.flash[off], self.flash[off + 1]]);
+            let failed = (!existing & value) != 0;
+            let next = existing & value;
+            let bytes = next.to_be_bytes();
+            self.flash[off] = bytes[0];
+            self.flash[off + 1] = bytes[1];
+            self.flash_dirty_sectors |= 1u64 << ((off >> 16) & 63);
+            if failed {
+                // Spansion S29GL: DQ7 = !written_bit7, DQ5 = 1 (Exceeded Timing Limits)
+                Some((!value & 0x0080) | 0x0020)
+            } else {
+                None
+            }
+        } else if off < self.flash.len() {
+            let existing = self.flash[off];
+            let v = (value & 0xFF) as u8;
+            let failed = (!existing & v) != 0;
+            self.flash[off] = existing & v;
+            self.flash_dirty_sectors |= 1u64 << ((off >> 16) & 63);
+            if failed {
+                Some(((!v & 0x80) | 0x20) as u16)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn flash_erase_sector(&mut self, addr: u32) {
+        let sector = (addr as usize) & !0xFFFF;
+        let end = (sector + 0x10000).min(self.flash.len());
+        if sector < self.flash.len() {
+            self.flash[sector..end].fill(0xFF);
+            self.flash_dirty_sectors |= 1u64 << ((sector >> 16) & 63);
+        }
+    }
+
+    fn flash_write_cmd(&mut self, addr: u32, value: u16, width: usize) {
+        let cmd = (value & 0xFF) as u8;
+        // Data-receiving states accept ANY byte value (including 0xF0!)
+        let cur = std::mem::replace(&mut self.flash_state, FlashState::ReadArray);
+        match cur {
+            FlashState::Program => {
+                self.flash_state = match self.flash_program_unit(addr, value, width) {
+                    Some(status) => FlashState::ProgramError { status },
+                    None => FlashState::ReadArray,
+                };
+                return;
+            }
+            FlashState::UnlockBypassProgram => {
+                self.flash_state = match self.flash_program_unit(addr, value, width) {
+                    Some(status) => FlashState::ProgramError { status },
+                    None => FlashState::UnlockBypass,
+                };
+                return;
+            }
+            FlashState::WriteBufferCount => {
+                let remaining = ((value & 0x1F) as usize) + 1;
+                self.flash_state = FlashState::WriteBufferData {
+                    remaining,
+                    entries: Vec::with_capacity(remaining),
+                };
+                return;
+            }
+            FlashState::WriteBufferData {
+                mut remaining,
+                mut entries,
+            } => {
+                entries.push((addr, value, width));
+                remaining -= 1;
+                self.flash_state = if remaining == 0 {
+                    FlashState::WriteBufferConfirm { entries }
+                } else {
+                    FlashState::WriteBufferData { remaining, entries }
+                };
+                return;
+            }
+            FlashState::WriteBufferConfirm { entries } => {
+                let mut err_status = None;
+                if cmd == 0x29 {
+                    for (a, v, w) in entries {
+                        if let Some(st) = self.flash_program_unit(a, v, w) {
+                            err_status = Some(st);
+                        }
+                    }
+                }
+                self.flash_state = match err_status {
+                    Some(status) => FlashState::ProgramError { status },
+                    None => FlashState::ReadArray,
+                };
+                return;
+            }
+            other => {
+                self.flash_state = other;
+            }
+        }
+
+        // Standard Spansion/AMD unlock addresses decode A10..A0 (`& 0x7FF`)
+        let word_addr = (addr >> 1) & 0x7FF;
+
+        if cmd == 0xF0 {
+            self.flash_state = FlashState::ReadArray;
+            return;
+        }
+
+        match self.flash_state {
+            FlashState::ReadArray | FlashState::Autoselect | FlashState::CfiQuery => {
+                if word_addr == 0x555 && cmd == 0xAA {
+                    self.flash_state = FlashState::Unlock1;
+                } else if word_addr == 0x55 && cmd == 0x98 {
+                    self.flash_state = FlashState::CfiQuery;
+                }
+            }
+            FlashState::ProgramError { .. } => {
+                // Remains in error state until 0xF0 Reset (handled above)
+            }
+            FlashState::Unlock1 => {
+                if word_addr == 0x2AA && cmd == 0x55 {
+                    self.flash_state = FlashState::Unlock2;
+                } else {
+                    self.flash_state = FlashState::ReadArray;
+                }
+            }
+            FlashState::Unlock2 => {
+                if cmd == 0x25 {
+                    self.flash_state = FlashState::WriteBufferCount;
+                } else if word_addr == 0x555 {
+                    match cmd {
+                        0x90 => self.flash_state = FlashState::Autoselect,
+                        0xA0 => self.flash_state = FlashState::Program,
+                        0x80 => self.flash_state = FlashState::EraseSetup,
+                        0x20 => self.flash_state = FlashState::UnlockBypass,
+                        _ => self.flash_state = FlashState::ReadArray,
+                    }
+                } else {
+                    self.flash_state = FlashState::ReadArray;
+                }
+            }
+            FlashState::UnlockBypass => match cmd {
+                0xA0 => self.flash_state = FlashState::UnlockBypassProgram,
+                0x80 => self.flash_state = FlashState::UnlockBypassErase,
+                0x90 => self.flash_state = FlashState::UnlockBypassReset,
+                0x25 => self.flash_state = FlashState::WriteBufferCount,
+                _ => {}
+            },
+            FlashState::UnlockBypassErase => {
+                if cmd == 0x30 {
+                    self.flash_erase_sector(addr);
+                } else if cmd == 0x10 {
+                    self.flash.fill(0xFF);
+                    self.flash_dirty_sectors = u64::MAX;
+                }
+                self.flash_state = FlashState::UnlockBypass;
+            }
+            FlashState::UnlockBypassReset => {
+                if cmd == 0x00 {
+                    self.flash_state = FlashState::ReadArray;
+                } else {
+                    self.flash_state = FlashState::UnlockBypass;
+                }
+            }
+            FlashState::EraseSetup => {
+                if word_addr == 0x555 && cmd == 0xAA {
+                    self.flash_state = FlashState::EraseUnlock1;
+                } else {
+                    self.flash_state = FlashState::ReadArray;
+                }
+            }
+            FlashState::EraseUnlock1 => {
+                if word_addr == 0x2AA && cmd == 0x55 {
+                    self.flash_state = FlashState::EraseUnlock2;
+                } else {
+                    self.flash_state = FlashState::ReadArray;
+                }
+            }
+            FlashState::EraseUnlock2 => {
+                if cmd == 0x30 {
+                    self.flash_erase_sector(addr);
+                } else if word_addr == 0x555 && cmd == 0x10 {
+                    self.flash.fill(0xFF);
+                    self.flash_dirty_sectors = u64::MAX;
+                }
+                self.flash_state = FlashState::ReadArray;
+            }
+            FlashState::Program
+            | FlashState::UnlockBypassProgram
+            | FlashState::WriteBufferCount
+            | FlashState::WriteBufferData { .. }
+            | FlashState::WriteBufferConfirm { .. } => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmu_utlb_translates_p0_pages() {
+        let mut bus = Bus::new();
+        bus.ram[0x1234] = 0xAB;
+
+        // Map virtual 0x0030_0000 -> physical 0x0800_1000 (4 KiB page, PR=1 priv RW, D=1)
+        bus.pteh = 0x0030_0000;
+        bus.ptel = 0x0800_1000 | (1 << 8) | (1 << 5) | (1 << 4) | (1 << 2); // V=1, PR=1, SZ0=1, D=1
+        bus.ldtlb();
+        bus.mmucr |= 1; // Enable MMU (AT=1)
+
+        assert_eq!(bus.read8(0x0030_0234), Ok(0xAB));
+        assert!(matches!(
+            bus.read8(0x0040_0000),
+            Err(BusError::TlbMiss {
+                addr: 0x0040_0000,
+                is_write: false
+            })
+        ));
+
+        // User mode cannot read PR=1 page -> TlbProtection
+        bus.privileged = false;
+        assert!(matches!(
+            bus.read8(0x0030_0234),
+            Err(BusError::TlbProtection {
+                addr: 0x0030_0234,
+                is_write: false
+            })
+        ));
+        // User mode cannot access P1/P2 -> AddressError
+        assert!(matches!(
+            bus.read8(0x8800_0000),
+            Err(BusError::AddressError {
+                addr: 0x8800_0000,
+                is_write: false
+            })
+        ));
+
+        // Clean writable page (PR=3, D=0) raises InitialPageWrite on write
+        bus.privileged = true;
+        bus.pteh = 0x0031_0000;
+        bus.ptel = 0x0800_2000 | (1 << 8) | (3 << 5) | (1 << 4); // V=1, PR=3, SZ0=1, D=0
+        bus.ldtlb();
+        assert_eq!(
+            bus.write8(0x0031_0000, 0x55),
+            Err(BusError::InitialPageWrite { addr: 0x0031_0000 })
+        );
+
+        // Associative UTLB purge invalidates matching entry
+        bus.write32(0xF600_0080, 0x0030_0000).unwrap(); // A=1, V=0
+        assert!(matches!(
+            bus.read8(0x0030_0234),
+            Err(BusError::TlbMiss { .. })
+        ));
+    }
+
+    #[test]
+    fn dmac_copies_memory_and_sets_te() {
+        let mut bus = Bus::new();
+        for i in 0..16u8 {
+            bus.ram[0x100 + i as usize] = 0xA0 + i;
+        }
+        // Channel 4 base = 0xFE00_8070 (SAR, DAR, TCR, CHCR)
+        bus.write32(0xFE00_8070, 0x8800_0100).unwrap();
+        bus.write32(0xFE00_8074, 0x8800_0200).unwrap();
+        bus.write32(0xFE00_8078, 4).unwrap(); // 4 x 4-byte transfers
+        // DM=1 (bits 15..14), SM=1 (bits 13..12), TS=2 (4B, bits 4..3), DE=1 (bit 0)
+        bus.write32(0xFE00_807C, (1 << 14) | (1 << 12) | (2 << 3) | 1)
+            .unwrap();
+
+        assert_eq!(bus.read32(0xFE00_807C).unwrap() & 2, 2); // TE set
+        assert_eq!(&bus.ram[0x200..0x210], &bus.ram[0x100..0x110]);
+    }
+
+    #[test]
+    fn adc_completes_conversion_with_healthy_battery() {
+        let mut bus = Bus::new();
+        bus.write16(0xA44A_0000, 0x0020).unwrap(); // ADST
+        assert_ne!(bus.read16(0xA44A_0060).unwrap() & 0x8000, 0); // ADF set
+        assert_eq!(bus.read16(0xA44A_0004).unwrap(), 0xFFC0);
+    }
+
+    #[test]
+    fn backlight_tracks_port_n_bit_4_active_low() {
+        let mut bus = Bus::new();
+        assert!(!bus.is_backlight_on());
+        bus.write8(0xA405_0138, 0x07).unwrap();
+        assert!(bus.is_backlight_on());
+        bus.write8(0xA405_0138, 0x17).unwrap();
+        assert!(!bus.is_backlight_on());
+        // Writing Port N must preserve Port P hardware-ID strap pin at 0xA405_013A
+        assert_eq!(bus.read8(0xA405_013A).unwrap() & 1, 1);
+    }
+
+    #[test]
+    fn nor_flash_programs_0xf0_words_supports_cfi_buffer_and_dq5_error() {
+        let mut bus = Bus::new();
+        // Program a word ending in 0xF0 using 0xAAAA / 0x5554 (A10..A0 decode)
+        bus.write16(0xA000_AAAA, 0x00AA).unwrap();
+        bus.write16(0xA000_5554, 0x0055).unwrap();
+        bus.write16(0xA000_AAAA, 0x00A0).unwrap();
+        bus.write16(0xA028_0000, 0x12F0).unwrap();
+        assert_eq!(bus.read16(0xA028_0000).unwrap(), 0x12F0);
+        assert_ne!(bus.take_flash_dirty() & (1u64 << 0x28), 0);
+
+        // Attempting to program 0xFFFF over 0x12F0 triggers DQ5=1, DQ7=0 until 0xF0 reset
+        bus.write16(0xA000_0AAA, 0x00AA).unwrap();
+        bus.write16(0xA000_0554, 0x0055).unwrap();
+        bus.write16(0xA000_0AAA, 0x00A0).unwrap();
+        bus.write16(0xA028_0000, 0xFFFF).unwrap();
+        let st = bus.read16(0xA028_0000).unwrap();
+        assert_eq!(st & 0x00A0, 0x0020); // DQ5=1, DQ7=0 (!bit7 of 0xFFFF)
+        bus.write16(0xA000_0000, 0x00F0).unwrap();
+        assert_eq!(bus.read16(0xA028_0000).unwrap(), 0x12F0);
+
+        // Sector erase restores sector to 0xFFFF
+        bus.write16(0xA000_0AAA, 0x00AA).unwrap();
+        bus.write16(0xA000_0554, 0x0055).unwrap();
+        bus.write16(0xA000_0AAA, 0x0080).unwrap();
+        bus.write16(0xA000_0AAA, 0x00AA).unwrap();
+        bus.write16(0xA000_0554, 0x0055).unwrap();
+        bus.write16(0xA028_0000, 0x0030).unwrap();
+        assert_eq!(bus.read16(0xA028_0000).unwrap(), 0xFFFF);
+
+        // Write-to-buffer (2 words)
+        bus.write16(0xA000_0AAA, 0x00AA).unwrap();
+        bus.write16(0xA000_0554, 0x0055).unwrap();
+        bus.write16(0xA028_0000, 0x0025).unwrap();
+        bus.write16(0xA028_0000, 0x0001).unwrap(); // 2 words (count - 1 = 1)
+        bus.write16(0xA028_0010, 0xCAFE).unwrap();
+        bus.write16(0xA028_0012, 0xBABE).unwrap();
+        bus.write16(0xA028_0000, 0x0029).unwrap(); // confirm
+        assert_eq!(bus.read16(0xA028_0010).unwrap(), 0xCAFE);
+        assert_eq!(bus.read16(0xA028_0012).unwrap(), 0xBABE);
+
+        // CFI Query returns 'Q', 'R', 'Y'
+        bus.write16(0xA000_00AA, 0x0098).unwrap();
+        assert_eq!(bus.read16(0xA000_0020).unwrap(), b'Q' as u16);
+        assert_eq!(bus.read16(0xA000_0022).unwrap(), b'R' as u16);
+        assert_eq!(bus.read16(0xA000_0024).unwrap(), b'Y' as u16);
+        bus.write16(0xA000_0000, 0x00F0).unwrap();
+    }
+}

@@ -1,0 +1,19 @@
+# Build outputs
+/target
+/web/dist
+/web/node_modules
+/web/src/wasm
+
+# Local ROM dumps and save data (never commit copyrighted firmware)
+*.rom
+*.bin
+*.fls
+*.g1a
+*.g1m
+*.g2m
+/roms/
+
+# OS & editor artifacts
+.DS_Store
+*.swp
+.direnv/

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>SH7305 Calculator Emulator</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <img src="/icon.svg" alt="" width="22" height="22" />
+          <strong>SH7305</strong>
+          <span id="rom-badge" class="badge">Test ROM</span>
+        </div>
+        <div class="toolbar">
+          <label class="btn primary">
+            Load ROM
+            <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
+          </label>
+          <button id="btn-test-rom" class="btn" title="Switch back to built-in SH-4A test ROM">
+            Test ROM
+          </button>
+          <button id="btn-backlight" class="btn" title="Toggle LCD backlight">Backlight</button>
+          <button id="btn-reset" class="btn">Reset</button>
+          <button id="btn-debug-toggle" class="btn">Debugger</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="calc-stage">
+          <div class="calc-shell" id="calc-shell">
+            <div class="calc-header">
+              <span class="model-tag">SH7305</span>
+              <span class="spec-tag">GII · 128×64</span>
+            </div>
+
+            <div class="calc-upper">
+              <div class="lcd-bezel" id="lcd-bezel">
+                <canvas id="lcd-canvas" width="640" height="320" aria-label="128 by 64 LCD screen"></canvas>
+              </div>
+              <div class="lcd-subtag">SH-4A DOT MATRIX GRAPHIC</div>
+              <div class="keypad-upper" id="keypad-upper"></div>
+            </div>
+
+            <div class="keypad-lower" id="keypad-lower"></div>
+          </div>
+          <p class="hint">
+            Drop a ROM file onto the calculator or click <strong>Load ROM</strong>. Press <strong>SHIFT + OPTN</strong> (or <code>s</code> then <code>o</code>) for the hardware backlight.
+          </p>
+        </section>
+
+        <aside class="debugger hidden" id="debugger-panel">
+          <div class="dbg-controls">
+            <button id="dbg-pause" class="btn">Pause</button>
+            <button id="dbg-step1" class="btn">Step 1</button>
+            <button id="dbg-step100" class="btn">Step 100</button>
+            <button id="dbg-save-ram" class="btn">Save State</button>
+            <button id="dbg-clear-storage" class="btn danger">Clear Saved</button>
+          </div>
+
+          <div class="dbg-section">
+            <h3>CPU State</h3>
+            <pre id="dbg-regs" class="mono"></pre>
+          </div>
+
+          <div class="dbg-section">
+            <h3>Disassembly @ PC</h3>
+            <pre id="dbg-disasm" class="mono"></pre>
+          </div>
+
+          <div class="dbg-section">
+            <div class="dbg-row">
+              <h3>Memory</h3>
+              <input id="dbg-mem-addr" type="text" value="88000000" spellcheck="false" />
+            </div>
+            <pre id="dbg-mem" class="mono"></pre>
+          </div>
+
+          <div class="dbg-section">
+            <h3>Unhandled MMIO Log</h3>
+            <pre id="dbg-mmio" class="mono"></pre>
+          </div>
+        </aside>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

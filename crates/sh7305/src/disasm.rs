@@ -1,0 +1,222 @@
+//! Lightweight SH-4A instruction disassembler for the debugger UI.
+
+pub fn disassemble(op: u16, pc: u32) -> String {
+    let n = (op >> 8) & 0xF;
+    let m = (op >> 4) & 0xF;
+    let d4 = op & 0xF;
+    let d8 = op & 0xFF;
+    let s8 = (d8 as i8) as i32;
+    let s12 = (((op & 0x0FFF) as i16) << 4) >> 4;
+
+    match op {
+        0x0009 => "nop".into(),
+        0x000B => "rts".into(),
+        0x001B => "sleep".into(),
+        0x002B => "rte".into(),
+        0x0038 => "ldtlb".into(),
+        0x0008 => "clrt".into(),
+        0x0018 => "sett".into(),
+        0x0028 => "clrmac".into(),
+        0x0048 => "clrs".into(),
+        0x0058 => "sets".into(),
+        0x0019 => "div0u".into(),
+        _ => match op >> 12 {
+            0x0 => match op & 0xF {
+                0x2 => match m {
+                    0x0 => format!("stc sr, r{n}"),
+                    0x1 => format!("stc gbr, r{n}"),
+                    0x2 => format!("stc vbr, r{n}"),
+                    0x3 => format!("stc ssr, r{n}"),
+                    0x4 => format!("stc spc, r{n}"),
+                    0x5 => format!("stc mod, r{n}"),
+                    0x6 => format!("stc rs, r{n}"),
+                    0x7 => format!("stc re, r{n}"),
+                    0x8..=0xF => format!("stc r{}_bank, r{n}", m - 8),
+                    _ => format!(".word 0x{op:04X}"),
+                },
+                0x3 => match m {
+                    0x0 => format!("bsrf r{n}"),
+                    0x2 => format!("braf r{n}"),
+                    0x8 => format!("pref @r{n}"),
+                    0x9 => format!("ocbi @r{n}"),
+                    0xA => format!("ocbp @r{n}"),
+                    0xB => format!("ocbwb @r{n}"),
+                    0xC => format!("movca.l r0, @r{n}"),
+                    _ => format!(".word 0x{op:04X}"),
+                },
+                0x4 => format!("mov.b r{m}, @(r0,r{n})"),
+                0x5 => format!("mov.w r{m}, @(r0,r{n})"),
+                0x6 => format!("mov.l r{m}, @(r0,r{n})"),
+                0x7 => format!("mul.l r{m}, r{n}"),
+                0x9 => match m {
+                    0x2 => format!("movt r{n}"),
+                    _ => format!(".word 0x{op:04X}"),
+                },
+                0xA => match m {
+                    0x0 => format!("sts mach, r{n}"),
+                    0x1 => format!("sts macl, r{n}"),
+                    0x2 => format!("sts pr, r{n}"),
+                    0x3 => format!("stc sgr, r{n}"),
+                    0x4 => format!("stc tbr, r{n}"),
+                    0xF => format!("stc dbr, r{n}"),
+                    _ => format!(".word 0x{op:04X}"),
+                },
+                0xC => format!("mov.b @(r0,r{m}), r{n}"),
+                0xD => format!("mov.w @(r0,r{m}), r{n}"),
+                0xE => format!("mov.l @(r0,r{m}), r{n}"),
+                _ => format!(".word 0x{op:04X}"),
+            },
+            0x1 => format!("mov.l r{m}, @({},r{n})", d4 * 4),
+            0x2 => match op & 0xF {
+                0x0 => format!("mov.b r{m}, @r{n}"),
+                0x1 => format!("mov.w r{m}, @r{n}"),
+                0x2 => format!("mov.l r{m}, @r{n}"),
+                0x4 => format!("mov.b r{m}, @-r{n}"),
+                0x5 => format!("mov.w r{m}, @-r{n}"),
+                0x6 => format!("mov.l r{m}, @-r{n}"),
+                0x7 => format!("div0s r{m}, r{n}"),
+                0x8 => format!("tst r{m}, r{n}"),
+                0x9 => format!("and r{m}, r{n}"),
+                0xA => format!("xor r{m}, r{n}"),
+                0xB => format!("or r{m}, r{n}"),
+                0xC => format!("cmp/str r{m}, r{n}"),
+                0xD => format!("xtrct r{m}, r{n}"),
+                0xE => format!("mulu.w r{m}, r{n}"),
+                0xF => format!("muls.w r{m}, r{n}"),
+                _ => format!(".word 0x{op:04X}"),
+            },
+            0x3 => match op & 0xF {
+                0x0 => format!("cmp/eq r{m}, r{n}"),
+                0x2 => format!("cmp/hs r{m}, r{n}"),
+                0x3 => format!("cmp/ge r{m}, r{n}"),
+                0x4 => format!("div1 r{m}, r{n}"),
+                0x5 => format!("dmulu.l r{m}, r{n}"),
+                0x6 => format!("cmp/hi r{m}, r{n}"),
+                0x7 => format!("cmp/gt r{m}, r{n}"),
+                0x8 => format!("sub r{m}, r{n}"),
+                0xA => format!("subc r{m}, r{n}"),
+                0xB => format!("subv r{m}, r{n}"),
+                0xC => format!("add r{m}, r{n}"),
+                0xD => format!("dmuls.l r{m}, r{n}"),
+                0xE => format!("addc r{m}, r{n}"),
+                0xF => format!("addv r{m}, r{n}"),
+                _ => format!(".word 0x{op:04X}"),
+            },
+            0x4 => match op & 0xFF {
+                0x00 => format!("shll r{n}"),
+                0x01 => format!("shlr r{n}"),
+                0x04 => format!("rotl r{n}"),
+                0x05 => format!("rotr r{n}"),
+                0x08 => format!("shll2 r{n}"),
+                0x09 => format!("shlr2 r{n}"),
+                0x0B => format!("jsr @r{n}"),
+                0x0E => format!("ldc r{n}, sr"),
+                0x10 => format!("dt r{n}"),
+                0x11 => format!("cmp/pz r{n}"),
+                0x15 => format!("cmp/pl r{n}"),
+                0x18 => format!("shll8 r{n}"),
+                0x19 => format!("shlr8 r{n}"),
+                0x1E => format!("ldc r{n}, gbr"),
+                0x20 => format!("shal r{n}"),
+                0x21 => format!("shar r{n}"),
+                0x22 => format!("sts.l pr, @-r{n}"),
+                0x24 => format!("rotcl r{n}"),
+                0x25 => format!("rotcr r{n}"),
+                0x26 => format!("lds.l @r{n}+, pr"),
+                0x28 => format!("shll16 r{n}"),
+                0x29 => format!("shlr16 r{n}"),
+                0x2A => format!("lds r{n}, pr"),
+                0x2B => format!("jmp @r{n}"),
+                0x2E => format!("ldc r{n}, vbr"),
+                0xA9 => format!("movua.l @r{n}, r0"),
+                0xE9 => format!("movua.l @r{n}+, r0"),
+                _ => format!("op4 0x{op:04X}"),
+            },
+            0x5 => format!("mov.l @({},r{m}), r{n}", d4 * 4),
+            0x6 => match op & 0xF {
+                0x0 => format!("mov.b @r{m}, r{n}"),
+                0x1 => format!("mov.w @r{m}, r{n}"),
+                0x2 => format!("mov.l @r{m}, r{n}"),
+                0x3 => format!("mov r{m}, r{n}"),
+                0x4 => format!("mov.b @r{m}+, r{n}"),
+                0x5 => format!("mov.w @r{m}+, r{n}"),
+                0x6 => format!("mov.l @r{m}+, r{n}"),
+                0x7 => format!("not r{m}, r{n}"),
+                0x8 => format!("swap.b r{m}, r{n}"),
+                0x9 => format!("swap.w r{m}, r{n}"),
+                0xA => format!("negc r{m}, r{n}"),
+                0xB => format!("neg r{m}, r{n}"),
+                0xC => format!("extu.b r{m}, r{n}"),
+                0xD => format!("extu.w r{m}, r{n}"),
+                0xE => format!("exts.b r{m}, r{n}"),
+                0xF => format!("exts.w r{m}, r{n}"),
+                _ => unreachable!(),
+            },
+            0x7 => format!("add #{s8}, r{n}"),
+            0x8 => match n {
+                0x0 => format!("mov.b r0, @({d4},r{m})"),
+                0x1 => format!("mov.w r0, @({},r{m})", d4 * 2),
+                0x4 => format!("mov.b @({d4},r{m}), r0"),
+                0x5 => format!("mov.w @({},r{m}), r0", d4 * 2),
+                0x8 => format!("cmp/eq #{s8}, r0"),
+                0x9 => format!(
+                    "bt 0x{:08X}",
+                    pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
+                ),
+                0xB => format!(
+                    "bf 0x{:08X}",
+                    pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
+                ),
+                0xD => format!(
+                    "bt/s 0x{:08X}",
+                    pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
+                ),
+                0xF => format!(
+                    "bf/s 0x{:08X}",
+                    pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
+                ),
+                _ => format!(".word 0x{op:04X}"),
+            },
+            0x9 => {
+                let target = pc.wrapping_add(4).wrapping_add((d8 as u32) * 2);
+                format!("mov.w @(0x{target:08X}), r{n}")
+            }
+            0xA => {
+                let target = pc.wrapping_add(4).wrapping_add((s12 as i32 * 2) as u32);
+                format!("bra 0x{target:08X}")
+            }
+            0xB => {
+                let target = pc.wrapping_add(4).wrapping_add((s12 as i32 * 2) as u32);
+                format!("bsr 0x{target:08X}")
+            }
+            0xC => match n {
+                0x0 => format!("mov.b r0, @({d8},gbr)"),
+                0x1 => format!("mov.w r0, @({},gbr)", d8 * 2),
+                0x2 => format!("mov.l r0, @({},gbr)", d8 * 4),
+                0x3 => format!("trapa #0x{d8:02X}"),
+                0x4 => format!("mov.b @({d8},gbr), r0"),
+                0x5 => format!("mov.w @({},gbr), r0", d8 * 2),
+                0x6 => format!("mov.l @({},gbr), r0", d8 * 4),
+                0x7 => {
+                    let target = (pc.wrapping_add(4) & !3).wrapping_add((d8 as u32) * 4);
+                    format!("mova @(0x{target:08X}), r0")
+                }
+                0x8 => format!("tst #0x{d8:02X}, r0"),
+                0x9 => format!("and #0x{d8:02X}, r0"),
+                0xA => format!("xor #0x{d8:02X}, r0"),
+                0xB => format!("or #0x{d8:02X}, r0"),
+                0xC => format!("tst.b #0x{d8:02X}, @(r0,gbr)"),
+                0xD => format!("and.b #0x{d8:02X}, @(r0,gbr)"),
+                0xE => format!("xor.b #0x{d8:02X}, @(r0,gbr)"),
+                0xF => format!("or.b #0x{d8:02X}, @(r0,gbr)"),
+                _ => unreachable!(),
+            },
+            0xD => {
+                let target = (pc.wrapping_add(4) & !3).wrapping_add((d8 as u32) * 4);
+                format!("mov.l @(0x{target:08X}), r{n}")
+            }
+            0xE => format!("mov #{s8}, r{n}"),
+            _ => format!(".word 0x{op:04X}"),
+        },
+    }
+}

@@ -1,0 +1,178 @@
+//! WebAssembly bindings exposing the SH7305 emulator to the browser frontend.
+
+use sh7305::Machine;
+use sh7305::lcd::{LCD_HEIGHT, LCD_VISIBLE_COLS};
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub struct Emulator {
+    machine: Machine,
+    framebuffer: [u8; LCD_HEIGHT * LCD_VISIBLE_COLS],
+}
+
+#[wasm_bindgen]
+impl Emulator {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        let mut machine = Machine::new();
+        machine.load_test_rom();
+        Self {
+            machine,
+            framebuffer: [0; LCD_HEIGHT * LCD_VISIBLE_COLS],
+        }
+    }
+
+    pub fn load_rom(&mut self, data: &[u8]) {
+        self.machine.load_rom(data);
+    }
+
+    pub fn load_test_rom(&mut self) {
+        self.machine.load_test_rom();
+    }
+
+    pub fn reset(&mut self) {
+        self.machine.reset();
+    }
+
+    pub fn step_cycles(&mut self, cycles: u32) -> u32 {
+        self.machine.step_cycles(cycles)
+    }
+
+    pub fn step_instruction(&mut self) -> u32 {
+        self.machine.step_instruction()
+    }
+
+    pub fn set_key(&mut self, row: u8, col: u8, pressed: bool) {
+        self.machine.set_key(row, col, pressed);
+    }
+
+    pub fn clear_keys(&mut self) {
+        self.machine.clear_keys();
+    }
+
+    pub fn is_using_test_rom(&self) -> bool {
+        self.machine.using_test_rom
+    }
+
+    pub fn is_lcd_on(&self) -> bool {
+        self.machine.bus.lcd.is_on()
+    }
+
+    pub fn is_backlight_on(&self) -> bool {
+        self.machine.is_backlight_on()
+    }
+
+    pub fn lcd_contrast(&self) -> u8 {
+        self.machine.bus.lcd.contrast()
+    }
+
+    pub fn take_lcd_dirty(&mut self) -> bool {
+        self.machine.bus.lcd.take_dirty()
+    }
+
+    /// Returns the 1024-byte packed 128x64 monochrome framebuffer (MSB = leftmost pixel).
+    pub fn framebuffer(&mut self) -> Vec<u8> {
+        self.machine.copy_framebuffer(&mut self.framebuffer);
+        self.framebuffer.to_vec()
+    }
+
+    pub fn pc(&self) -> u32 {
+        self.machine.cpu.pc
+    }
+
+    pub fn sr(&self) -> u32 {
+        self.machine.cpu.sr
+    }
+
+    pub fn pr(&self) -> u32 {
+        self.machine.cpu.pr
+    }
+
+    pub fn vbr(&self) -> u32 {
+        self.machine.cpu.vbr
+    }
+
+    pub fn gbr(&self) -> u32 {
+        self.machine.cpu.gbr
+    }
+
+    pub fn cycles(&self) -> f64 {
+        self.machine.cpu.cycles as f64
+    }
+
+    pub fn registers(&self) -> Vec<u32> {
+        self.machine.cpu.r.to_vec()
+    }
+
+    pub fn peek_memory(&self, addr: u32, len: usize) -> Vec<u8> {
+        let clamped = len.min(4096);
+        (0..clamped)
+            .map(|i| self.machine.bus.peek8(addr.wrapping_add(i as u32)))
+            .collect()
+    }
+
+    pub fn disassemble(&self, addr: u32, count: usize) -> String {
+        self.machine
+            .disassemble_at(addr, count.min(64))
+            .into_iter()
+            .map(|(pc, op, text)| format!("{pc:08X}: {op:04X}  {text}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn mmio_log(&self) -> String {
+        self.machine.bus.mmio_log_lines().join("\n")
+    }
+
+    pub fn last_illegal(&self) -> String {
+        match self.machine.cpu.last_illegal {
+            Some((pc, op)) => format!("0x{pc:08X}: 0x{op:04X}"),
+            None => String::new(),
+        }
+    }
+
+    pub fn export_ram(&self) -> Vec<u8> {
+        self.machine.export_ram().to_vec()
+    }
+
+    pub fn import_ram(&mut self, data: &[u8]) {
+        self.machine.import_ram(data);
+    }
+
+    pub fn export_flash(&self) -> Vec<u8> {
+        self.machine.export_flash().to_vec()
+    }
+
+    pub fn take_flash_dirty(&mut self) -> bool {
+        self.machine.take_flash_dirty() != 0
+    }
+
+    pub fn export_state(&self) -> Vec<u8> {
+        self.machine.export_state()
+    }
+
+    pub fn import_state(&mut self, data: &[u8]) -> bool {
+        self.machine.import_state(data).is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_rtc_datetime(
+        &mut self,
+        year: u16,
+        month: u8,
+        day: u8,
+        weekday: u8,
+        hour: u8,
+        min: u8,
+        sec: u8,
+    ) {
+        self.machine
+            .set_rtc_datetime(year, month, day, weekday, hour, min, sec);
+    }
+}
+
+impl Default for Emulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}

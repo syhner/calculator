@@ -1,0 +1,1589 @@
+//! Renesas SH-4A (SH7305) big-endian CPU core.
+
+use crate::bus::{Bus, BusError};
+
+pub const SR_T: u32 = 1 << 0;
+pub const SR_S: u32 = 1 << 1;
+pub const SR_IMASK_MASK: u32 = 0xF << 4;
+pub const SR_Q: u32 = 1 << 8;
+pub const SR_M: u32 = 1 << 9;
+pub const SR_FD: u32 = 1 << 15;
+pub const SR_BL: u32 = 1 << 28;
+pub const SR_RB: u32 = 1 << 29;
+pub const SR_MD: u32 = 1 << 30;
+const SR_VALID_MASK: u32 = 0x7000_83F3;
+
+pub const RESET_PC: u32 = 0xA000_0000;
+pub const RESET_SR: u32 = SR_MD | SR_RB | SR_BL | SR_IMASK_MASK; // 0x7000_00F0
+
+#[derive(Clone, Debug)]
+pub struct Cpu {
+    pub r: [u32; 16],
+    pub r_bank: [u32; 8],
+    pub pc: u32,
+    pub pr: u32,
+    pub gbr: u32,
+    pub vbr: u32,
+    pub sgr: u32,
+    pub dbr: u32,
+    pub tbr: u32,
+    pub mod_reg: u32,
+    pub rs: u32,
+    pub re: u32,
+    pub ssr: u32,
+    pub spc: u32,
+    pub sr: u32,
+    pub mach: u32,
+    pub macl: u32,
+
+    pub sleeping: bool,
+    pub halted: bool,
+    pub cycles: u64,
+    /// Load-locked reservation flag set by `MOVLI.L` and consumed by `MOVCO.L`.
+    pub ll_active: bool,
+
+    /// Pending branch target while executing a delay slot instruction.
+    pub(crate) delayed_target: Option<u32>,
+    /// Address of the branch instruction that opened the current delay slot (for exception SPC).
+    pub(crate) branch_pc: u32,
+    /// Last unhandled/illegal opcode address for debugger diagnostics.
+    pub last_illegal: Option<(u32, u16)>,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cpu {
+    pub fn new() -> Self {
+        Self {
+            r: [0; 16],
+            r_bank: [0; 8],
+            pc: RESET_PC,
+            pr: 0,
+            gbr: 0,
+            vbr: 0,
+            sgr: 0,
+            dbr: 0,
+            tbr: 0,
+            mod_reg: 0,
+            rs: 0,
+            re: 0,
+            ssr: 0,
+            spc: 0,
+            sr: RESET_SR,
+            mach: 0,
+            macl: 0,
+            sleeping: false,
+            halted: false,
+            cycles: 0,
+            ll_active: false,
+            delayed_target: None,
+            branch_pc: 0,
+            last_illegal: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline]
+    pub fn t_bit(&self) -> bool {
+        (self.sr & SR_T) != 0
+    }
+
+    #[inline]
+    pub fn set_t(&mut self, value: bool) {
+        if value {
+            self.sr |= SR_T;
+        } else {
+            self.sr &= !SR_T;
+        }
+    }
+
+    #[inline]
+    pub fn imask(&self) -> u8 {
+        ((self.sr >> 4) & 0xF) as u8
+    }
+
+    #[inline]
+    pub fn privileged(&self) -> bool {
+        (self.sr & SR_MD) != 0
+    }
+
+    #[inline]
+    fn active_bank(sr: u32) -> bool {
+        (sr & SR_MD) != 0 && (sr & SR_RB) != 0
+    }
+
+    /// Updates SR and automatically swaps R0..R7 with R0_BANK..R7_BANK when active bank flips.
+    pub fn set_sr(&mut self, new_sr: u32) {
+        let masked = new_sr & SR_VALID_MASK;
+        if Self::active_bank(self.sr) != Self::active_bank(masked) {
+            for i in 0..8 {
+                std::mem::swap(&mut self.r[i], &mut self.r_bank[i]);
+            }
+        }
+        self.sr = masked;
+    }
+
+    /// Checks and services a pending hardware interrupt if priority > `SR.IMASK`.
+    /// Per SH-4A spec, a pending unmasked interrupt cancels `SLEEP` even when `SR.BL == 1`,
+    /// while vectoring is deferred until `SR.BL == 0`.
+    pub fn check_interrupt(&mut self, bus: &mut Bus) -> bool {
+        if self.delayed_target.is_some() {
+            return false;
+        }
+        let Some(irq) = bus.intc.highest_pending(self.imask()) else {
+            return false;
+        };
+        self.sleeping = false;
+        if (self.sr & SR_BL) != 0 {
+            return false;
+        }
+        bus.intevt = irq.intevt;
+        self.ll_active = false;
+        self.spc = self.pc;
+        self.ssr = self.sr;
+        self.sgr = self.r[15];
+        self.set_sr(self.sr | SR_MD | SR_RB | SR_BL);
+        bus.privileged = self.privileged();
+        self.pc = self.vbr.wrapping_add(0x600);
+        true
+    }
+
+    fn raise_exception(&mut self, bus: &mut Bus, expevt: u32, vector_offset: u32, spc: u32) {
+        bus.expevt = expevt;
+        self.ll_active = false;
+        self.spc = spc;
+        self.ssr = self.sr;
+        self.sgr = self.r[15];
+        self.delayed_target = None;
+        self.set_sr(self.sr | SR_MD | SR_RB | SR_BL);
+        bus.privileged = self.privileged();
+        self.pc = self.vbr.wrapping_add(vector_offset);
+    }
+
+    fn handle_bus_error(&mut self, bus: &mut Bus, err: BusError, fault_pc: u32) {
+        let spc = if self.delayed_target.is_some() {
+            self.branch_pc
+        } else {
+            fault_pc
+        };
+        match err {
+            BusError::TlbMiss { is_write, .. } => {
+                let code = if is_write { 0x060 } else { 0x040 };
+                self.raise_exception(bus, code, 0x400, spc);
+            }
+            BusError::TlbProtection { is_write, .. } => {
+                let code = if is_write { 0x0C0 } else { 0x0A0 };
+                self.raise_exception(bus, code, 0x100, spc);
+            }
+            BusError::InitialPageWrite { .. } => {
+                self.raise_exception(bus, 0x080, 0x100, spc);
+            }
+            BusError::AddressError { is_write, addr } => {
+                bus.tea = addr;
+                let code = if is_write { 0x100 } else { 0x0E0 };
+                self.raise_exception(bus, code, 0x100, spc);
+            }
+        }
+    }
+
+    /// Executes a single SH-4A instruction. Returns cycles consumed (1..=4).
+    pub fn step(&mut self, bus: &mut Bus) -> u32 {
+        if self.halted {
+            return 1;
+        }
+        if self.sleeping {
+            self.cycles += 1;
+            return 1;
+        }
+
+        let current_pc = self.pc;
+        let in_delay_slot = self.delayed_target.is_some();
+        bus.privileged = self.privileged();
+
+        let op = match bus.read16(current_pc) {
+            Ok(v) => v,
+            Err(err) => {
+                self.handle_bus_error(bus, err, current_pc);
+                self.cycles += 2;
+                return 2;
+            }
+        };
+
+        let next_pc = current_pc.wrapping_add(2);
+        let mut jump_immediate: Option<u32> = None;
+        let mut new_delayed: Option<u32> = None;
+
+        if let Err(err) = self.execute(
+            op,
+            current_pc,
+            in_delay_slot,
+            bus,
+            &mut jump_immediate,
+            &mut new_delayed,
+        ) {
+            self.handle_bus_error(bus, err, current_pc);
+            self.cycles += 2;
+            return 2;
+        }
+        bus.privileged = self.privileged();
+
+        // Advance PC
+        if let Some(target) = jump_immediate {
+            self.delayed_target = None;
+            self.pc = target;
+        } else if in_delay_slot {
+            self.pc = self.delayed_target.take().unwrap_or(next_pc);
+        } else if let Some(target) = new_delayed {
+            self.branch_pc = current_pc;
+            self.delayed_target = Some(target);
+            self.pc = next_pc;
+        } else {
+            self.pc = next_pc;
+        }
+
+        self.cycles += 1;
+        // Service any already-pending unmasked interrupt immediately (e.g. right after LDC SR / RTE clears SR.BL)
+        if !bus.intc.pending.is_empty() && self.delayed_target.is_none() && (self.sr & SR_BL) == 0 {
+            self.check_interrupt(bus);
+        }
+        1
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &mut self,
+        op: u16,
+        pc: u32,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+        new_delayed: &mut Option<u32>,
+    ) -> Result<(), BusError> {
+        let n = ((op >> 8) & 0xF) as usize;
+        let m = ((op >> 4) & 0xF) as usize;
+        let d4 = (op & 0xF) as u32;
+        let d8 = (op & 0xFF) as u32;
+        let s8 = (op as i8) as i32 as u32;
+
+        match op >> 12 {
+            0x0 => self.exec_0(op, pc, n, m, in_delay_slot, bus, jump_immediate, new_delayed)?,
+            // 1nmd: MOV.L Rm, @(disp*4, Rn)
+            0x1 => {
+                let addr = self.r[n].wrapping_add(d4 * 4);
+                bus.write32(addr, self.r[m])?;
+            }
+            0x2 => self.exec_2(op, pc, n, m, in_delay_slot, bus, jump_immediate)?,
+            0x3 => self.exec_3(op, pc, n, m, in_delay_slot, bus, jump_immediate),
+            0x4 => self.exec_4(op, pc, n, m, in_delay_slot, bus, jump_immediate, new_delayed)?,
+            // 5nmd: MOV.L @(disp*4, Rm), Rn
+            0x5 => {
+                let addr = self.r[m].wrapping_add(d4 * 4);
+                self.r[n] = bus.read32(addr)?;
+            }
+            0x6 => self.exec_6(op, n, m, bus)?,
+            // 7nii: ADD #imm, Rn
+            0x7 => {
+                self.r[n] = self.r[n].wrapping_add(s8);
+            }
+            0x8 => self.exec_8(
+                op,
+                pc,
+                n,
+                m,
+                d4,
+                s8,
+                in_delay_slot,
+                bus,
+                jump_immediate,
+                new_delayed,
+            )?,
+            // 9ndd: MOV.W @(disp*2, PC), Rn
+            0x9 => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = pc.wrapping_add(4).wrapping_add(d8 * 2);
+                let val = bus.read16(addr)? as i16 as i32 as u32;
+                self.r[n] = val;
+            }
+            // Addd: BRA disp (delayed)
+            0xA => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                let disp = ((((op & 0x0FFF) as i16) << 4) >> 4) as i32;
+                *new_delayed = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
+            }
+            // Bddd: BSR disp (delayed)
+            0xB => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                let disp = ((((op & 0x0FFF) as i16) << 4) >> 4) as i32;
+                self.pr = pc.wrapping_add(4);
+                *new_delayed = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
+            }
+            0xC => self.exec_c(op, pc, n, d8, in_delay_slot, bus, jump_immediate)?,
+            // Dndd: MOV.L @(disp*4, PC), Rn
+            0xD => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = (pc.wrapping_add(4) & !3).wrapping_add(d8 * 4);
+                self.r[n] = bus.read32(addr)?;
+            }
+            // Enii: MOV #imm, Rn
+            0xE => {
+                self.r[n] = s8;
+            }
+            // Fxxx: FPU/DSP (FPU not present on SH7305; DSP unimplemented)
+            _ => {
+                self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_0(
+        &mut self,
+        op: u16,
+        pc: u32,
+        n: usize,
+        m: usize,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+        new_delayed: &mut Option<u32>,
+    ) -> Result<(), BusError> {
+        match op {
+            0x0008 => self.set_t(false), // CLRT
+            0x0018 => self.set_t(true),  // SETT
+            0x0028 => {
+                self.mach = 0;
+                self.macl = 0;
+            } // CLRMAC
+            0x0038 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                bus.ldtlb();
+            } // LDTLB
+            0x0048 => self.sr &= !SR_S,  // CLRS
+            0x0058 => self.sr |= SR_S,   // SETS
+            0x0009 => {}                 // NOP
+            0x0019 => self.sr &= !(SR_M | SR_Q | SR_T), // DIV0U
+            0x000B => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                *new_delayed = Some(self.pr);
+            } // RTS
+            0x001B => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.sleeping = true;
+            } // SLEEP
+            0x002B => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                // RTE: restore SR from SSR and delayed branch to SPC
+                let target = self.spc;
+                self.set_sr(self.ssr);
+                *new_delayed = Some(target);
+            }
+            0x00AB => {} // SYNCO (SH-4A memory barrier)
+            _ => match op & 0xF {
+                0x2 => match m {
+                    0x0 => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.sr;
+                    }
+                    0x1 => self.r[n] = self.gbr,
+                    0x2 => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.vbr;
+                    }
+                    0x3 => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.ssr;
+                    }
+                    0x4 => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.spc;
+                    }
+                    0x5 => self.r[n] = self.mod_reg,
+                    0x6 => self.r[n] = self.rs,
+                    0x7 => self.r[n] = self.re,
+                    0x8..=0xF => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.r_bank[m - 8];
+                    }
+                    _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+                },
+                0x3 => match m {
+                    // BSRF Rn
+                    0x0 => {
+                        if in_delay_slot {
+                            self.slot_illegal(pc, op, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.pr = pc.wrapping_add(4);
+                        *new_delayed = Some(pc.wrapping_add(4).wrapping_add(self.r[n]));
+                    }
+                    // BRAF Rn
+                    0x2 => {
+                        if in_delay_slot {
+                            self.slot_illegal(pc, op, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        *new_delayed = Some(pc.wrapping_add(4).wrapping_add(self.r[n]));
+                    }
+                    // MOVLI.L @Rn, R0 (SH-4A LL/SC load)
+                    0x6 => {
+                        self.r[0] = bus.read32(self.r[n])?;
+                        self.ll_active = true;
+                    }
+                    // MOVCO.L R0, @Rn (SH-4A LL/SC store)
+                    0x7 => {
+                        if self.ll_active {
+                            bus.write32(self.r[n], self.r[0])?;
+                            self.set_t(true);
+                        } else {
+                            self.set_t(false);
+                        }
+                        self.ll_active = false;
+                    }
+                    // Cache hints (PREF, OCBI, OCBP, OCBWB, PREFI, ICBI)
+                    0x8 | 0x9 | 0xA | 0xB | 0xD | 0xE => {}
+                    // MOVCA.L R0, @Rn
+                    0xC => {
+                        bus.write32(self.r[n], self.r[0])?;
+                    }
+                    _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+                },
+                // MOV.{B,W,L} Rm, @(R0, Rn)
+                0x4 => bus.write8(self.r[0].wrapping_add(self.r[n]), self.r[m] as u8)?,
+                0x5 => bus.write16(self.r[0].wrapping_add(self.r[n]), self.r[m] as u16)?,
+                0x6 => bus.write32(self.r[0].wrapping_add(self.r[n]), self.r[m])?,
+                // MUL.L Rm, Rn
+                0x7 => {
+                    self.macl = self.r[n].wrapping_mul(self.r[m]);
+                }
+                // 0nm9: MOVT Rn (0n29)
+                0x9 if m == 0x2 => {
+                    self.r[n] = if self.t_bit() { 1 } else { 0 };
+                }
+                // STS / STC (SGR, TBR, DBR)
+                0xA => match m {
+                    0x0 => self.r[n] = self.mach,
+                    0x1 => self.r[n] = self.macl,
+                    0x2 => self.r[n] = self.pr,
+                    0x3 => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.sgr;
+                    }
+                    0x4 => self.r[n] = self.tbr,
+                    0xF => {
+                        if !self.privileged() {
+                            self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                            return Ok(());
+                        }
+                        self.r[n] = self.dbr;
+                    }
+                    _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+                },
+                // MOV.{B,W,L} @(R0, Rm), Rn
+                0xC => {
+                    let v = bus.read8(self.r[0].wrapping_add(self.r[m]))?;
+                    self.r[n] = (v as i8) as i32 as u32;
+                }
+                0xD => {
+                    let v = bus.read16(self.r[0].wrapping_add(self.r[m]))?;
+                    self.r[n] = (v as i16) as i32 as u32;
+                }
+                0xE => {
+                    self.r[n] = bus.read32(self.r[0].wrapping_add(self.r[m]))?;
+                }
+                // MAC.L @Rm+, @Rn+ (with SR.S 48-bit saturation)
+                0xF => {
+                    let addr_n = self.r[n];
+                    let addr_m = if n == m {
+                        self.r[m].wrapping_add(4)
+                    } else {
+                        self.r[m]
+                    };
+                    let a = bus.read32(addr_n)? as i32 as i64;
+                    let b = bus.read32(addr_m)? as i32 as i64;
+                    self.r[n] = self.r[n].wrapping_add(4);
+                    self.r[m] = self.r[m].wrapping_add(4);
+                    let mac = (((self.mach as u64) << 32) | (self.macl as u64)) as i64;
+                    let prod = a * b;
+                    let res = if (self.sr & SR_S) != 0 {
+                        const MIN_48: i64 = -(1i64 << 47);
+                        const MAX_48: i64 = (1i64 << 47) - 1;
+                        let sum = (mac as i128) + (prod as i128);
+                        sum.clamp(MIN_48 as i128, MAX_48 as i128) as i64
+                    } else {
+                        mac.wrapping_add(prod)
+                    };
+                    self.mach = ((res as u64) >> 32) as u32;
+                    self.macl = res as u32;
+                }
+                _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+            },
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_2(
+        &mut self,
+        op: u16,
+        pc: u32,
+        n: usize,
+        m: usize,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+    ) -> Result<(), BusError> {
+        match op & 0xF {
+            0x0 => bus.write8(self.r[n], self.r[m] as u8)?,
+            0x1 => bus.write16(self.r[n], self.r[m] as u16)?,
+            0x2 => bus.write32(self.r[n], self.r[m])?,
+            0x4 => {
+                let addr = self.r[n].wrapping_sub(1);
+                bus.write8(addr, self.r[m] as u8)?;
+                self.r[n] = addr;
+            }
+            0x5 => {
+                let addr = self.r[n].wrapping_sub(2);
+                bus.write16(addr, self.r[m] as u16)?;
+                self.r[n] = addr;
+            }
+            0x6 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.r[m])?;
+                self.r[n] = addr;
+            }
+            // DIV0S Rm, Rn
+            0x7 => {
+                let q = (self.r[n] & 0x8000_0000) != 0;
+                let mb = (self.r[m] & 0x8000_0000) != 0;
+                self.sr = (self.sr & !(SR_Q | SR_M | SR_T))
+                    | if q { SR_Q } else { 0 }
+                    | if mb { SR_M } else { 0 }
+                    | if q != mb { SR_T } else { 0 };
+            }
+            // TST Rm, Rn
+            0x8 => self.set_t((self.r[n] & self.r[m]) == 0),
+            // AND Rm, Rn
+            0x9 => self.r[n] &= self.r[m],
+            // XOR Rm, Rn
+            0xA => self.r[n] ^= self.r[m],
+            // OR Rm, Rn
+            0xB => self.r[n] |= self.r[m],
+            // CMP/STR Rm, Rn (any matching byte)
+            0xC => {
+                let diff = self.r[n] ^ self.r[m];
+                let hit = (diff & 0xFF) == 0
+                    || ((diff >> 8) & 0xFF) == 0
+                    || ((diff >> 16) & 0xFF) == 0
+                    || ((diff >> 24) & 0xFF) == 0;
+                self.set_t(hit);
+            }
+            // XTRCT Rm, Rn
+            0xD => {
+                self.r[n] = ((self.r[m] & 0xFFFF) << 16) | ((self.r[n] >> 16) & 0xFFFF);
+            }
+            // MULU.W Rm, Rn
+            0xE => {
+                let a = self.r[n] & 0xFFFF;
+                let b = self.r[m] & 0xFFFF;
+                self.macl = a.wrapping_mul(b);
+            }
+            // MULS.W Rm, Rn
+            0xF => {
+                let a = (self.r[n] as i16) as i32;
+                let b = (self.r[m] as i16) as i32;
+                self.macl = a.wrapping_mul(b) as u32;
+            }
+            _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_3(
+        &mut self,
+        op: u16,
+        pc: u32,
+        n: usize,
+        m: usize,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+    ) {
+        match op & 0xF {
+            0x0 => self.set_t(self.r[n] == self.r[m]), // CMP/EQ
+            0x2 => self.set_t(self.r[n] >= self.r[m]), // CMP/HS
+            0x3 => self.set_t((self.r[n] as i32) >= (self.r[m] as i32)), // CMP/GE
+            0x4 => self.div1(n, m),                    // DIV1
+            0x5 => {
+                // DMULU.L Rm, Rn
+                let prod = (self.r[n] as u64) * (self.r[m] as u64);
+                self.mach = (prod >> 32) as u32;
+                self.macl = prod as u32;
+            }
+            0x6 => self.set_t(self.r[n] > self.r[m]), // CMP/HI
+            0x7 => self.set_t((self.r[n] as i32) > (self.r[m] as i32)), // CMP/GT
+            0x8 => self.r[n] = self.r[n].wrapping_sub(self.r[m]), // SUB
+            0xA => {
+                // SUBC Rm, Rn
+                let borrow = if self.t_bit() { 1u64 } else { 0u64 };
+                let rn = self.r[n] as u64;
+                let rm = self.r[m] as u64;
+                let res = rn.wrapping_sub(rm).wrapping_sub(borrow);
+                self.r[n] = res as u32;
+                self.set_t(rn < rm + borrow);
+            }
+            0xB => {
+                // SUBV Rm, Rn
+                let (res, overflow) = (self.r[n] as i32).overflowing_sub(self.r[m] as i32);
+                self.r[n] = res as u32;
+                self.set_t(overflow);
+            }
+            0xC => self.r[n] = self.r[n].wrapping_add(self.r[m]), // ADD
+            0xD => {
+                // DMULS.L Rm, Rn
+                let prod = ((self.r[n] as i32) as i64) * ((self.r[m] as i32) as i64);
+                self.mach = ((prod as u64) >> 32) as u32;
+                self.macl = prod as u32;
+            }
+            0xE => {
+                // ADDC Rm, Rn
+                let carry = if self.t_bit() { 1u64 } else { 0u64 };
+                let sum = (self.r[n] as u64) + (self.r[m] as u64) + carry;
+                self.r[n] = sum as u32;
+                self.set_t((sum >> 32) != 0);
+            }
+            0xF => {
+                // ADDV Rm, Rn
+                let (res, overflow) = (self.r[n] as i32).overflowing_add(self.r[m] as i32);
+                self.r[n] = res as u32;
+                self.set_t(overflow);
+            }
+            _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+        }
+    }
+
+    /// Exact SH-4 1-bit non-restoring division step (`DIV1 Rm, Rn`).
+    fn div1(&mut self, n: usize, m: usize) {
+        let old_q = (self.sr & SR_Q) != 0;
+        let mb = (self.sr & SR_M) != 0;
+        let mut q = (self.r[n] & 0x8000_0000) != 0;
+
+        self.r[n] = (self.r[n] << 1) | if self.t_bit() { 1 } else { 0 };
+        let tmp0 = self.r[n];
+
+        if old_q == mb {
+            // Subtract Rm
+            let (diff, borrow) = tmp0.overflowing_sub(self.r[m]);
+            self.r[n] = diff;
+            if !old_q {
+                q ^= borrow;
+            } else {
+                q = !(q ^ borrow);
+            }
+        } else {
+            // Add Rm
+            let (sum, carry) = tmp0.overflowing_add(self.r[m]);
+            self.r[n] = sum;
+            if !old_q {
+                q = !(q ^ carry);
+            } else {
+                q ^= carry;
+            }
+        }
+
+        if q {
+            self.sr |= SR_Q;
+        } else {
+            self.sr &= !SR_Q;
+        }
+        self.set_t(q == mb);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_4(
+        &mut self,
+        op: u16,
+        pc: u32,
+        n: usize,
+        m: usize,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+        new_delayed: &mut Option<u32>,
+    ) -> Result<(), BusError> {
+        let low = op & 0xFF;
+        // Handle 4nmC (SHAD), 4nmD (SHLD), 4nmF (MAC.W) first since m is a register
+        match op & 0xF {
+            0xC => {
+                // SHAD Rm, Rn (arithmetic dynamic shift)
+                let s = self.r[m] as i32;
+                self.r[n] = if s >= 0 {
+                    self.r[n] << (s & 0x1F)
+                } else if (s & 0x1F) == 0 {
+                    if (self.r[n] & 0x8000_0000) != 0 {
+                        0xFFFF_FFFF
+                    } else {
+                        0
+                    }
+                } else {
+                    ((self.r[n] as i32) >> ((!s & 0x1F) + 1)) as u32
+                };
+                return Ok(());
+            }
+            0xD => {
+                // SHLD Rm, Rn (logical dynamic shift)
+                let s = self.r[m] as i32;
+                self.r[n] = if s >= 0 {
+                    self.r[n] << (s & 0x1F)
+                } else if (s & 0x1F) == 0 {
+                    0
+                } else {
+                    self.r[n] >> ((!s & 0x1F) + 1)
+                };
+                return Ok(());
+            }
+            0xF => {
+                // MAC.W @Rm+, @Rn+ (with SR.S 32-bit saturation)
+                let addr_n = self.r[n];
+                let addr_m = if n == m {
+                    self.r[m].wrapping_add(2)
+                } else {
+                    self.r[m]
+                };
+                let a = bus.read16(addr_n)? as i16 as i64;
+                let b = bus.read16(addr_m)? as i16 as i64;
+                self.r[n] = self.r[n].wrapping_add(2);
+                self.r[m] = self.r[m].wrapping_add(2);
+                let prod = a * b;
+                if (self.sr & SR_S) != 0 {
+                    let sum = (self.macl as i32 as i64) + prod;
+                    if sum > i32::MAX as i64 {
+                        self.macl = i32::MAX as u32;
+                        self.mach |= 1;
+                    } else if sum < i32::MIN as i64 {
+                        self.macl = i32::MIN as u32;
+                        self.mach |= 1;
+                    } else {
+                        self.macl = sum as i32 as u32;
+                    }
+                } else {
+                    let mac = (((self.mach as u64) << 32) | (self.macl as u64)) as i64;
+                    let res = mac.wrapping_add(prod);
+                    self.mach = ((res as u64) >> 32) as u32;
+                    self.macl = res as u32;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        match low {
+            // Shifts & rotates
+            0x00 => {
+                // SHLL
+                self.set_t((self.r[n] & 0x8000_0000) != 0);
+                self.r[n] <<= 1;
+            }
+            0x01 => {
+                // SHLR
+                self.set_t((self.r[n] & 1) != 0);
+                self.r[n] >>= 1;
+            }
+            0x04 => {
+                // ROTL
+                let bit = (self.r[n] & 0x8000_0000) != 0;
+                self.set_t(bit);
+                self.r[n] = (self.r[n] << 1) | if bit { 1 } else { 0 };
+            }
+            0x05 => {
+                // ROTR
+                let bit = (self.r[n] & 1) != 0;
+                self.set_t(bit);
+                self.r[n] = (self.r[n] >> 1) | if bit { 0x8000_0000 } else { 0 };
+            }
+            0x08 => self.r[n] <<= 2,  // SHLL2
+            0x09 => self.r[n] >>= 2,  // SHLR2
+            0x18 => self.r[n] <<= 8,  // SHLL8
+            0x19 => self.r[n] >>= 8,  // SHLR8
+            0x28 => self.r[n] <<= 16, // SHLL16
+            0x29 => self.r[n] >>= 16, // SHLR16
+            0x20 => {
+                // SHAL
+                self.set_t((self.r[n] & 0x8000_0000) != 0);
+                self.r[n] <<= 1;
+            }
+            0x21 => {
+                // SHAR
+                self.set_t((self.r[n] & 1) != 0);
+                self.r[n] = ((self.r[n] as i32) >> 1) as u32;
+            }
+            0x24 => {
+                // ROTCL
+                let bit = (self.r[n] & 0x8000_0000) != 0;
+                let old_t = self.t_bit();
+                self.r[n] = (self.r[n] << 1) | if old_t { 1 } else { 0 };
+                self.set_t(bit);
+            }
+            0x25 => {
+                // ROTCR
+                let bit = (self.r[n] & 1) != 0;
+                let old_t = self.t_bit();
+                self.r[n] = (self.r[n] >> 1) | if old_t { 0x8000_0000 } else { 0 };
+                self.set_t(bit);
+            }
+            // DT Rn
+            0x10 => {
+                self.r[n] = self.r[n].wrapping_sub(1);
+                self.set_t(self.r[n] == 0);
+            }
+            // CMP/PZ Rn (>= 0)
+            0x11 => self.set_t((self.r[n] as i32) >= 0),
+            // CMP/PL Rn (> 0)
+            0x15 => self.set_t((self.r[n] as i32) > 0),
+            // TAS.B @Rn
+            0x1B => {
+                let v = bus.read8(self.r[n])?;
+                self.set_t(v == 0);
+                bus.write8(self.r[n], v | 0x80)?;
+            }
+            // JSR @Rn
+            0x0B => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.pr = pc.wrapping_add(4);
+                *new_delayed = Some(self.r[n]);
+            }
+            // JMP @Rn
+            0x2B => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                *new_delayed = Some(self.r[n]);
+            }
+            // MOVUA.L @Rn, R0 (SH-4A unaligned 32-bit load)
+            0xA9 => {
+                let a = self.r[n];
+                let b0 = bus.read8(a)?;
+                let b1 = bus.read8(a.wrapping_add(1))?;
+                let b2 = bus.read8(a.wrapping_add(2))?;
+                let b3 = bus.read8(a.wrapping_add(3))?;
+                self.r[0] = u32::from_be_bytes([b0, b1, b2, b3]);
+            }
+            // MOVUA.L @Rn+, R0 (SH-4A unaligned 32-bit load with post-increment)
+            0xE9 => {
+                let a = self.r[n];
+                let b0 = bus.read8(a)?;
+                let b1 = bus.read8(a.wrapping_add(1))?;
+                let b2 = bus.read8(a.wrapping_add(2))?;
+                let b3 = bus.read8(a.wrapping_add(3))?;
+                self.r[n] = a.wrapping_add(4);
+                self.r[0] = u32::from_be_bytes([b0, b1, b2, b3]);
+            }
+            // STS.L {MACH,MACL,PR,SGR,DBR}, @-Rn
+            0x02 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.mach)?;
+                self.r[n] = addr;
+            }
+            0x12 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.macl)?;
+                self.r[n] = addr;
+            }
+            0x22 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.pr)?;
+                self.r[n] = addr;
+            }
+            0x32 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.sgr)?;
+                self.r[n] = addr;
+            }
+            0xF2 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dbr)?;
+                self.r[n] = addr;
+            }
+            // STC.L {SR,GBR,VBR,SSR,SPC,MOD,RS,RE,R0..7_BANK}, @-Rn
+            0x03 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.sr)?;
+                self.r[n] = addr;
+            }
+            0x13 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.gbr)?;
+                self.r[n] = addr;
+            }
+            0x23 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.vbr)?;
+                self.r[n] = addr;
+            }
+            0x33 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.ssr)?;
+                self.r[n] = addr;
+            }
+            0x43 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.spc)?;
+                self.r[n] = addr;
+            }
+            0x53 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.mod_reg)?;
+                self.r[n] = addr;
+            }
+            0x63 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.rs)?;
+                self.r[n] = addr;
+            }
+            0x73 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.re)?;
+                self.r[n] = addr;
+            }
+            0x83 | 0x93 | 0xA3 | 0xB3 | 0xC3 | 0xD3 | 0xE3 | 0xF3 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let bank_idx = ((low >> 4) - 8) as usize;
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.r_bank[bank_idx])?;
+                self.r[n] = addr;
+            }
+            // LDS.L @Rn+, {MACH,MACL,PR}
+            0x06 => {
+                self.mach = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x16 => {
+                self.macl = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x26 => {
+                self.pr = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            // LDS Rn, {MACH,MACL,PR,TBR}
+            0x0A => self.mach = self.r[n],
+            0x1A => self.macl = self.r[n],
+            0x2A => self.pr = self.r[n],
+            0x4A => self.tbr = self.r[n],
+            // LDC.L @Rn+, {SR,GBR,VBR,SSR,SPC,MOD,RS,RE,DBR,R0..7_BANK}
+            0x07 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let v = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+                self.set_sr(v);
+            }
+            0x17 => {
+                self.gbr = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x27 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.vbr = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x37 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.ssr = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x47 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.spc = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x57 => {
+                self.mod_reg = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x67 => {
+                self.rs = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x77 => {
+                self.re = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0xF6 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.dbr = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x87 | 0x97 | 0xA7 | 0xB7 | 0xC7 | 0xD7 | 0xE7 | 0xF7 => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let bank_idx = ((low >> 4) - 8) as usize;
+                let v = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+                self.r_bank[bank_idx] = v;
+            }
+            // LDC Rn, {SR,GBR,VBR,SSR,SPC,MOD,RS,RE,DBR,R0..7_BANK}
+            0x0E => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.set_sr(self.r[n]);
+            }
+            0x1E => self.gbr = self.r[n],
+            0x2E => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.vbr = self.r[n];
+            }
+            0x3E => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.ssr = self.r[n];
+            }
+            0x4E => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.spc = self.r[n];
+            }
+            0x5E => self.mod_reg = self.r[n],
+            0x6E => self.rs = self.r[n],
+            0x7E => self.re = self.r[n],
+            0xFA => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.dbr = self.r[n];
+            }
+            0x8E | 0x9E | 0xAE | 0xBE | 0xCE | 0xDE | 0xEE | 0xFE => {
+                if !self.privileged() {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                    return Ok(());
+                }
+                let bank_idx = ((low >> 4) - 8) as usize;
+                self.r_bank[bank_idx] = self.r[n];
+            }
+            _ => {
+                self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_6(&mut self, op: u16, n: usize, m: usize, bus: &mut Bus) -> Result<(), BusError> {
+        match op & 0xF {
+            0x0 => self.r[n] = (bus.read8(self.r[m])? as i8) as i32 as u32,
+            0x1 => self.r[n] = (bus.read16(self.r[m])? as i16) as i32 as u32,
+            0x2 => self.r[n] = bus.read32(self.r[m])?,
+            0x3 => self.r[n] = self.r[m],
+            0x4 => {
+                let v = (bus.read8(self.r[m])? as i8) as i32 as u32;
+                self.r[m] = self.r[m].wrapping_add(1);
+                self.r[n] = v;
+            }
+            0x5 => {
+                let v = (bus.read16(self.r[m])? as i16) as i32 as u32;
+                self.r[m] = self.r[m].wrapping_add(2);
+                self.r[n] = v;
+            }
+            0x6 => {
+                let v = bus.read32(self.r[m])?;
+                self.r[m] = self.r[m].wrapping_add(4);
+                self.r[n] = v;
+            }
+            0x7 => self.r[n] = !self.r[m],
+            0x8 => {
+                let v = self.r[m];
+                self.r[n] = (v & 0xFFFF_0000) | ((v & 0xFF) << 8) | ((v >> 8) & 0xFF);
+            }
+            0x9 => {
+                self.r[n] = self.r[m].rotate_left(16);
+            }
+            0xA => {
+                // NEGC Rm, Rn
+                let borrow = if self.t_bit() { 1u64 } else { 0u64 };
+                let rm = self.r[m] as u64;
+                let res = 0u64.wrapping_sub(rm).wrapping_sub(borrow);
+                self.r[n] = res as u32;
+                self.set_t(rm + borrow != 0);
+            }
+            0xB => self.r[n] = 0u32.wrapping_sub(self.r[m]),
+            0xC => self.r[n] = self.r[m] & 0xFF,
+            0xD => self.r[n] = self.r[m] & 0xFFFF,
+            0xE => self.r[n] = (self.r[m] as i8) as i32 as u32,
+            0xF => self.r[n] = (self.r[m] as i16) as i32 as u32,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_8(
+        &mut self,
+        op: u16,
+        pc: u32,
+        sub: usize,
+        m: usize,
+        d4: u32,
+        s8: u32,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+        new_delayed: &mut Option<u32>,
+    ) -> Result<(), BusError> {
+        match sub {
+            0x0 => bus.write8(self.r[m].wrapping_add(d4), self.r[0] as u8)?,
+            0x1 => bus.write16(self.r[m].wrapping_add(d4 * 2), self.r[0] as u16)?,
+            0x4 => {
+                self.r[0] = (bus.read8(self.r[m].wrapping_add(d4))? as i8) as i32 as u32;
+            }
+            0x5 => {
+                self.r[0] = (bus.read16(self.r[m].wrapping_add(d4 * 2))? as i16) as i32 as u32;
+            }
+            0x8 => self.set_t(self.r[0] == s8),
+            // BT disp (no delay slot)
+            0x9 => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                if self.t_bit() {
+                    let disp = (op as i8) as i32;
+                    *jump_immediate = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
+                }
+            }
+            // BF disp (no delay slot)
+            0xB => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                if !self.t_bit() {
+                    let disp = (op as i8) as i32;
+                    *jump_immediate = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
+                }
+            }
+            // BT/S disp (delayed)
+            0xD => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                if self.t_bit() {
+                    let disp = (op as i8) as i32;
+                    *new_delayed = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
+                }
+            }
+            // BF/S disp (delayed)
+            0xF => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                if !self.t_bit() {
+                    let disp = (op as i8) as i32;
+                    *new_delayed = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
+                }
+            }
+            _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_c(
+        &mut self,
+        op: u16,
+        pc: u32,
+        sub: usize,
+        d8: u32,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+    ) -> Result<(), BusError> {
+        match sub {
+            0x0 => bus.write8(self.gbr.wrapping_add(d8), self.r[0] as u8)?,
+            0x1 => bus.write16(self.gbr.wrapping_add(d8 * 2), self.r[0] as u16)?,
+            0x2 => bus.write32(self.gbr.wrapping_add(d8 * 4), self.r[0])?,
+            // TRAPA #imm
+            0x3 => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                bus.tra = d8 << 2;
+                self.raise_exception(bus, 0x160, 0x100, pc.wrapping_add(2));
+                *jump_immediate = Some(self.pc);
+            }
+            0x4 => self.r[0] = (bus.read8(self.gbr.wrapping_add(d8))? as i8) as i32 as u32,
+            0x5 => self.r[0] = (bus.read16(self.gbr.wrapping_add(d8 * 2))? as i16) as i32 as u32,
+            0x6 => self.r[0] = bus.read32(self.gbr.wrapping_add(d8 * 4))?,
+            // MOVA @(disp*4, PC), R0
+            0x7 => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                self.r[0] = (pc.wrapping_add(4) & !3).wrapping_add(d8 * 4);
+            }
+            0x8 => self.set_t((self.r[0] & d8) == 0),
+            0x9 => self.r[0] &= d8,
+            0xA => self.r[0] ^= d8,
+            0xB => self.r[0] |= d8,
+            0xC => {
+                let v = bus.read8(self.r[0].wrapping_add(self.gbr))?;
+                self.set_t((v & (d8 as u8)) == 0);
+            }
+            0xD => {
+                let addr = self.r[0].wrapping_add(self.gbr);
+                let v = bus.read8(addr)?;
+                bus.write8(addr, v & (d8 as u8))?;
+            }
+            0xE => {
+                let addr = self.r[0].wrapping_add(self.gbr);
+                let v = bus.read8(addr)?;
+                bus.write8(addr, v ^ (d8 as u8))?;
+            }
+            0xF => {
+                let addr = self.r[0].wrapping_add(self.gbr);
+                let v = bus.read8(addr)?;
+                bus.write8(addr, v | (d8 as u8))?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn illegal(
+        &mut self,
+        pc: u32,
+        op: u16,
+        in_delay_slot: bool,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+    ) {
+        self.last_illegal = Some((pc, op));
+        if in_delay_slot {
+            self.raise_exception(bus, 0x1A0, 0x100, self.branch_pc);
+        } else {
+            self.raise_exception(bus, 0x180, 0x100, pc);
+        }
+        *jump_immediate = Some(self.pc);
+    }
+
+    fn slot_illegal(
+        &mut self,
+        pc: u32,
+        op: u16,
+        bus: &mut Bus,
+        jump_immediate: &mut Option<u32>,
+    ) {
+        self.last_illegal = Some((pc, op));
+        self.raise_exception(bus, 0x1A0, 0x100, self.branch_pc);
+        *jump_immediate = Some(self.pc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_ops(bus: &mut Bus, ops: &[u16]) {
+        for (i, &op) in ops.iter().enumerate() {
+            let bytes = op.to_be_bytes();
+            bus.flash[i * 2] = bytes[0];
+            bus.flash[i * 2 + 1] = bytes[1];
+        }
+    }
+
+    #[test]
+    fn arithmetic_and_delayed_branch() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        // 0: mov #10, r1        (E10A)
+        // 2: mov #0, r2         (E200)
+        // loop (4):
+        // 4: add r1, r2         (321C)
+        // 6: dt r1              (4110)
+        // 8: bf/s 4             (8FFC) -> disp = -4 (pc=8 -> 8+4+(-8)=4)
+        // A: nop                (0009)
+        // C: nop                (0009)
+        load_ops(
+            &mut bus,
+            &[0xE10A, 0xE200, 0x321C, 0x4110, 0x8FFC, 0x0009, 0x0009],
+        );
+
+        for _ in 0..50 {
+            if cpu.pc == 0xA000_000C {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.r[1], 0);
+        assert_eq!(cpu.r[2], 55); // 10 + 9 + ... + 1
+        assert_eq!(cpu.pc, 0xA000_000C);
+    }
+
+    #[test]
+    fn sh4_unsigned_division_using_div1() {
+        // Compute 100 / 7 = 14 remainder 2 using SH-4 DIV0U + 32x (ROTCL + DIV1)
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        let mut ops = vec![0x0019u16]; // DIV0U
+        for _ in 0..32 {
+            ops.push(0x4124); // ROTCL R1 (dividend/quotient)
+            ops.push(0x3234); // DIV1 R3, R2 (remainder, divisor)
+        }
+        ops.push(0x4124); // final ROTCL R1
+        load_ops(&mut bus, &ops);
+
+        cpu.r[1] = 100; // dividend
+        cpu.r[2] = 0; // high/remainder
+        cpu.r[3] = 7; // divisor
+
+        for _ in 0..ops.len() {
+            cpu.step(&mut bus);
+        }
+        // Non-restoring division: quotient is exact in R1; if T == 0, restore remainder with +R3
+        let rem = if cpu.t_bit() {
+            cpu.r[2]
+        } else {
+            cpu.r[2].wrapping_add(cpu.r[3])
+        };
+        assert_eq!(cpu.r[1], 14);
+        assert_eq!(rem, 2);
+    }
+
+    #[test]
+    fn trapa_and_rte_swap_register_banks() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        // Set VBR = 0xA000_0000, clear RB=0 and BL=0 so TRAPA flips RB to 1
+        cpu.vbr = 0xA000_0000;
+        cpu.set_sr(SR_MD);
+        cpu.r[0] = 0x1234_5678;
+
+        // 0x000: trapa #0x20 (C320)
+        // 0x002: nop         (0009)
+        load_ops(&mut bus, &[0xC320, 0x0009]);
+
+        // Handler at 0x100: mov #0x42, r0 (E042); rte (002B); nop (0009)
+        for (i, &op) in [0xE042u16, 0x002B, 0x0009].iter().enumerate() {
+            let b = op.to_be_bytes();
+            bus.flash[0x100 + i * 2] = b[0];
+            bus.flash[0x100 + i * 2 + 1] = b[1];
+        }
+
+        cpu.step(&mut bus); // TRAPA
+        assert_eq!(cpu.pc, 0xA000_0100);
+        assert_eq!(bus.tra, 0x20 << 2);
+        assert_eq!(bus.expevt, 0x160);
+
+        cpu.step(&mut bus); // mov #0x42, r0 (in bank 1)
+        assert_eq!(cpu.r[0], 0x42);
+
+        cpu.step(&mut bus); // rte
+        cpu.step(&mut bus); // delay slot nop -> returns to 0xA000_0002 with bank 0 restored
+        assert_eq!(cpu.pc, 0xA000_0002);
+        assert_eq!(cpu.r[0], 0x1234_5678);
+    }
+
+    #[test]
+    fn movua_reads_unaligned_big_endian() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        bus.ram[1..5].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        cpu.r[1] = 0x8800_0001; // unaligned
+        // 41A9: movua.l @r1, r0; 41E9: movua.l @r1+, r0
+        load_ops(&mut bus, &[0x41A9, 0x41E9]);
+
+        cpu.step(&mut bus);
+        assert_eq!(cpu.r[0], 0xDEAD_BEEF);
+        assert_eq!(cpu.r[1], 0x8800_0001);
+
+        cpu.r[0] = 0;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.r[0], 0xDEAD_BEEF);
+        assert_eq!(cpu.r[1], 0x8800_0005);
+    }
+
+    #[test]
+    fn mac_saturation_respects_sr_s() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        // Put 0x7FFF (32767) and 0x7FFF in RAM for MAC.W
+        bus.ram[0..4].copy_from_slice(&[0x7F, 0xFF, 0x7F, 0xFF]);
+        cpu.r[1] = 0x8800_0000;
+        cpu.r[2] = 0x8800_0002;
+        cpu.macl = 0x7FFF_0000; // near i32::MAX
+        cpu.mach = 0x0000_0000;
+        // 0058: sets; 412F: mac.w @r2+, @r1+
+        load_ops(&mut bus, &[0x0058, 0x412F]);
+
+        cpu.step(&mut bus); // SETS
+        cpu.step(&mut bus); // MAC.W (overflows i32::MAX -> clamps, sets MACH bit 0)
+        assert_eq!(cpu.macl, i32::MAX as u32);
+        assert_eq!(cpu.mach, 1);
+    }
+
+    #[test]
+    fn movli_movco_tracks_reservation() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        bus.ram[0..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        cpu.r[1] = 0x8800_0000;
+        // 0173: movco.l r0, @r1 (no reservation -> T=0, no write)
+        // 0163: movli.l @r1, r0 (sets reservation)
+        // E055: mov #0x55, r0
+        // 0173: movco.l r0, @r1 (succeeds -> T=1, writes 0x55)
+        load_ops(&mut bus, &[0x0173, 0x0163, 0xE055, 0x0173]);
+
+        cpu.r[0] = 0x99;
+        cpu.step(&mut bus);
+        assert!(!cpu.t_bit());
+        assert_eq!(bus.read32(0x8800_0000).unwrap(), 0x1122_3344);
+
+        cpu.step(&mut bus); // movli.l
+        assert_eq!(cpu.r[0], 0x1122_3344);
+        cpu.step(&mut bus); // mov #0x55, r0
+        cpu.step(&mut bus); // movco.l
+        assert!(cpu.t_bit());
+        assert_eq!(bus.read32(0x8800_0000).unwrap(), 0x55);
+    }
+
+    #[test]
+    fn slot_illegal_and_user_mode_privilege_checks() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        cpu.vbr = 0xA000_0000;
+        // BRA +0 (A000) followed by RTS (000B) in delay slot -> slot illegal (0x1A0)
+        load_ops(&mut bus, &[0xA000, 0x000B]);
+        cpu.step(&mut bus); // BRA
+        cpu.step(&mut bus); // RTS in delay slot
+        assert_eq!(bus.expevt, 0x1A0);
+        assert_eq!(cpu.spc, 0xA000_0000);
+
+        // User mode executing SLEEP (001B) -> general illegal (0x180)
+        cpu.reset();
+        cpu.vbr = 0xA000_0000;
+        // Map P0 0x0000_0000 -> physical 0x0000_0000, PR=2 (user R)
+        bus.pteh = 0x0000_0000;
+        bus.ptel = (1 << 8) | (2 << 5) | (1 << 4);
+        bus.ldtlb();
+        bus.mmucr |= 1;
+        load_ops(&mut bus, &[0x001B]); // SLEEP
+        cpu.pc = 0x0000_0000;
+        cpu.set_sr(0); // User mode (SR.MD = 0)
+        cpu.step(&mut bus);
+        assert_eq!(bus.expevt, 0x180);
+        assert!(cpu.privileged());
+    }
+}

@@ -1,0 +1,126 @@
+/**
+ * Single source of truth for the 52-key monochrome graphing calculator keypad:
+ * labels, hardware SH7305 KEYSC (row, col) coordinates, grid placement, and PC key bindings.
+ *
+ * Matrix coordinate formula matching `crates/sh7305/src/keysc.rs`:
+ *   word = row >> 1
+ *   bit  = col + ((row & 1) << 3)
+ */
+
+export type KeyVariant =
+  | "fn"
+  | "shift"
+  | "alpha"
+  | "ctrl"
+  | "menu"
+  | "nav"
+  | "sci"
+  | "num"
+  | "op"
+  | "ac"
+  | "exe";
+
+export interface CalcKey {
+  id: string;
+  label: string;
+  shiftLabel?: string;
+  alphaLabel?: string;
+  row: number;
+  col: number;
+  variant: KeyVariant;
+  /** CSS grid placement: [colStart, rowStart] (1-based) */
+  gridCol: number;
+  gridRow: number;
+  pcKeys?: string[];
+}
+
+export const KEYPAD_ROWS: { section: "fn" | "top" | "sci" | "num"; keys: CalcKey[] }[] = [
+  {
+    section: "fn",
+    keys: [
+      { id: "f1", label: "F1", shiftLabel: "Trace", row: 9, col: 6, variant: "fn", gridCol: 1, gridRow: 1, pcKeys: ["F1"] },
+      { id: "f2", label: "F2", shiftLabel: "Zoom", row: 9, col: 5, variant: "fn", gridCol: 2, gridRow: 1, pcKeys: ["F2"] },
+      { id: "f3", label: "F3", shiftLabel: "V-Window", row: 9, col: 4, variant: "fn", gridCol: 3, gridRow: 1, pcKeys: ["F3"] },
+      { id: "f4", label: "F4", shiftLabel: "Sketch", row: 9, col: 3, variant: "fn", gridCol: 4, gridRow: 1, pcKeys: ["F4"] },
+      { id: "f5", label: "F5", shiftLabel: "G-Solv", row: 9, col: 2, variant: "fn", gridCol: 5, gridRow: 1, pcKeys: ["F5"] },
+      { id: "f6", label: "F6", shiftLabel: "G↔T", row: 9, col: 1, variant: "fn", gridCol: 6, gridRow: 1, pcKeys: ["F6"] },
+    ],
+  },
+  {
+    section: "top",
+    keys: [
+      { id: "shift", label: "SHIFT", row: 8, col: 6, variant: "shift", gridCol: 1, gridRow: 1, pcKeys: ["s"] },
+      { id: "optn", label: "OPTN", shiftLabel: "☀ LIGHT", row: 8, col: 5, variant: "ctrl", gridCol: 2, gridRow: 1, pcKeys: ["o"] },
+      { id: "vars", label: "VARS", shiftLabel: "PRGM", row: 8, col: 4, variant: "ctrl", gridCol: 3, gridRow: 1, pcKeys: ["v"] },
+      { id: "menu", label: "MENU", shiftLabel: "SET UP", row: 8, col: 3, variant: "menu", gridCol: 4, gridRow: 1, pcKeys: ["m"] },
+      { id: "up", label: "▲", row: 8, col: 1, variant: "nav", gridCol: 5, gridRow: 1, pcKeys: ["ArrowUp"] },
+      { id: "left", label: "◀", row: 8, col: 2, variant: "nav", gridCol: 6, gridRow: 1, pcKeys: ["ArrowLeft"] },
+
+      { id: "alpha", label: "ALPHA", shiftLabel: "A-LOCK", row: 7, col: 6, variant: "alpha", gridCol: 1, gridRow: 2, pcKeys: ["a"] },
+      { id: "sq", label: "x²", shiftLabel: "√", alphaLabel: "r", row: 7, col: 5, variant: "ctrl", gridCol: 2, gridRow: 2 },
+      { id: "pow", label: "^", shiftLabel: "ˣ√", alphaLabel: "θ", row: 7, col: 4, variant: "ctrl", gridCol: 3, gridRow: 2, pcKeys: ["^"] },
+      { id: "exit", label: "EXIT", shiftLabel: "QUIT", row: 7, col: 3, variant: "ctrl", gridCol: 4, gridRow: 2, pcKeys: ["Escape"] },
+      { id: "down", label: "▼", row: 7, col: 2, variant: "nav", gridCol: 5, gridRow: 2, pcKeys: ["ArrowDown"] },
+      { id: "right", label: "▶", row: 7, col: 1, variant: "nav", gridCol: 6, gridRow: 2, pcKeys: ["ArrowRight"] },
+    ],
+  },
+  {
+    section: "sci",
+    keys: [
+      { id: "xtt", label: "X,θ,T", shiftLabel: "∠", alphaLabel: "A", row: 6, col: 6, variant: "sci", gridCol: 1, gridRow: 1, pcKeys: ["x"] },
+      { id: "log", label: "log", shiftLabel: "10ˣ", alphaLabel: "B", row: 6, col: 5, variant: "sci", gridCol: 2, gridRow: 1 },
+      { id: "ln", label: "ln", shiftLabel: "eˣ", alphaLabel: "C", row: 6, col: 4, variant: "sci", gridCol: 3, gridRow: 1 },
+      { id: "sin", label: "sin", shiftLabel: "sin⁻¹", alphaLabel: "D", row: 6, col: 3, variant: "sci", gridCol: 4, gridRow: 1 },
+      { id: "cos", label: "cos", shiftLabel: "cos⁻¹", alphaLabel: "E", row: 6, col: 2, variant: "sci", gridCol: 5, gridRow: 1 },
+      { id: "tan", label: "tan", shiftLabel: "tan⁻¹", alphaLabel: "F", row: 6, col: 1, variant: "sci", gridCol: 6, gridRow: 1 },
+
+      { id: "frac", label: "a b/c", shiftLabel: "d/c", alphaLabel: "G", row: 5, col: 6, variant: "sci", gridCol: 1, gridRow: 2 },
+      { id: "fd", label: "F↔D", shiftLabel: "a b/c↔d/c", alphaLabel: "H", row: 5, col: 5, variant: "sci", gridCol: 2, gridRow: 2 },
+      { id: "lparen", label: "(", shiftLabel: "∛", alphaLabel: "I", row: 5, col: 4, variant: "sci", gridCol: 3, gridRow: 2, pcKeys: ["("] },
+      { id: "rparen", label: ")", shiftLabel: "x⁻¹", alphaLabel: "J", row: 5, col: 3, variant: "sci", gridCol: 4, gridRow: 2, pcKeys: [")"] },
+      { id: "comma", label: ",", alphaLabel: "K", row: 5, col: 2, variant: "sci", gridCol: 5, gridRow: 2, pcKeys: [","] },
+      { id: "arrow", label: "→", alphaLabel: "L", row: 5, col: 1, variant: "sci", gridCol: 6, gridRow: 2 },
+    ],
+  },
+  {
+    section: "num",
+    keys: [
+      { id: "k7", label: "7", shiftLabel: "CAPTURE", alphaLabel: "M", row: 4, col: 6, variant: "num", gridCol: 1, gridRow: 1, pcKeys: ["7"] },
+      { id: "k8", label: "8", shiftLabel: "CLIP", alphaLabel: "N", row: 4, col: 5, variant: "num", gridCol: 2, gridRow: 1, pcKeys: ["8"] },
+      { id: "k9", label: "9", shiftLabel: "PASTE", alphaLabel: "O", row: 4, col: 4, variant: "num", gridCol: 3, gridRow: 1, pcKeys: ["9"] },
+      { id: "del", label: "DEL", shiftLabel: "INS", alphaLabel: "UNDO", row: 4, col: 3, variant: "ac", gridCol: 4, gridRow: 1, pcKeys: ["Backspace"] },
+      { id: "ac", label: "AC/ON", shiftLabel: "OFF", row: 0, col: 0, variant: "ac", gridCol: 5, gridRow: 1, pcKeys: ["Delete"] },
+
+      { id: "k4", label: "4", shiftLabel: "CATALOG", alphaLabel: "P", row: 3, col: 6, variant: "num", gridCol: 1, gridRow: 2, pcKeys: ["4"] },
+      { id: "k5", label: "5", alphaLabel: "Q", row: 3, col: 5, variant: "num", gridCol: 2, gridRow: 2, pcKeys: ["5"] },
+      { id: "k6", label: "6", alphaLabel: "R", row: 3, col: 4, variant: "num", gridCol: 3, gridRow: 2, pcKeys: ["6"] },
+      { id: "mul", label: "×", shiftLabel: "{", alphaLabel: "S", row: 3, col: 3, variant: "op", gridCol: 4, gridRow: 2, pcKeys: ["*"] },
+      { id: "div", label: "÷", shiftLabel: "}", alphaLabel: "T", row: 3, col: 2, variant: "op", gridCol: 5, gridRow: 2, pcKeys: ["/"] },
+
+      { id: "k1", label: "1", shiftLabel: "List", alphaLabel: "U", row: 2, col: 6, variant: "num", gridCol: 1, gridRow: 3, pcKeys: ["1"] },
+      { id: "k2", label: "2", shiftLabel: "Mat", alphaLabel: "V", row: 2, col: 5, variant: "num", gridCol: 2, gridRow: 3, pcKeys: ["2"] },
+      { id: "k3", label: "3", alphaLabel: "W", row: 2, col: 4, variant: "num", gridCol: 3, gridRow: 3, pcKeys: ["3"] },
+      { id: "add", label: "+", shiftLabel: "[", alphaLabel: "X", row: 2, col: 3, variant: "op", gridCol: 4, gridRow: 3, pcKeys: ["+"] },
+      { id: "sub", label: "−", shiftLabel: "]", alphaLabel: "Y", row: 2, col: 2, variant: "op", gridCol: 5, gridRow: 3, pcKeys: ["-"] },
+
+      { id: "k0", label: "0", shiftLabel: "i", alphaLabel: "Z", row: 1, col: 6, variant: "num", gridCol: 1, gridRow: 4, pcKeys: ["0"] },
+      { id: "dot", label: ".", shiftLabel: "=", alphaLabel: "SPACE", row: 1, col: 5, variant: "num", gridCol: 2, gridRow: 4, pcKeys: ["."] },
+      { id: "exp", label: "EXP", shiftLabel: "π", alphaLabel: "\"", row: 1, col: 4, variant: "num", gridCol: 3, gridRow: 4, pcKeys: ["e"] },
+      { id: "neg", label: "(−)", shiftLabel: "Ans", row: 1, col: 3, variant: "num", gridCol: 4, gridRow: 4, pcKeys: ["_"] },
+      { id: "exe", label: "EXE", shiftLabel: "↵", row: 1, col: 2, variant: "exe", gridCol: 5, gridRow: 4, pcKeys: ["Enter"] },
+    ],
+  },
+];
+
+export const ALL_KEYS: CalcKey[] = KEYPAD_ROWS.flatMap((g) => g.keys);
+
+export function buildPcKeyMap(): Map<string, CalcKey> {
+  const map = new Map<string, CalcKey>();
+  for (const k of ALL_KEYS) {
+    if (!k.pcKeys) continue;
+    for (const pc of k.pcKeys) {
+      map.set(pc, k);
+    }
+  }
+  return map;
+}
