@@ -506,21 +506,22 @@ mod tests {
     fn test_rom_renders_splash_and_tracks_keys() {
         let mut m = Machine::new();
         m.load_test_rom();
-        m.step_cycles(40_000);
+        // Test ROM executes uncached from P2 Flash (0xA000_0000) with real SH7305 wait states
+        m.step_cycles(1_200_000);
 
         // Top banner pixel (0, 0) should be ON (inverted title bar)
         assert!(m.bus.lcd.pixel(0, 0));
 
         // Press F1 (row 9, col 6) and advance enough cycles for main_loop to refresh
         m.set_key(9, 6, true);
-        m.step_cycles(20_000);
+        m.step_cycles(600_000);
 
         // Row 36 + 9 = 45, col byte = 2 + 6 = 8 -> x = 8*8 + 1 = 65 should be lit (0x7E)
         assert!(m.bus.lcd.pixel(65, 45));
 
         // Release F1 and verify it clears
         m.set_key(9, 6, false);
-        m.step_cycles(20_000);
+        m.step_cycles(600_000);
         assert!(!m.bus.lcd.pixel(65, 45));
     }
 }

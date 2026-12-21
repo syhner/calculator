@@ -2,6 +2,7 @@
 
 pub mod bcd;
 pub mod bus;
+pub mod cpg;
 pub mod cpu;
 pub mod disasm;
 pub mod etmu;
@@ -19,10 +20,7 @@ use etmu::ETMU_INT_EVENTS;
 use lcd::{LCD_HEIGHT, LCD_VISIBLE_COLS};
 use tmu::TMU_INT_EVENTS;
 
-/// Nominal SH7305 CPU clock frequency on fx-9860GII (Power Graphic 2): ~58.98 MHz.
-pub const DEFAULT_CPU_HZ: u32 = 58_982_400;
-/// Peripheral clock ratio (Pphi = CPU / 4).
-const PPHI_DIVIDER: u32 = 4;
+pub use cpg::DEFAULT_CPU_HZ;
 
 #[derive(Clone)]
 pub struct Machine {
@@ -30,7 +28,7 @@ pub struct Machine {
     pub bus: Bus,
     pub rom_loaded: bool,
     pub using_test_rom: bool,
-    pub(crate) pphi_acc: u32,
+    pub(crate) pphi_acc: u64,
 }
 
 impl Default for Machine {
@@ -102,13 +100,21 @@ impl Machine {
         done
     }
 
+    /// Current live SH7305 CPU clock frequency (`Iphi`) derived from CPG registers.
+    pub fn cpu_hz(&self) -> u32 {
+        self.bus.cpg.cpu_hz()
+    }
+
     fn tick_peripherals(&mut self, cpu_cycles: u32) {
-        self.pphi_acc += cpu_cycles;
-        let pphi = self.pphi_acc / PPHI_DIVIDER;
-        self.pphi_acc %= PPHI_DIVIDER;
+        let cpu_hz = self.bus.cpg.cpu_hz();
+        let pphi_hz = self.bus.cpg.pphi_hz();
+
+        self.pphi_acc += (cpu_cycles as u64) * (pphi_hz as u64);
+        let pphi = (self.pphi_acc / (cpu_hz as u64)) as u32;
+        self.pphi_acc %= cpu_hz as u64;
 
         if pphi > 0 {
-            let tmu_irqs = self.bus.tmu.tick(pphi);
+            let tmu_irqs = self.bus.tmu.tick(pphi, pphi_hz);
             for (ch, &intevt) in TMU_INT_EVENTS.iter().enumerate() {
                 if (tmu_irqs & (1 << ch)) != 0 {
                     self.bus.intc.raise(intevt);
@@ -118,7 +124,7 @@ impl Machine {
             }
         }
 
-        let etmu_irqs = self.bus.etmu.tick(cpu_cycles, DEFAULT_CPU_HZ);
+        let etmu_irqs = self.bus.etmu.tick(cpu_cycles, cpu_hz);
         for (ch, &intevt) in ETMU_INT_EVENTS.iter().enumerate() {
             if (etmu_irqs & (1 << ch)) != 0 {
                 self.bus.intc.raise(intevt);
@@ -127,7 +133,7 @@ impl Machine {
             }
         }
 
-        self.bus.rtc.tick(cpu_cycles, DEFAULT_CPU_HZ);
+        self.bus.rtc.tick(cpu_cycles, cpu_hz);
         if self.bus.rtc.is_alarm_irq_pending() {
             self.bus.intc.raise(0xA80); // RTC alarm interrupt (ATI)
         } else {
@@ -144,7 +150,7 @@ impl Machine {
             self.bus.intc.clear(0xAC0);
         }
 
-        self.bus.keysc.tick(cpu_cycles);
+        self.bus.keysc.tick(cpu_cycles, cpu_hz);
         if self.bus.keysc.is_irq_pending() {
             self.bus.intc.raise(0xBE0); // KEYSC interrupt
         } else {

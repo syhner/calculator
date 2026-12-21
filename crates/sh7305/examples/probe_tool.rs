@@ -1,0 +1,1370 @@
+//! SH7305 Hardware Probe `.g1a` builder, in-emulator runner, and real-vs-emulator diff tool.
+//!
+//! Usage:
+//!   cargo run --release -p sh7305 --example probe_tool -- build <out.g1a>
+//!   cargo run --release -p sh7305 --example probe_tool -- run <rom.bin> <probe.g1a> <out.bin>
+//!   cargo run --release -p sh7305 --example probe_tool -- diff <real_probe.bin> <emu_probe.bin>
+//!   cargo run --release -p sh7305 --example probe_tool -- dump <probe.bin>
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::process;
+
+use sh7305::Machine;
+
+const PROBE_MAGIC_HI: u32 = 0x5348_3733; // "SH73"
+const PROBE_MAGIC_LO: u32 = 0x3035_5052; // "05PR"
+const PROBE_VERSION: u32 = 1;
+const PROBE_BUF_SIZE: usize = 0x800; // 2048 bytes (512 u32 words)
+
+// Virtual base where Casio OS maps a G1A add-in (header at 0x0030_0000, code at 0x0030_0200).
+const G1A_CODE_VADDR: u32 = 0x0030_0200;
+
+// ---- Minimal SH-4A big-endian assembler with automatic literal-pool flushing ----
+
+struct Asm {
+    code: Vec<u16>,
+    labels: HashMap<String, usize>,
+    branch_fixups: Vec<(usize, BranchKind, String)>,
+    lit_fixups: Vec<(usize, u32)>,
+    pending_lits: Vec<(usize, u32)>,
+    next_uid: usize,
+}
+
+#[derive(Clone, Copy)]
+enum BranchKind {
+    Disp8,
+    Disp12,
+}
+
+impl Asm {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            labels: HashMap::new(),
+            branch_fixups: Vec::new(),
+            lit_fixups: Vec::new(),
+            pending_lits: Vec::new(),
+            next_uid: 0,
+        }
+    }
+
+    fn uid(&mut self, prefix: &str) -> String {
+        let id = self.next_uid;
+        self.next_uid += 1;
+        format!("{prefix}_{id}")
+    }
+
+    fn pc_off(&self) -> usize {
+        self.code.len() * 2
+    }
+
+    fn label(&mut self, name: &str) {
+        self.labels.insert(name.to_string(), self.pc_off());
+    }
+
+    fn emit(&mut self, op: u16) {
+        self.code.push(op);
+    }
+
+    /// Flushes pending 32-bit literals if the oldest one is nearing the 1020-byte `MOV.L @(disp, PC)` limit.
+    fn maybe_flush_lits(&mut self) {
+        if let Some(&(first_pos, _)) = self.pending_lits.first()
+            && self.pc_off().saturating_sub(first_pos * 2) > 760
+        {
+            let skip = self.uid("skip_pool");
+            self.bra(&skip);
+            self.nop();
+            self.flush_lits_raw();
+            self.label(&skip);
+        }
+    }
+
+    fn flush_lits_raw(&mut self) {
+        if self.pending_lits.is_empty() {
+            return;
+        }
+        if !(self.code.len() * 2).is_multiple_of(4) {
+            self.nop();
+        }
+        let mut unique: Vec<(u32, usize)> = Vec::new();
+        let pending = std::mem::take(&mut self.pending_lits);
+        for (pos, val) in pending {
+            let lit_off = match unique.iter().find(|&&(v, _)| v == val) {
+                Some(&(_, off)) => off,
+                None => {
+                    let off = self.pc_off();
+                    self.emit((val >> 16) as u16);
+                    self.emit(val as u16);
+                    unique.push((val, off));
+                    off
+                }
+            };
+            self.lit_fixups.push((pos, lit_off as u32));
+        }
+    }
+
+    fn mov_l_lit(&mut self, rn: u16, val: u32) {
+        self.maybe_flush_lits();
+        let pos = self.code.len();
+        self.emit(0xD000 | (rn << 8));
+        self.pending_lits.push((pos, val));
+    }
+
+    fn nop(&mut self) {
+        self.emit(0x0009);
+    }
+    fn clrt(&mut self) {
+        self.emit(0x0008);
+    }
+    fn sett(&mut self) {
+        self.emit(0x0018);
+    }
+    fn clrs(&mut self) {
+        self.emit(0x0048);
+    }
+    fn sets(&mut self) {
+        self.emit(0x0058);
+    }
+    fn clrmac(&mut self) {
+        self.emit(0x0028);
+    }
+    fn div0u(&mut self) {
+        self.emit(0x0019);
+    }
+    fn div0s(&mut self, rm: u16, rn: u16) {
+        self.emit(0x2007 | (rn << 8) | (rm << 4));
+    }
+    fn div1(&mut self, rm: u16, rn: u16) {
+        self.emit(0x3004 | (rn << 8) | (rm << 4));
+    }
+    fn mov_imm(&mut self, rn: u16, imm: i8) {
+        self.emit(0xE000 | (rn << 8) | (imm as u8 as u16));
+    }
+    fn mov_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x6003 | (rn << 8) | (rm << 4));
+    }
+    fn add_imm(&mut self, rn: u16, imm: i8) {
+        self.emit(0x7000 | (rn << 8) | (imm as u8 as u16));
+    }
+    fn add_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x300C | (rn << 8) | (rm << 4));
+    }
+    fn sub_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x3008 | (rn << 8) | (rm << 4));
+    }
+    fn addc(&mut self, rm: u16, rn: u16) {
+        self.emit(0x300E | (rn << 8) | (rm << 4));
+    }
+    fn addv(&mut self, rm: u16, rn: u16) {
+        self.emit(0x300F | (rn << 8) | (rm << 4));
+    }
+    fn subc(&mut self, rm: u16, rn: u16) {
+        self.emit(0x300A | (rn << 8) | (rm << 4));
+    }
+    fn subv(&mut self, rm: u16, rn: u16) {
+        self.emit(0x300B | (rn << 8) | (rm << 4));
+    }
+    fn negc(&mut self, rm: u16, rn: u16) {
+        self.emit(0x600A | (rn << 8) | (rm << 4));
+    }
+    fn cmp_str(&mut self, rm: u16, rn: u16) {
+        self.emit(0x200C | (rn << 8) | (rm << 4));
+    }
+    fn xtrct(&mut self, rm: u16, rn: u16) {
+        self.emit(0x200D | (rn << 8) | (rm << 4));
+    }
+    fn dmuls_l(&mut self, rm: u16, rn: u16) {
+        self.emit(0x300D | (rn << 8) | (rm << 4));
+    }
+    fn dmulu_l(&mut self, rm: u16, rn: u16) {
+        self.emit(0x3005 | (rn << 8) | (rm << 4));
+    }
+    fn mac_w(&mut self, rm: u16, rn: u16) {
+        self.emit(0x400F | (rn << 8) | (rm << 4));
+    }
+    fn mac_l(&mut self, rm: u16, rn: u16) {
+        self.emit(0x000F | (rn << 8) | (rm << 4));
+    }
+    fn shad(&mut self, rm: u16, rn: u16) {
+        self.emit(0x400C | (rn << 8) | (rm << 4));
+    }
+    fn shld(&mut self, rm: u16, rn: u16) {
+        self.emit(0x400D | (rn << 8) | (rm << 4));
+    }
+    fn rotcl(&mut self, rn: u16) {
+        self.emit(0x4024 | (rn << 8));
+    }
+    fn shll8(&mut self, rn: u16) {
+        self.emit(0x4018 | (rn << 8));
+    }
+    fn dt(&mut self, rn: u16) {
+        self.emit(0x4010 | (rn << 8));
+    }
+    fn movt(&mut self, rn: u16) {
+        self.emit(0x0029 | (rn << 8));
+    }
+    fn stc_sr(&mut self, rn: u16) {
+        self.emit(0x0002 | (rn << 8));
+    }
+    fn sts_mach(&mut self, rn: u16) {
+        self.emit(0x000A | (rn << 8));
+    }
+    fn sts_macl(&mut self, rn: u16) {
+        self.emit(0x001A | (rn << 8));
+    }
+    fn lds_mach(&mut self, rn: u16) {
+        self.emit(0x400A | (rn << 8));
+    }
+    fn lds_macl(&mut self, rn: u16) {
+        self.emit(0x401A | (rn << 8));
+    }
+    fn sts_l_pr_push(&mut self, rn: u16) {
+        self.emit(0x4022 | (rn << 8));
+    }
+    fn mov_l_push(&mut self, rm: u16, rn: u16) {
+        self.emit(0x2006 | (rn << 8) | (rm << 4));
+    }
+    fn mov_b_load(&mut self, rm: u16, rn: u16) {
+        self.emit(0x6000 | (rn << 8) | (rm << 4));
+    }
+    fn mov_w_load(&mut self, rm: u16, rn: u16) {
+        self.emit(0x6001 | (rn << 8) | (rm << 4));
+    }
+    fn mov_l_load(&mut self, rm: u16, rn: u16) {
+        self.emit(0x6002 | (rn << 8) | (rm << 4));
+    }
+    fn mov_b_store(&mut self, rm: u16, rn: u16) {
+        self.emit(0x2000 | (rn << 8) | (rm << 4));
+    }
+    fn mov_w_store(&mut self, rm: u16, rn: u16) {
+        self.emit(0x2001 | (rn << 8) | (rm << 4));
+    }
+    fn mov_l_store(&mut self, rm: u16, rn: u16) {
+        self.emit(0x2002 | (rn << 8) | (rm << 4));
+    }
+    fn movua_l(&mut self, rn: u16) {
+        self.emit(0x40A9 | (rn << 8));
+    }
+    fn movua_l_inc(&mut self, rn: u16) {
+        self.emit(0x40E9 | (rn << 8));
+    }
+    fn movli_l(&mut self, rn: u16) {
+        self.emit(0x0063 | (rn << 8));
+    }
+    fn movco_l(&mut self, rn: u16) {
+        self.emit(0x0073 | (rn << 8));
+    }
+    fn extu_b(&mut self, rm: u16, rn: u16) {
+        self.emit(0x600C | (rn << 8) | (rm << 4));
+    }
+    fn extu_w(&mut self, rm: u16, rn: u16) {
+        self.emit(0x600D | (rn << 8) | (rm << 4));
+    }
+    fn and_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x2009 | (rn << 8) | (rm << 4));
+    }
+    fn or_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x200B | (rn << 8) | (rm << 4));
+    }
+    fn and_imm_r0(&mut self, imm: u8) {
+        self.emit(0xC900 | (imm as u16));
+    }
+    fn cmp_eq(&mut self, rm: u16, rn: u16) {
+        self.emit(0x3000 | (rn << 8) | (rm << 4));
+    }
+    fn cmp_hs(&mut self, rm: u16, rn: u16) {
+        self.emit(0x3002 | (rn << 8) | (rm << 4));
+    }
+    fn cmp_pz(&mut self, rn: u16) {
+        self.emit(0x4011 | (rn << 8));
+    }
+    fn jmp(&mut self, rn: u16) {
+        self.emit(0x402B | (rn << 8));
+    }
+    fn bra(&mut self, target: &str) {
+        let pos = self.code.len();
+        self.emit(0xA000);
+        self.branch_fixups
+            .push((pos, BranchKind::Disp12, target.to_string()));
+    }
+    fn bsr(&mut self, target: &str) {
+        let pos = self.code.len();
+        self.emit(0xB000);
+        self.branch_fixups
+            .push((pos, BranchKind::Disp12, target.to_string()));
+    }
+    fn bt(&mut self, target: &str) {
+        let pos = self.code.len();
+        self.emit(0x8900);
+        self.branch_fixups
+            .push((pos, BranchKind::Disp8, target.to_string()));
+    }
+    fn bf(&mut self, target: &str) {
+        let pos = self.code.len();
+        self.emit(0x8B00);
+        self.branch_fixups
+            .push((pos, BranchKind::Disp8, target.to_string()));
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.flush_lits_raw();
+        for (pos, kind, name) in self.branch_fixups {
+            let pc = pos * 2;
+            let target = *self
+                .labels
+                .get(&name)
+                .unwrap_or_else(|| panic!("undefined label: {name}"));
+            let disp = ((target as isize) - (pc as isize) - 4) / 2;
+            match kind {
+                BranchKind::Disp8 => {
+                    assert!(
+                        (-128..=127).contains(&disp),
+                        "Disp8 out of range ({disp}) for {name}"
+                    );
+                    self.code[pos] |= (disp as i8 as u8) as u16;
+                }
+                BranchKind::Disp12 => {
+                    assert!(
+                        (-2048..=2047).contains(&disp),
+                        "Disp12 out of range ({disp}) for {name}"
+                    );
+                    self.code[pos] |= (disp as u16) & 0x0FFF;
+                }
+            }
+        }
+        for (pos, lit_off) in self.lit_fixups {
+            let pc = pos * 2;
+            let disp = (lit_off as usize - ((pc + 4) & !3)) / 4;
+            assert!(disp <= 255, "Literal pool out of range: disp={disp}");
+            self.code[pos] |= disp as u16;
+        }
+        let mut out = Vec::with_capacity(self.code.len() * 2);
+        for op in self.code {
+            out.extend_from_slice(&op.to_be_bytes());
+        }
+        out
+    }
+}
+
+// ---- Single source of truth for probe field names & register list ----
+
+#[derive(Clone, Copy)]
+enum RegWidth {
+    U8,
+    U16,
+    U32,
+}
+
+const REG_SNAPSHOT: &[(&str, u32, RegWidth)] = &[
+    // CCN
+    ("CCN_PVR", 0xFF00_0030, RegWidth::U32),
+    ("CCN_PRR", 0xFF00_0044, RegWidth::U32),
+    ("CCN_CCR", 0xFF00_001C, RegWidth::U32),
+    ("CCN_MMUCR", 0xFF00_0010, RegWidth::U32),
+    ("CCN_QACR0", 0xFF00_0038, RegWidth::U32),
+    ("CCN_QACR1", 0xFF00_003C, RegWidth::U32),
+    ("CCN_PASCR", 0xFF00_0070, RegWidth::U32),
+    ("CCN_IRMCR", 0xFF00_0078, RegWidth::U32),
+    // CPG
+    ("CPG_FRQCR", 0xA415_0000, RegWidth::U32),
+    ("CPG_FSICLKCR", 0xA415_0008, RegWidth::U32),
+    ("CPG_DDCLKCR", 0xA415_0010, RegWidth::U32),
+    ("CPG_USBCLKCR", 0xA415_0014, RegWidth::U32),
+    ("CPG_STBCR", 0xA415_0020, RegWidth::U32),
+    ("CPG_PLLCR", 0xA415_0024, RegWidth::U32),
+    ("CPG_PLL2CR", 0xA415_0028, RegWidth::U32),
+    ("CPG_MSTPCR0", 0xA415_0030, RegWidth::U32),
+    ("CPG_MSTPCR2", 0xA415_0038, RegWidth::U32),
+    ("CPG_FLLFRQ", 0xA415_0050, RegWidth::U32),
+    ("CPG_LSTATS", 0xA415_0060, RegWidth::U32),
+    // BSC
+    ("BSC_CMNCR", 0xFEC1_0000, RegWidth::U32),
+    ("BSC_CS0BCR", 0xFEC1_0004, RegWidth::U32),
+    ("BSC_CS2BCR", 0xFEC1_0008, RegWidth::U32),
+    ("BSC_CS4BCR", 0xFEC1_0010, RegWidth::U32),
+    ("BSC_CS5ABCR", 0xFEC1_0014, RegWidth::U32),
+    ("BSC_CS5BBCR", 0xFEC1_0018, RegWidth::U32),
+    ("BSC_CS6ABCR", 0xFEC1_001C, RegWidth::U32),
+    ("BSC_CS6BBCR", 0xFEC1_0020, RegWidth::U32),
+    ("BSC_CS0WCR", 0xFEC1_0024, RegWidth::U32),
+    ("BSC_CS2WCR", 0xFEC1_0028, RegWidth::U32),
+    ("BSC_CS4WCR", 0xFEC1_0030, RegWidth::U32),
+    ("BSC_CS5AWCR", 0xFEC1_0034, RegWidth::U32),
+    ("BSC_CS5BWCR", 0xFEC1_0038, RegWidth::U32),
+    ("BSC_CS6AWCR", 0xFEC1_003C, RegWidth::U32),
+    ("BSC_CS6BWCR", 0xFEC1_0040, RegWidth::U32),
+    ("BSC_SDCR", 0xFEC1_0044, RegWidth::U32),
+    // INTC
+    ("INTC_IPRA", 0xA408_0000, RegWidth::U16),
+    ("INTC_IPRE", 0xA408_0010, RegWidth::U16),
+    ("INTC_IPRF", 0xA408_0014, RegWidth::U16),
+    ("INTC_IPRG", 0xA408_0018, RegWidth::U16),
+    ("INTC_IPRJ", 0xA408_0024, RegWidth::U16),
+    ("INTC_IPRK", 0xA408_0028, RegWidth::U16),
+    ("INTC_IMR4", 0xA408_0090, RegWidth::U8),
+    ("INTC_IMR5", 0xA408_0094, RegWidth::U8),
+    ("INTC_IMR10", 0xA408_00A8, RegWidth::U8),
+    ("INTC_INTPRI00", 0xA414_0010, RegWidth::U32),
+    ("INTC_INTREQ00", 0xA414_0024, RegWidth::U8),
+    ("INTC_INTMSK00", 0xA414_0044, RegWidth::U8),
+    // KEYSC
+    ("KEYSC_KIUCNTREG", 0xA44B_000C, RegWidth::U16),
+    ("KEYSC_KIAUTOFIX", 0xA44B_000E, RegWidth::U16),
+    ("KEYSC_KIUMODE", 0xA44B_0010, RegWidth::U16),
+    ("KEYSC_KIUSTATE", 0xA44B_0012, RegWidth::U16),
+    ("KEYSC_KIUINT", 0xA44B_0014, RegWidth::U16),
+    ("KEYSC_KIUWSET", 0xA44B_0016, RegWidth::U16),
+    ("KEYSC_KIUINTERVAL", 0xA44B_0018, RegWidth::U16),
+    ("KEYSC_KOUTPIN", 0xA44B_001A, RegWidth::U16),
+    ("KEYSC_KINPIN", 0xA44B_001C, RegWidth::U16),
+    // GPIO / PFC
+    ("GPIO_PORT_A", 0xA405_0120, RegWidth::U8),
+    ("GPIO_PORT_M", 0xA405_0136, RegWidth::U8),
+    ("GPIO_PORT_N", 0xA405_0138, RegWidth::U8),
+    ("GPIO_PORT_P", 0xA405_013A, RegWidth::U8),
+    ("GPIO_0162", 0xA405_0162, RegWidth::U8),
+    ("GPIO_01C3", 0xA405_01C3, RegWidth::U8),
+    ("GPIO_01C6", 0xA405_01C6, RegWidth::U8),
+    ("GPIO_01FA", 0xA405_01FA, RegWidth::U8),
+    // ADC / Battery
+    ("ADC_0000", 0xA44A_0000, RegWidth::U16),
+    ("ADC_0004", 0xA44A_0004, RegWidth::U16),
+    ("ADC_0060", 0xA44A_0060, RegWidth::U16),
+    ("ADC_0064", 0xA44A_0064, RegWidth::U32),
+    ("ADC_0068", 0xA44A_0068, RegWidth::U32),
+    ("ADC2_0080", 0xA461_0080, RegWidth::U16),
+    ("ADC2_0088", 0xA461_0088, RegWidth::U16),
+    // Timers, RTC, LCD status
+    ("TMU_TSTR", 0xA449_0004, RegWidth::U8),
+    ("TMU0_TCR", 0xA449_0010, RegWidth::U16),
+    ("TMU1_TCR", 0xA449_001C, RegWidth::U16),
+    ("TMU2_TCR", 0xA449_0028, RegWidth::U16),
+    ("ETMU0_TSTR", 0xA44D_0030, RegWidth::U8),
+    ("ETMU1_TSTR", 0xA44D_0050, RegWidth::U8),
+    ("ETMU2_TSTR", 0xA44D_0070, RegWidth::U8),
+    ("ETMU3_TSTR", 0xA44D_0090, RegWidth::U8),
+    ("RTC_RCR1", 0xA413_FEDC, RegWidth::U8),
+    ("RTC_RCR2", 0xA413_FEDE, RegWidth::U8),
+    ("LCD_STATUS", 0xB400_0000, RegWidth::U8),
+];
+
+/// Records a field name and emits `mov.l reg, @r12; add #4, r12`.
+fn emit_record(a: &mut Asm, names: &mut Vec<String>, name: &str, src_reg: u16) {
+    names.push(name.to_string());
+    a.mov_l_store(src_reg, 12);
+    a.add_imm(12, 4);
+}
+
+/// Builds `(g1a_bytes, field_names)` for `PROBE.g1a`.
+fn build_probe_g1a() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names: Vec<String> = Vec::new();
+
+    // Stack frame layout (size = 0x880, relative to r14 = sp):
+    //   0x000..0x7FF : 2048-byte PROBE.BIN output buffer
+    //   0x800..0x803 : GetKey out word
+    //   0x804..0x807 : Bfile size word (0x0000_0800)
+    //   0x808..0x827 : Scratchpad (32 bytes) for MAC/MOVUA/MOVLI tests
+    //   0x830..0x85F : UTF-16BE path "\\fls0\PROBE.BIN\0" (copied to RAM)
+    const FRAME_SIZE: u32 = 0x880;
+    const OFF_KEY: u32 = 0x800;
+    const OFF_SIZE: u32 = 0x804;
+    const OFF_SCRATCH: u32 = 0x808;
+    const OFF_PATH: u32 = 0x830;
+
+    // ---- Entry at 0x0030_0200 ----
+    a.sts_l_pr_push(15);
+    for r in 8..=14 {
+        a.mov_l_push(r, 15);
+    }
+    a.mov_l_lit(0, FRAME_SIZE);
+    a.sub_reg(0, 15);
+    a.mov_reg(15, 14); // r14 = frame base
+    a.mov_reg(14, 12); // r12 = output cursor inside PROBE.BIN buffer
+
+    // Zero-fill the 2048-byte output buffer (512 u32 words)
+    a.mov_reg(14, 1);
+    a.mov_l_lit(2, (PROBE_BUF_SIZE / 4) as u32);
+    a.mov_imm(0, 0);
+    a.label("zero_buf");
+    a.mov_l_store(0, 1);
+    a.add_imm(1, 4);
+    a.dt(2);
+    a.bf("zero_buf");
+
+    // Header: MAGIC_HI, MAGIC_LO, VERSION, COUNT (placeholder filled at end)
+    a.mov_l_lit(0, PROBE_MAGIC_HI);
+    emit_record(&mut a, &mut names, "MAGIC_HI", 0);
+    a.mov_l_lit(0, PROBE_MAGIC_LO);
+    emit_record(&mut a, &mut names, "MAGIC_LO", 0);
+    a.mov_l_lit(0, PROBE_VERSION);
+    emit_record(&mut a, &mut names, "VERSION", 0);
+    a.mov_imm(0, 0);
+    emit_record(&mut a, &mut names, "FIELD_COUNT", 0);
+
+    // ---- Section 1: Hardware Register Snapshot ----
+    for &(name, addr, width) in REG_SNAPSHOT {
+        a.mov_l_lit(1, addr);
+        match width {
+            RegWidth::U8 => {
+                a.mov_b_load(1, 0);
+                a.extu_b(0, 0);
+            }
+            RegWidth::U16 => {
+                a.mov_w_load(1, 0);
+                a.extu_w(0, 0);
+            }
+            RegWidth::U32 => {
+                a.mov_l_load(1, 0);
+            }
+        }
+        emit_record(&mut a, &mut names, name, 0);
+    }
+
+    // ---- Section 2: SH-4A CPU Instruction Edge-Case Vectors ----
+    // SHAD edge shifts
+    for &(label, val, shift) in &[
+        ("CPU_SHAD_NEG_M32", 0x8000_0001u32, (-32i32) as u32),
+        ("CPU_SHAD_POS_M32", 0x7FFF_FFFEu32, (-32i32) as u32),
+        ("CPU_SHAD_NEG_M1", 0x8000_0001u32, (-1i32) as u32),
+        ("CPU_SHAD_NEG_M31", 0x8000_0001u32, (-31i32) as u32),
+        ("CPU_SHAD_POS_P31", 0x1234_5678u32, 31u32),
+        ("CPU_SHAD_ZERO", 0xA5A5_5A5Au32, 0u32),
+    ] {
+        a.mov_l_lit(1, val);
+        a.mov_l_lit(2, shift);
+        a.shad(2, 1);
+        emit_record(&mut a, &mut names, label, 1);
+    }
+
+    // SHLD edge shifts
+    for &(label, val, shift) in &[
+        ("CPU_SHLD_M32", 0x8000_0001u32, (-32i32) as u32),
+        ("CPU_SHLD_M31", 0x8000_0001u32, (-31i32) as u32),
+        ("CPU_SHLD_P1", 0x8000_0001u32, 1u32),
+        ("CPU_SHLD_P31", 0x0000_0003u32, 31u32),
+    ] {
+        a.mov_l_lit(1, val);
+        a.mov_l_lit(2, shift);
+        a.shld(2, 1);
+        emit_record(&mut a, &mut names, label, 1);
+    }
+
+    // ADDV / SUBV / ADDC / SUBC / NEGC (result + T bit)
+    // ADDV: 0x7FFF_FFFF + 1 -> 0x8000_0000, T=1
+    a.mov_l_lit(1, 0x7FFF_FFFF);
+    a.mov_imm(2, 1);
+    a.addv(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_ADDV_OVF_RES", 1);
+    emit_record(&mut a, &mut names, "CPU_ADDV_OVF_T", 3);
+
+    // SUBV: 0x8000_0000 - 1 -> 0x7FFF_FFFF, T=1
+    a.mov_l_lit(1, 0x8000_0000);
+    a.mov_imm(2, 1);
+    a.subv(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_SUBV_OVF_RES", 1);
+    emit_record(&mut a, &mut names, "CPU_SUBV_OVF_T", 3);
+
+    // ADDC: 0xFFFF_FFFF + 0 + T(1) -> 0, T=1
+    a.sett();
+    a.mov_imm(1, -1);
+    a.mov_imm(2, 0);
+    a.addc(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_ADDC_CARRY_RES", 1);
+    emit_record(&mut a, &mut names, "CPU_ADDC_CARRY_T", 3);
+
+    // SUBC: 0 - 0 - T(1) -> 0xFFFF_FFFF, T=1
+    a.sett();
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.subc(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_SUBC_BORROW_RES", 1);
+    emit_record(&mut a, &mut names, "CPU_SUBC_BORROW_T", 3);
+
+    // NEGC(0, T=0) -> 0, T=0; NEGC(0, T=1) -> 0xFFFF_FFFF, T=1
+    a.clrt();
+    a.mov_imm(2, 0);
+    a.negc(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_NEGC_0_T0_RES", 1);
+    emit_record(&mut a, &mut names, "CPU_NEGC_0_T0_T", 3);
+    a.sett();
+    a.mov_imm(2, 0);
+    a.negc(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_NEGC_0_T1_RES", 1);
+    emit_record(&mut a, &mut names, "CPU_NEGC_0_T1_T", 3);
+
+    // CMP/STR & XTRCT
+    a.mov_l_lit(1, 0x1234_5678);
+    a.mov_l_lit(2, 0x9934_AABB);
+    a.cmp_str(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_CMPSTR_HIT", 3);
+    a.mov_l_lit(2, 0x1122_3344);
+    a.cmp_str(2, 1);
+    a.movt(3);
+    emit_record(&mut a, &mut names, "CPU_CMPSTR_MISS", 3);
+    a.mov_l_lit(1, 0xAABB_CCDD);
+    a.mov_l_lit(2, 0x1122_3344);
+    a.xtrct(2, 1);
+    emit_record(&mut a, &mut names, "CPU_XTRCT", 1);
+
+    // DIV0U + 32-step unsigned division (unrolled so loop DT cannot clobber T):
+    // 0xFFFF_FFFF / 7 = 0x2492_4924 rem 3
+    a.mov_imm(1, -1); // dividend = 0xFFFF_FFFF
+    a.mov_imm(2, 0); // remainder
+    a.mov_imm(3, 7); // divisor
+    a.div0u();
+    for _ in 0..32 {
+        a.rotcl(1);
+        a.div1(3, 2);
+    }
+    a.rotcl(1);
+    a.movt(5);
+    emit_record(&mut a, &mut names, "CPU_DIV1_QUOT", 1);
+    emit_record(&mut a, &mut names, "CPU_DIV1_RAW_REM", 2);
+    emit_record(&mut a, &mut names, "CPU_DIV1_T", 5);
+
+    // DIV0S + single DIV1 step: (-100, 7)
+    a.mov_l_lit(1, (-100i32) as u32);
+    a.mov_imm(2, 7);
+    a.div0s(2, 1);
+    a.div1(2, 1);
+    a.stc_sr(3);
+    a.mov_l_lit(4, 0x0000_0303);
+    a.and_reg(4, 3);
+    emit_record(&mut a, &mut names, "CPU_DIV0S_DIV1_RN", 1);
+    emit_record(&mut a, &mut names, "CPU_DIV0S_DIV1_MQST", 3);
+
+    // DMULS.L / DMULU.L
+    a.mov_l_lit(1, (-100_000i32) as u32);
+    a.mov_l_lit(2, 100_000);
+    a.dmuls_l(2, 1);
+    a.sts_mach(3);
+    a.sts_macl(4);
+    emit_record(&mut a, &mut names, "CPU_DMULS_MACH", 3);
+    emit_record(&mut a, &mut names, "CPU_DMULS_MACL", 4);
+
+    a.mov_imm(1, -1);
+    a.mov_imm(2, -1);
+    a.dmulu_l(2, 1);
+    a.sts_mach(3);
+    a.sts_macl(4);
+    emit_record(&mut a, &mut names, "CPU_DMULU_MACH", 3);
+    emit_record(&mut a, &mut names, "CPU_DMULU_MACL", 4);
+
+    // Prepare scratchpad at r14 + OFF_SCRATCH for MAC.W, MAC.L, MOVUA.L, MOVLI/MOVCO
+    // MAC.W with SR.S = 1 (positive overflow saturation)
+    a.mov_l_lit(5, OFF_SCRATCH);
+    a.add_reg(14, 5);
+    a.mov_l_lit(0, 0x7FFF_7FFF);
+    a.mov_l_store(0, 5);
+    a.mov_reg(5, 1);
+    a.mov_reg(5, 2);
+    a.add_imm(2, 2);
+    a.mov_imm(0, 0);
+    a.lds_mach(0);
+    a.mov_l_lit(0, 0x7FFF_0000);
+    a.lds_macl(0);
+    a.sets();
+    a.mac_w(2, 1);
+    a.clrs();
+    a.sts_mach(3);
+    a.sts_macl(4);
+    emit_record(&mut a, &mut names, "CPU_MACW_SATP_MACH", 3);
+    emit_record(&mut a, &mut names, "CPU_MACW_SATP_MACL", 4);
+
+    // MAC.W with SR.S = 1 (negative overflow saturation)
+    a.mov_l_lit(0, 0x8000_7FFF); // -32768 * 32767
+    a.mov_l_store(0, 5);
+    a.mov_reg(5, 1);
+    a.mov_reg(5, 2);
+    a.add_imm(2, 2);
+    a.mov_imm(0, 0);
+    a.lds_mach(0);
+    a.mov_l_lit(0, 0x8000_0000);
+    a.lds_macl(0);
+    a.sets();
+    a.mac_w(2, 1);
+    a.clrs();
+    a.sts_mach(3);
+    a.sts_macl(4);
+    emit_record(&mut a, &mut names, "CPU_MACW_SATN_MACH", 3);
+    emit_record(&mut a, &mut names, "CPU_MACW_SATN_MACL", 4);
+
+    // MAC.L with SR.S = 1 (48-bit positive saturation)
+    a.mov_l_lit(0, 0x7FFF_FFFF);
+    a.mov_l_store(0, 5);
+    a.mov_reg(5, 1);
+    a.mov_reg(5, 2);
+    a.clrmac();
+    a.sets();
+    a.mac_l(2, 1);
+    a.clrs();
+    a.sts_mach(3);
+    a.sts_macl(4);
+    emit_record(&mut a, &mut names, "CPU_MACL_SATP_MACH", 3);
+    emit_record(&mut a, &mut names, "CPU_MACL_SATP_MACL", 4);
+
+    // MOVUA.L unaligned reads at +1 and +3
+    a.mov_l_lit(0, 0x1122_3344);
+    a.mov_l_store(0, 5);
+    a.mov_reg(5, 6);
+    a.add_imm(6, 4);
+    a.mov_l_lit(0, 0x5566_7788);
+    a.mov_l_store(0, 6);
+    a.mov_reg(5, 1);
+    a.add_imm(1, 1);
+    a.movua_l(1);
+    emit_record(&mut a, &mut names, "CPU_MOVUA_OFF1", 0);
+    a.add_imm(1, 2); // now +3
+    a.movua_l_inc(1);
+    emit_record(&mut a, &mut names, "CPU_MOVUA_OFF3", 0);
+    a.sub_reg(5, 1); // delta should be 7
+    emit_record(&mut a, &mut names, "CPU_MOVUA_INC_DELTA", 1);
+
+    // MOVLI.L / MOVCO.L
+    a.mov_l_lit(0, 0xDEAD_BEEF);
+    a.mov_l_store(0, 5);
+    a.movli_l(5);
+    emit_record(&mut a, &mut names, "CPU_MOVLI_VAL", 0);
+    a.mov_l_lit(0, 0xCAFE_BABE);
+    a.movco_l(5);
+    a.movt(3);
+    a.mov_l_load(5, 4);
+    emit_record(&mut a, &mut names, "CPU_MOVCO_OK_T", 3);
+    emit_record(&mut a, &mut names, "CPU_MOVCO_OK_MEM", 4);
+    // Second MOVCO.L without MOVLI.L should fail (T=0, memory unchanged)
+    a.mov_l_lit(0, 0x1234_5678);
+    a.movco_l(5);
+    a.movt(3);
+    a.mov_l_load(5, 4);
+    emit_record(&mut a, &mut names, "CPU_MOVCO_FAIL_T", 3);
+    emit_record(&mut a, &mut names, "CPU_MOVCO_FAIL_MEM", 4);
+
+    // ---- Section 3: SH7305 Hardware BCD Unit (0xA4CB_0010) ----
+    // r6=0xA4CB0010 (FASCR), r7=0xA4CB0014 (A), r8=0xA4CB0018 (B), r9=0xA4CB001C (RES)
+    a.mov_l_lit(6, 0xA4CB_0010);
+    a.mov_l_lit(7, 0xA4CB_0014);
+    a.mov_l_lit(8, 0xA4CB_0018);
+    a.mov_l_lit(9, 0xA4CB_001C);
+
+    let bcd_cases: &[(&str, u32, u32, u16)] = &[
+        ("BCD_ADD_CARRY", 0x9999_9999, 0x0000_0001, 1),
+        ("BCD_ADD_CHAIN", 0x0000_0001, 0x0000_0002, 3),
+        ("BCD_ADD_FORCE", 0x0000_0001, 0x0000_0002, 5),
+        ("BCD_SUB_BORROW", 0x0000_0000, 0x0000_0001, 0),
+        ("BCD_SUB_CHAIN", 0x0000_0010, 0x0000_0000, 2),
+        ("BCD_SUB_FORCE", 0x0000_1000, 0x0000_0999, 4),
+        ("BCD_SUB_BOTH6", 0x0000_0005, 0x0000_0001, 6),
+        ("BCD_ADD_BOTH7", 0x0000_0005, 0x0000_0001, 7),
+        ("BCD_ADD_99_99", 0x9999_9999, 0x9999_9999, 1),
+        ("BCD_NONBCD_AA11", 0xAAAA_AAAA, 0x1111_1111, 1),
+        ("BCD_NONBCD_FF01", 0xFFFF_FFFF, 0x0000_0001, 1),
+        ("BCD_NONBCD_CHAIN", 0x0000_0000, 0x0000_0000, 3),
+    ];
+    for &(label, op_a, op_b, cmd) in bcd_cases {
+        a.mov_l_lit(0, op_a);
+        a.mov_l_store(0, 7);
+        a.mov_l_lit(0, op_b);
+        a.mov_l_store(0, 8);
+        a.mov_imm(0, cmd as i8);
+        a.mov_w_store(0, 6);
+        a.mov_l_load(9, 1);
+        emit_record(&mut a, &mut names, label, 1);
+        a.mov_w_load(6, 2);
+        a.extu_w(2, 2);
+        emit_record(&mut a, &mut names, &format!("{label}_FASCR"), 2);
+    }
+
+    // ---- Section 4: LCD VRAM Readback Probe (0xB400_0000 / 0xB401_0000) ----
+    // Tests direct readback (0 vs 1 dummy byte) on col 0..3 and off-screen RAM col 16..19.
+    a.mov_l_lit(6, 0xB400_0000);
+    a.mov_l_lit(7, 0xB401_0000);
+    for &(label, col, bytes) in &[
+        ("LCD_READ_VISIBLE", 0u8, [0xA5u8, 0x5A, 0x3C, 0xC3]),
+        ("LCD_READ_OFFSCR", 16u8, [0x12u8, 0x34, 0x56, 0x78]),
+    ] {
+        // Set row 0 (0xC0), counter inc col (R1=1), set col
+        a.mov_imm(0, 4);
+        a.mov_b_store(0, 6);
+        a.mov_imm(0, 0xC0u8 as i8);
+        a.mov_b_store(0, 7);
+        a.mov_imm(0, 1);
+        a.mov_b_store(0, 6);
+        a.mov_imm(0, 1);
+        a.mov_b_store(0, 7);
+        a.mov_imm(0, 4);
+        a.mov_b_store(0, 6);
+        a.mov_imm(0, col as i8);
+        a.mov_b_store(0, 7);
+        a.mov_imm(0, 7);
+        a.mov_b_store(0, 6);
+        for b in bytes {
+            a.mov_imm(0, b as i8);
+            a.mov_b_store(0, 7);
+        }
+        // Reset row 0, col, select R7, read 4 bytes packed big-endian into r3
+        a.mov_imm(0, 4);
+        a.mov_b_store(0, 6);
+        a.mov_imm(0, 0xC0u8 as i8);
+        a.mov_b_store(0, 7);
+        a.mov_imm(0, 4);
+        a.mov_b_store(0, 6);
+        a.mov_imm(0, col as i8);
+        a.mov_b_store(0, 7);
+        a.mov_imm(0, 7);
+        a.mov_b_store(0, 6);
+        a.mov_imm(3, 0);
+        for _ in 0..4 {
+            a.shll8(3);
+            a.mov_b_load(7, 0);
+            a.extu_b(0, 0);
+            a.or_reg(0, 3);
+        }
+        emit_record(&mut a, &mut names, label, 3);
+    }
+
+    // ---- Section 5: Real-Silicon Timing / Wait-State Benchmarks (16 R64CNT ticks = 125 ms each) ----
+    // Helper macro: wait for R64CNT tick edge, then run 64 inner ops per outer loop until
+    // ((R64CNT - start) & 0x7F) >= 16, recording outer iteration count!
+    a.mov_l_lit(10, 0xA413_FEC0); // r10 = R64CNT
+
+    // Capture starting R64CNT + check max value seen over 5 benchmarks (625 ms)
+    a.mov_b_load(10, 0);
+    a.extu_b(0, 0);
+    emit_record(&mut a, &mut names, "RTC_R64_START", 0);
+
+    let emit_bench = |a: &mut Asm,
+                      names: &mut Vec<String>,
+                      label: &str,
+                      setup: &dyn Fn(&mut Asm),
+                      inner_op: &dyn Fn(&mut Asm)| {
+        setup(a);
+        // Wait for next R64CNT edge so measurement starts cleanly on a tick boundary
+        let l_edge = a.uid("edge");
+        let l_loop = a.uid("bench");
+        a.mov_b_load(10, 6);
+        a.extu_b(6, 6);
+        a.label(&l_edge);
+        a.mov_b_load(10, 7);
+        a.extu_b(7, 7);
+        a.cmp_eq(6, 7);
+        a.bt(&l_edge);
+        // r7 = start tick; r8 = iteration counter; r9 = 16 ticks target
+        a.mov_imm(8, 0);
+        a.mov_imm(9, 16);
+        a.label(&l_loop);
+        for _ in 0..64 {
+            inner_op(a);
+        }
+        a.add_imm(8, 1);
+        a.mov_b_load(10, 0);
+        a.extu_b(0, 0);
+        a.sub_reg(7, 0);
+        a.and_imm_r0(0x7F);
+        a.cmp_hs(9, 0); // T = (elapsed >= 16)
+        a.bf(&l_loop);
+        emit_record(a, names, label, 8);
+    };
+
+    // Bench 1: Register ALU (64x add #1, r2 per iter)
+    emit_bench(
+        &mut a,
+        &mut names,
+        "BENCH_ALU_64X_125MS",
+        &|a| a.mov_imm(2, 0),
+        &|a| a.add_imm(2, 1),
+    );
+    // Bench 2: Cached RAM load (r4 = stack scratchpad in P1/cached RAM)
+    emit_bench(
+        &mut a,
+        &mut names,
+        "BENCH_RAM_CACHED_64X_125MS",
+        &|a| {
+            a.mov_l_lit(4, OFF_SCRATCH);
+            a.add_reg(14, 4);
+        },
+        &|a| a.mov_l_load(4, 2),
+    );
+    // Bench 3: Uncached P2 RAM load (r4 = (r14 + OFF_SCRATCH) | 0x2000_0000)
+    emit_bench(
+        &mut a,
+        &mut names,
+        "BENCH_RAM_UNCACHED_64X_125MS",
+        &|a| {
+            a.mov_l_lit(4, OFF_SCRATCH);
+            a.add_reg(14, 4);
+            a.mov_l_lit(1, 0x2000_0000);
+            a.or_reg(1, 4);
+        },
+        &|a| a.mov_l_load(4, 2),
+    );
+    // Bench 4: Uncached P2 NOR Flash load (r4 = 0xA000_0000)
+    emit_bench(
+        &mut a,
+        &mut names,
+        "BENCH_FLASH_UNCACHED_64X_125MS",
+        &|a| a.mov_l_lit(4, 0xA000_0000),
+        &|a| a.mov_l_load(4, 2),
+    );
+    // Bench 5: P4 XRAM load (r4 = 0xE500_7000, read-only)
+    emit_bench(
+        &mut a,
+        &mut names,
+        "BENCH_XRAM_64X_125MS",
+        &|a| a.mov_l_lit(4, 0xE500_7000),
+        &|a| a.mov_l_load(4, 2),
+    );
+
+    // Record end R64CNT (should have advanced by ~80 ticks = ~0x50 mod 128!)
+    a.mov_b_load(10, 0);
+    a.extu_b(0, 0);
+    emit_record(&mut a, &mut names, "RTC_R64_END", 0);
+
+    // Patch FIELD_COUNT at buffer[12..16]
+    let total_fields = names.len() as u32;
+    assert!(
+        (total_fields as usize) * 4 <= PROBE_BUF_SIZE,
+        "probe buffer overflow: {total_fields} words"
+    );
+    a.mov_reg(14, 1);
+    a.add_imm(1, 12);
+    a.mov_l_lit(0, total_fields);
+    a.mov_l_store(0, 1);
+
+    // ---- Section 6: Write \\fls0\PROBE.BIN (2048 bytes) via Bfile syscalls ----
+    // Copy UTF-16BE path string from code/data pool into stack RAM at r14 + OFF_PATH
+    let path_vaddr_placeholder = a.uid("path_data");
+    a.mov_l_lit(1, OFF_PATH);
+    a.add_reg(14, 1); // r1 = dst path in RAM
+    // Load address of path_data via literal (computed after we know code size; simpler: use a small helper!)
+    // Actually we can write the 17 UTF-16BE code units directly as 9 u32 words to RAM! Zero relocation!
+    let path_str = "\\\\fls0\\PROBE.BIN";
+    let mut path_u16: Vec<u16> = path_str.encode_utf16().collect();
+    path_u16.push(0); // null terminator
+    if !path_u16.len().is_multiple_of(2) {
+        path_u16.push(0);
+    }
+    for &pair in path_u16.as_chunks::<2>().0 {
+        let word = ((pair[0] as u32) << 16) | (pair[1] as u32);
+        a.mov_l_lit(0, word);
+        a.mov_l_store(0, 1);
+        a.add_imm(1, 4);
+    }
+    let _ = path_vaddr_placeholder;
+
+    // Store file size (PROBE_BUF_SIZE = 0x800) at r14 + OFF_SIZE
+    a.mov_l_lit(6, OFF_SIZE);
+    a.add_reg(14, 6);
+    a.mov_l_lit(0, PROBE_BUF_SIZE as u32);
+    a.mov_l_store(0, 6);
+
+    // r11 = path ptr in RAM (r14 + OFF_PATH)
+    a.mov_l_lit(11, OFF_PATH);
+    a.add_reg(14, 11);
+
+    // 1) Bfile_DeleteEntry(path) (ignore error if file doesn't exist)
+    a.mov_reg(11, 4);
+    a.bsr("sys_bfile_delete");
+    a.nop();
+
+    // 2) Bfile_CreateEntry(path, 1, &size)
+    a.mov_reg(11, 4);
+    a.mov_imm(5, 1);
+    a.mov_l_lit(6, OFF_SIZE);
+    a.add_reg(14, 6);
+    a.bsr("sys_bfile_create");
+    a.nop();
+    a.mov_reg(0, 10);
+    a.cmp_pz(10);
+    a.bf("show_status");
+
+    // 3) handle = Bfile_OpenFile(path, 2, 0)
+    a.mov_reg(11, 4);
+    a.mov_imm(5, 2);
+    a.mov_imm(6, 0);
+    a.bsr("sys_bfile_open");
+    a.nop();
+    a.mov_reg(0, 10);
+    a.cmp_pz(10);
+    a.bf("show_status");
+
+    // 4) Bfile_WriteFile(handle, r14, PROBE_BUF_SIZE)
+    a.mov_reg(10, 4);
+    a.mov_reg(14, 5);
+    a.mov_l_lit(6, PROBE_BUF_SIZE as u32);
+    a.bsr("sys_bfile_write");
+    a.nop();
+    a.mov_reg(0, 9); // save write result
+
+    // 5) Bfile_CloseFile(handle)
+    a.mov_reg(10, 4);
+    a.bsr("sys_bfile_close");
+    a.nop();
+    a.mov_reg(9, 10); // r10 = final status (>= 0 means OK)
+
+    // ---- Section 7: Display simple visual status on VRAM and wait for key ----
+    a.label("show_status");
+    // GetVRAMAddress() -> r13
+    a.bsr("sys_get_vram");
+    a.nop();
+    a.mov_reg(0, 13);
+
+    // Clear 1024-byte VRAM using byte stores (GetVRAMAddress() can be unaligned!)
+    a.mov_reg(13, 1);
+    a.mov_l_lit(2, 1024);
+    a.mov_imm(0, 0);
+    a.label("clr_vram");
+    a.mov_b_store(0, 1);
+    a.add_imm(1, 1);
+    a.dt(2);
+    a.bf("clr_vram");
+
+    // Draw horizontal banner: solid bar (0xFF) if r10 >= 0 (OK), striped (0xAA) if Bfile error!
+    a.cmp_pz(10);
+    a.bf("draw_err");
+    a.mov_imm(0, -1); // 0xFF
+    a.bra("draw_pattern");
+    a.nop();
+    a.label("draw_err");
+    a.mov_imm(0, 0xAAu8 as i8);
+    a.label("draw_pattern");
+    a.mov_reg(13, 1);
+    a.mov_l_lit(3, 20 * 16);
+    a.add_reg(3, 1);
+    a.mov_l_lit(2, 24 * 16); // 24 rows * 16 bytes/row
+    a.label("draw_box");
+    a.mov_b_store(0, 1);
+    a.add_imm(1, 1);
+    a.dt(2);
+    a.bf("draw_box");
+
+    // Wait for GetKey(&key) loop (GetKey automatically flushes VRAM to LCD and handles [MENU] exit!)
+    a.label("wait_key");
+    a.mov_l_lit(4, OFF_KEY);
+    a.add_reg(14, 4);
+    a.bsr("sys_get_key");
+    a.nop();
+    a.bra("wait_key");
+    a.nop();
+
+    // ---- Casio OS Syscall Trampolines (exact IDs verified from ROMDUMP.g1a) ----
+    a.flush_lits_raw();
+    for &(label, syscall_id) in &[
+        ("sys_get_vram", 0x0135u32),
+        ("sys_get_key", 0x090F),
+        ("sys_bfile_open", 0x042C),
+        ("sys_bfile_close", 0x042D),
+        ("sys_bfile_create", 0x0434),
+        ("sys_bfile_write", 0x0435),
+        ("sys_bfile_delete", 0x0439),
+    ] {
+        a.label(label);
+        a.mov_l_lit(2, 0x8001_0070);
+        a.mov_l_lit(0, syscall_id);
+        a.jmp(2);
+        a.nop();
+        a.flush_lits_raw();
+    }
+
+    let code = a.finish();
+
+    // ---- Build 512-byte G1A header + code ----
+    let total_size = (0x200 + code.len()) as u32;
+    let mut g1a = vec![0u8; 0x200 + code.len()];
+
+    // First 0x20 bytes are inverted (XOR 0xFF) on disk
+    let mut hdr_inv = [0xFFu8; 0x20];
+    hdr_inv[0..8].copy_from_slice(b"USBPower");
+    hdr_inv[8..14].copy_from_slice(&[0xF3, 0x00, 0x10, 0x00, 0x10, 0x00]);
+    hdr_inv[0x0E] = total_size.wrapping_add(0x41) as u8;
+    hdr_inv[0x0F] = 0x01;
+    hdr_inv[0x10..0x14].copy_from_slice(&total_size.to_be_bytes());
+    hdr_inv[0x14] = total_size.wrapping_add(0xB8) as u8;
+    for i in 0..0x20 {
+        g1a[i] = hdr_inv[i] ^ 0xFF;
+    }
+
+    // Standard raw metadata fields
+    g1a[0x20..0x26].copy_from_slice(b"@PROBE");
+    g1a[0x2B] = 0x01;
+    g1a[0x30..0x3A].copy_from_slice(b"01.00.0000");
+    g1a[0x3C..0x4A].copy_from_slice(b"2026.1221.0000");
+    // Simple crisp 30x18 icon (bordered "P" box at 0x4C..0x94)
+    for row in 0..18usize {
+        let off = 0x4C + row * 4;
+        let bits: u32 = match row {
+            0 | 17 => 0xFFFF_FFFC,
+            1 | 16 => 0x8000_0004,
+            4 | 5 => 0x83FF_0004,
+            6..=8 => 0x8303_0004,
+            9 | 10 => 0x83FF_0004,
+            11..=14 => 0x8300_0004,
+            _ => 0x8000_0004,
+        };
+        g1a[off..off + 4].copy_from_slice(&bits.to_be_bytes());
+    }
+    g1a[0x1F0..0x1F4].copy_from_slice(&total_size.to_be_bytes());
+    g1a[0x200..].copy_from_slice(&code);
+
+    // G1A header checksum at 0x16..0x18 (inverted): 16-bit big-endian sum of 8 words at 0x300..0x310
+    if g1a.len() >= 0x310 {
+        let sum: u16 = (0x300..0x310)
+            .step_by(2)
+            .fold(0u16, |acc, off| {
+                acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
+            });
+        let raw_cksum = (!sum).to_be_bytes();
+        g1a[0x16] = raw_cksum[0];
+        g1a[0x17] = raw_cksum[1];
+    }
+
+    let _ = G1A_CODE_VADDR;
+    (g1a, names)
+}
+
+fn parse_probe_bin(data: &[u8]) -> Result<Vec<u32>, String> {
+    if data.len() < 16 {
+        return Err(format!("PROBE.BIN too short ({} bytes)", data.len()));
+    }
+    let words: Vec<u32> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_be_bytes(c))
+        .collect();
+    if words[0] != PROBE_MAGIC_HI || words[1] != PROBE_MAGIC_LO {
+        return Err(format!(
+            "bad magic: 0x{:08X} 0x{:08X}",
+            words[0], words[1]
+        ));
+    }
+    if words[2] != PROBE_VERSION {
+        return Err(format!("unsupported version {}", words[2]));
+    }
+    let count = words[3] as usize;
+    if count > words.len() {
+        return Err(format!("count {count} exceeds {} words", words.len()));
+    }
+    Ok(words[..count].to_vec())
+}
+
+fn run_in_emulator(rom_path: &str, g1a_path: &str, out_path: &str) {
+    let mut rom = fs::read(rom_path).unwrap_or_else(|e| panic!("read {rom_path}: {e}"));
+    let probe_g1a = fs::read(g1a_path).unwrap_or_else(|e| panic!("read {g1a_path}: {e}"));
+
+    // Locate @PHYSIUM in Storage Memory (0x270000.., launched by KEY_I) and swap its image in-memory.
+    let needle = b"@PHYSIUM";
+    let rel_pos = rom[0x27_0000..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("could not find @PHYSIUM add-in inside Storage Memory to inject PROBE.g1a");
+    let g1a_off = 0x27_0000 + rel_pos - 0x20;
+    let orig_size = u32::from_be_bytes([
+        rom[g1a_off + 0x1F0],
+        rom[g1a_off + 0x1F1],
+        rom[g1a_off + 0x1F2],
+        rom[g1a_off + 0x1F3],
+    ]) as usize;
+    assert!(
+        probe_g1a.len() <= orig_size,
+        "PROBE.g1a ({}) exceeds @PHYSIUM slot ({orig_size})",
+        probe_g1a.len()
+    );
+    // Keep the Storage Memory file size consistent with @PHYSIUM's existing fls0 directory entry
+    // by padding the in-memory copy to orig_size and updating header size bytes accordingly.
+    let mut padded = probe_g1a.clone();
+    padded.resize(orig_size, 0);
+    let sz32 = orig_size as u32;
+    padded[0x0E] = (sz32.wrapping_add(0x41) as u8) ^ 0xFF;
+    for (i, b) in sz32.to_be_bytes().iter().enumerate() {
+        padded[0x10 + i] = b ^ 0xFF;
+    }
+    padded[0x14] = (sz32.wrapping_add(0xB8) as u8) ^ 0xFF;
+    padded[0x1F0..0x1F4].copy_from_slice(&sz32.to_be_bytes());
+    rom[g1a_off..g1a_off + orig_size].copy_from_slice(&padded);
+
+    let mut m = Machine::new();
+    m.load_rom(&rom);
+
+    let step_frames = |m: &mut Machine, frames: usize| {
+        for _ in 0..frames {
+            let cyc = m.cpu_hz() / 60;
+            m.step_cycles(cyc);
+        }
+    };
+    let tap = |m: &mut Machine, key: (u8, u8), settle: usize| {
+        m.set_key(key.0, key.1, true);
+        step_frames(m, 3);
+        m.set_key(key.0, key.1, false);
+        step_frames(m, settle);
+    };
+
+    // Cold boot to Main Menu (full 2.35 MB uncached P2 ROM checksum takes ~150 frames on real silicon)
+    let mut fb = [0u8; 1024];
+    for _ in 0..240 {
+        step_frames(&mut m, 1);
+        m.copy_framebuffer(&mut fb);
+        let lit: u32 = fb.iter().map(|b| b.count_ones()).sum();
+        if m.cpu.sleeping && m.bus.lcd.is_on() && lit > 200 {
+            break;
+        }
+    }
+    m.copy_framebuffer(&mut fb);
+    let lit: u32 = fb.iter().map(|b| b.count_ones()).sum();
+    if !m.bus.lcd.is_on() || lit <= 200 {
+        tap(&mut m, (0, 0), 45); // AC/ON
+    } else {
+        step_frames(&mut m, 15);
+    }
+
+    // Launch slot I (@PHYSIUM -> replaced with PROBE.g1a), allow up to 300 frames (~5s)
+    const KEY_I: (u8, u8) = (5, 4);
+    m.set_key(KEY_I.0, KEY_I.1, true);
+    step_frames(&mut m, 3);
+    m.set_key(KEY_I.0, KEY_I.1, false);
+    for frame in 0..300 {
+        let cyc = m.cpu_hz() / 60;
+        m.step_cycles(cyc);
+        if m.bus.expevt == 0x0E0 || m.bus.expevt == 0x100 {
+            eprintln!(
+                "FAULT at frame {frame}: EXPEVT=0x{:X} TEA=0x{:08X} SPC=0x{:08X} PC=0x{:08X} PR=0x{:08X} R14=0x{:08X} R15=0x{:08X}",
+                m.bus.expevt, m.bus.tea, m.cpu.spc, m.cpu.pc, m.cpu.pr, m.cpu.r[14], m.cpu.r[15]
+            );
+            break;
+        }
+        m.copy_framebuffer(&mut fb);
+        if m.cpu.sleeping && (fb[24 * 16 + 4] == 0xFF || fb[24 * 16 + 4] == 0xAA) {
+            break;
+        }
+    }
+
+    assert!(
+        m.cpu.last_illegal.is_none(),
+        "PROBE.g1a hit illegal opcode: {:X?}",
+        m.cpu.last_illegal
+    );
+
+    // Verify status banner on row 24 (0xFF = OK, 0xAA = Bfile error)
+    m.copy_framebuffer(&mut fb);
+    let banner_byte = fb[24 * 16 + 4];
+    println!(
+        "Emulator PROBE.g1a finished: PC=0x{:08X} SLEEP={} banner=0x{banner_byte:02X} ({})",
+        m.cpu.pc,
+        m.cpu.sleeping,
+        if banner_byte == 0xFF {
+            "OK"
+        } else if banner_byte == 0xAA {
+            "BFILE_ERR"
+        } else {
+            "UNKNOWN"
+        }
+    );
+    if banner_byte != 0xFF {
+        for y in 0..64 {
+            let mut row = String::with_capacity(128);
+            for x in 0..128 {
+                let on = (fb[y * 16 + (x >> 3)] & (0x80 >> (x & 7))) != 0;
+                row.push(if on { '#' } else { ' ' });
+            }
+            eprintln!("{y:02}: |{row}|");
+        }
+    }
+    assert_eq!(
+        banner_byte, 0xFF,
+        "PROBE.g1a did not report OK banner (got 0x{banner_byte:02X})"
+    );
+
+    // Extract PROBE.BIN payload directly from emulated NOR Flash (Storage Memory 0x270000..0x3F0000)
+    let flash = m.export_flash();
+    let magic = b"SH7305PR";
+    let pos = flash[0x27_0000..]
+        .windows(magic.len())
+        .position(|w| w == magic)
+        .map(|p| 0x27_0000 + p)
+        .expect("PROBE.BIN (SH7305PR) not found in emulated flash Storage Memory!");
+    let payload = &flash[pos..pos + PROBE_BUF_SIZE];
+    fs::write(out_path, payload).unwrap_or_else(|e| panic!("write {out_path}: {e}"));
+    println!("Extracted {PROBE_BUF_SIZE}-byte PROBE.BIN from flash @ 0x{pos:06X} -> {out_path}");
+}
+
+fn dump_probe(path: &str, names: &[String]) {
+    let data = fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let words = parse_probe_bin(&data).unwrap_or_else(|e| panic!("{path}: {e}"));
+    for (i, &w) in words.iter().enumerate() {
+        let name = names.get(i).map(String::as_str).unwrap_or("UNKNOWN");
+        println!("  [{i:03}] {name:<32} = 0x{w:08X} ({w})");
+    }
+}
+
+fn diff_probes(real_path: &str, emu_path: &str, names: &[String]) {
+    let real_words = parse_probe_bin(&fs::read(real_path).expect("read real")).expect("parse real");
+    let emu_words = parse_probe_bin(&fs::read(emu_path).expect("read emu")).expect("parse emu");
+    let n = real_words.len().min(emu_words.len());
+    let mut diffs = 0usize;
+    println!("Comparing {n} probe fields: REAL ({real_path}) vs EMU ({emu_path})");
+    println!("{:-<90}", "");
+    for i in 0..n {
+        let name = names.get(i).map(String::as_str).unwrap_or("UNKNOWN");
+        let r = real_words[i];
+        let e = emu_words[i];
+        if r != e {
+            diffs += 1;
+            let extra = if name.starts_with("BENCH_") && r > 0 {
+                format!("  (emu/real = {:.2}x)", (e as f64) / (r as f64))
+            } else {
+                String::new()
+            };
+            println!("DIFF [{i:03}] {name:<32} REAL=0x{r:08X} ({r:>10})  EMU=0x{e:08X} ({e:>10}){extra}");
+        }
+    }
+    println!("{:-<90}", "");
+    println!("Summary: {} matched, {diffs} differed (out of {n})", n - diffs);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let (g1a, names) = build_probe_g1a();
+    match args.get(1).map(String::as_str) {
+        Some("build") => {
+            let out = args.get(2).map(String::as_str).unwrap_or("PROBE.g1a");
+            fs::write(out, &g1a).unwrap_or_else(|e| panic!("write {out}: {e}"));
+            println!(
+                "Built {out} ({} bytes, {} probe fields)",
+                g1a.len(),
+                names.len()
+            );
+        }
+        Some("run") => {
+            let rom = args.get(2).expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
+            let g1a_path = args.get(3).expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
+            let out = args.get(4).expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
+            run_in_emulator(rom, g1a_path, out);
+        }
+        Some("dump") => {
+            let path = args.get(2).expect("usage: dump <probe.bin>");
+            dump_probe(path, &names);
+        }
+        Some("diff") => {
+            let real = args.get(2).expect("usage: diff <real.bin> <emu.bin>");
+            let emu = args.get(3).expect("usage: diff <real.bin> <emu.bin>");
+            diff_probes(real, emu, &names);
+        }
+        _ => {
+            eprintln!("Usage:");
+            eprintln!("  probe_tool build <out.g1a>");
+            eprintln!("  probe_tool run <rom.bin> <probe.g1a> <out.bin>");
+            eprintln!("  probe_tool dump <probe.bin>");
+            eprintln!("  probe_tool diff <real_probe.bin> <emu_probe.bin>");
+            process::exit(1);
+        }
+    }
+}

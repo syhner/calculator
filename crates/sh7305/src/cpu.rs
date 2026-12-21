@@ -156,6 +156,18 @@ impl Cpu {
     }
 
     fn raise_exception(&mut self, bus: &mut Bus, expevt: u32, vector_offset: u32, spc: u32) {
+        // Per SH-4A architecture manual: an exception taken while SR.BL == 1 causes a CPU reset.
+        if (self.sr & SR_BL) != 0 {
+            bus.expevt = 0x000;
+            self.ll_active = false;
+            self.delayed_target = None;
+            self.vbr = 0;
+            self.set_sr(RESET_SR);
+            bus.mmucr &= !1;
+            bus.privileged = self.privileged();
+            self.pc = RESET_PC;
+            return;
+        }
         bus.expevt = expevt;
         self.ll_active = false;
         self.spc = spc;
@@ -206,13 +218,16 @@ impl Cpu {
         let current_pc = self.pc;
         let in_delay_slot = self.delayed_target.is_some();
         bus.privileged = self.privileged();
+        bus.wait_cycles = 0;
 
         let op = match bus.read16(current_pc) {
             Ok(v) => v,
             Err(err) => {
                 self.handle_bus_error(bus, err, current_pc);
-                self.cycles += 2;
-                return 2;
+                let c = 2 + bus.wait_cycles;
+                bus.wait_cycles = 0;
+                self.cycles += c as u64;
+                return c;
             }
         };
 
@@ -229,17 +244,23 @@ impl Cpu {
             &mut new_delayed,
         ) {
             self.handle_bus_error(bus, err, current_pc);
-            self.cycles += 2;
-            return 2;
+            let c = 2 + bus.wait_cycles;
+            bus.wait_cycles = 0;
+            self.cycles += c as u64;
+            return c;
         }
         bus.privileged = self.privileged();
 
-        // Advance PC
+        // Advance PC (+1 extra cycle for taken branches)
+        let mut cycles = 1 + bus.wait_cycles;
+        bus.wait_cycles = 0;
         if let Some(target) = jump_immediate {
             self.delayed_target = None;
             self.pc = target;
+            cycles += 1;
         } else if in_delay_slot {
             self.pc = self.delayed_target.take().unwrap_or(next_pc);
+            cycles += 1;
         } else if let Some(target) = new_delayed {
             self.branch_pc = current_pc;
             self.delayed_target = Some(target);
@@ -248,12 +269,12 @@ impl Cpu {
             self.pc = next_pc;
         }
 
-        self.cycles += 1;
+        self.cycles += cycles as u64;
         // Service any already-pending unmasked interrupt immediately (e.g. right after LDC SR / RTE clears SR.BL)
         if !bus.intc.pending.is_empty() && self.delayed_target.is_none() && (self.sr & SR_BL) == 0 {
             self.check_interrupt(bus);
         }
-        1
+        cycles
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -397,6 +418,7 @@ impl Cpu {
                     self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
                     return Ok(());
                 }
+                self.ll_active = false;
                 self.sleeping = true;
             } // SLEEP
             0x002B => {
@@ -410,6 +432,7 @@ impl Cpu {
                 }
                 // RTE: restore SR from SSR and delayed branch to SPC
                 let target = self.spc;
+                self.ll_active = false;
                 self.set_sr(self.ssr);
                 *new_delayed = Some(target);
             }
@@ -490,8 +513,12 @@ impl Cpu {
                         }
                         self.ll_active = false;
                     }
-                    // Cache hints (PREF, OCBI, OCBP, OCBWB, PREFI, ICBI)
-                    0x8 | 0x9 | 0xA | 0xB | 0xD | 0xE => {}
+                    // PREF @Rn (flushes Store Queue when targeting 0xE000_0000..0xE3FF_FFFF)
+                    0x8 => {
+                        bus.pref(self.r[n])?;
+                    }
+                    // Cache hints (OCBI, OCBP, OCBWB, PREFI, ICBI)
+                    0x9 | 0xA | 0xB | 0xD | 0xE => {}
                     // MOVCA.L R0, @Rn
                     0xC => {
                         bus.write32(self.r[n], self.r[0])?;
@@ -1564,12 +1591,23 @@ mod tests {
         let mut bus = Bus::new();
         let mut cpu = Cpu::new();
         cpu.vbr = 0xA000_0000;
+        cpu.set_sr(SR_MD); // Clear SR.BL so exceptions vector instead of resetting
         // BRA +0 (A000) followed by RTS (000B) in delay slot -> slot illegal (0x1A0)
         load_ops(&mut bus, &[0xA000, 0x000B]);
         cpu.step(&mut bus); // BRA
         cpu.step(&mut bus); // RTS in delay slot
         assert_eq!(bus.expevt, 0x1A0);
         assert_eq!(cpu.spc, 0xA000_0000);
+
+        // Exception while SR.BL == 1 triggers CPU reset to 0xA000_0000 per SH-4A spec
+        cpu.reset();
+        cpu.vbr = 0x8800_0000;
+        cpu.pc = 0xA000_0000;
+        load_ops(&mut bus, &[0xFFFF]); // illegal opcode while SR.BL == 1
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, RESET_PC);
+        assert_eq!(cpu.vbr, 0);
+        assert_eq!(bus.expevt, 0x000);
 
         // User mode executing SLEEP (001B) -> general illegal (0x180)
         cpu.reset();
@@ -1581,7 +1619,7 @@ mod tests {
         bus.mmucr |= 1;
         load_ops(&mut bus, &[0x001B]); // SLEEP
         cpu.pc = 0x0000_0000;
-        cpu.set_sr(0); // User mode (SR.MD = 0)
+        cpu.set_sr(0); // User mode (SR.MD = 0, SR.BL = 0)
         cpu.step(&mut bus);
         assert_eq!(bus.expevt, 0x180);
         assert!(cpu.privileged());

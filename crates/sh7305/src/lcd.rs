@@ -67,8 +67,8 @@ impl Lcd {
     }
 
     pub fn read_status(&self) -> u8 {
-        // Bit 7 = busy (always ready = 0), Bit 5 = display ON
-        if self.display_on { 0x20 } else { 0x00 }
+        // Verified on real fx-9860GII PG2 silicon: status reads 0xFD when display ON (bit 5 = ON).
+        if self.display_on { 0xFD } else { 0xDD }
     }
 
     pub fn write_data(&mut self, value: u8) {
@@ -107,12 +107,16 @@ impl Lcd {
                     self.dirty = true;
                 }
             }
-            // R7: Write pixel byte to VRAM and advance counter
+            // R7: Write pixel byte to VRAM and advance counter.
+            // Verified on real fx-9860GII PG2 silicon: only columns 0..16 are backed by VRAM;
+            // columns 16..19 ignore writes and read back as 0x00 while still advancing the address counter.
             0x07 => {
-                let idx = (self.row as usize) * LCD_RAM_COLS + (self.col as usize);
-                if self.ram[idx] != value {
-                    self.ram[idx] = value;
-                    self.dirty = true;
+                if (self.col as usize) < LCD_VISIBLE_COLS {
+                    let idx = (self.row as usize) * LCD_RAM_COLS + (self.col as usize);
+                    if self.ram[idx] != value {
+                        self.ram[idx] = value;
+                        self.dirty = true;
+                    }
                 }
                 self.step_counter();
             }
@@ -128,8 +132,12 @@ impl Lcd {
     pub fn read_data(&mut self) -> u8 {
         match self.reg_sel {
             0x07 => {
-                let idx = (self.row as usize) * LCD_RAM_COLS + (self.col as usize);
-                let out = self.ram[idx];
+                let out = if (self.col as usize) < LCD_VISIBLE_COLS {
+                    let idx = (self.row as usize) * LCD_RAM_COLS + (self.col as usize);
+                    self.ram[idx]
+                } else {
+                    0
+                };
                 self.step_counter();
                 out
             }
@@ -238,5 +246,23 @@ mod tests {
         lcd.write_select(0x07);
         assert_eq!(lcd.read_data(), 0b1010_0000);
         assert_eq!(lcd.read_data(), 0b0000_0001);
+
+        // Status byte matches real fx-9860GII PG2 silicon (0xFD when ON, 0xDD when OFF)
+        assert_eq!(lcd.read_status(), 0xFD);
+        lcd.write_select(0x00);
+        lcd.write_data(0x00);
+        assert_eq!(lcd.read_status(), 0xDD);
+
+        // Offscreen columns 16..19 ignore writes and read back as 0x00
+        lcd.write_select(0x04);
+        lcd.write_data(0x80 | 3);
+        lcd.write_data(16);
+        lcd.write_select(0x07);
+        lcd.write_data(0xFF);
+        lcd.write_select(0x04);
+        lcd.write_data(0x80 | 3);
+        lcd.write_data(16);
+        lcd.write_select(0x07);
+        assert_eq!(lcd.read_data(), 0x00);
     }
 }

@@ -34,13 +34,20 @@ impl Default for Intc {
     }
 }
 
+/// Implemented mask bitmasks for `IMR0..IMR12` on SH7305 (unimplemented bits read as 0).
+const IMR_VALID_MASK: [u8; 13] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x70, 0xF7, 0xFF, 0xFF, 0xFF, 0xFF, 0x17, 0xFF, 0xFF,
+];
+/// Implemented external IRQ mask bits in `INTMSK00` (bits 7..4 = IRQ0..3).
+const INTMSK00_VALID_MASK: u8 = 0xF0;
+
 impl Intc {
     pub fn new() -> Self {
         Self {
             ipr: BTreeMap::new(),
-            imr: [0xFF; 13],
+            imr: IMR_VALID_MASK,
             intreq00: 0,
-            intmsk00: 0xFF,
+            intmsk00: INTMSK00_VALID_MASK,
             ctrl: BTreeMap::new(),
             pending: BTreeMap::new(),
         }
@@ -91,17 +98,18 @@ impl Intc {
             0x400 => ((self.ipr.get(&0xA408_0000).copied().unwrap_or(0) >> 12) & 0xF) as u8,
             0x420 => ((self.ipr.get(&0xA408_0000).copied().unwrap_or(0) >> 8) & 0xF) as u8,
             0x440 => ((self.ipr.get(&0xA408_0000).copied().unwrap_or(0) >> 4) & 0xF) as u8,
+            0x600 => ((self.intpri00() >> 28) & 0xF) as u8,
             0x620 => {
-                let p = ((self.ctrl.get(&0xA414_0010).copied().unwrap_or(0) >> 24) & 0xF) as u8;
+                let p = ((self.intpri00() >> 24) & 0xF) as u8;
                 if p == 0 { 15 } else { p }
             }
+            0x640 => ((self.intpri00() >> 20) & 0xF) as u8,
+            0x660 => ((self.intpri00() >> 16) & 0xF) as u8,
             // DMAC0..5 transfer-end interrupts (SH7305)
-            0x800 => ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 12) & 0xF) as u8,
-            0x820 => ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 12) & 0xF) as u8,
-            0x840 => ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 12) & 0xF) as u8,
-            0x860 => ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 12) & 0xF) as u8,
-            0xB80 => ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 8) & 0xF) as u8,
-            0xBA0 => ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 8) & 0xF) as u8,
+            0x800 | 0x820 | 0x840 | 0x860 => {
+                ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 12) & 0xF) as u8
+            }
+            0xB80 | 0xBA0 => ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 8) & 0xF) as u8,
             // ETMU0..5 priorities (SH7305)
             0x900 => ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 4) & 0xF) as u8,
             0x9E0 => ((self.ipr.get(&0xA408_0024).copied().unwrap_or(0) >> 12) & 0xF) as u8,
@@ -109,7 +117,10 @@ impl Intc {
             0xC40 => ((self.ipr.get(&0xA408_0018).copied().unwrap_or(0) >> 4) & 0xF) as u8,
             0xD00 => ((self.ipr.get(&0xA408_0020).copied().unwrap_or(0) >> 12) & 0xF) as u8,
             0xFA0 => ((self.ipr.get(&0xA408_002C).copied().unwrap_or(0) >> 12) & 0xF) as u8,
+            // KEYSC, USB, SCIF0, RTC
             0xBE0 => ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 12) & 0xF) as u8,
+            0xA20 => ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 4) & 0xF) as u8,
+            0xC00 => ((self.ipr.get(&0xA408_0018).copied().unwrap_or(0) >> 12) & 0xF) as u8,
             0xA80 | 0xAA0 | 0xAC0 => {
                 // IPRK (0xA408_0028) bits 15..12 = RTC (ATI/PRI/CUI)
                 ((self.ipr.get(&0xA408_0028).copied().unwrap_or(0) >> 12) & 0xF) as u8
@@ -118,14 +129,21 @@ impl Intc {
         }
     }
 
+    fn intpri00(&self) -> u32 {
+        self.ctrl.get(&0xA414_0010).copied().unwrap_or(0)
+    }
+
     fn is_masked(&self, intevt: u32) -> bool {
         match intevt {
             // IMR4 (0xA408_0090): bit 4 = TMU0, bit 5 = TMU1, bit 6 = TMU2
             0x400 => (self.imr[4] & (1 << 4)) != 0,
             0x420 => (self.imr[4] & (1 << 5)) != 0,
             0x440 => (self.imr[4] & (1 << 6)) != 0,
-            // INTMSK00 (0xA414_0044): bit 6 (0x40) = IRQ1 (AC/ON)
+            // INTMSK00 (0xA414_0044): bits 7..4 = IRQ0..3
+            0x600 => (self.intmsk00 & 0x80) != 0,
             0x620 => (self.intmsk00 & 0x40) != 0,
+            0x640 => (self.intmsk00 & 0x20) != 0,
+            0x660 => (self.intmsk00 & 0x10) != 0,
             // DMAC0..5 masks: IMR1 bits 0..3, IMR5 bits 4..5
             0x800 => (self.imr[1] & (1 << 0)) != 0,
             0x820 => (self.imr[1] & (1 << 1)) != 0,
@@ -171,13 +189,13 @@ impl Intc {
                     self.clear(0x620);
                 }
             }
-            0xA414_0044 => self.intmsk00 |= value,
+            0xA414_0044 => self.intmsk00 = (self.intmsk00 | value) & INTMSK00_VALID_MASK,
             0xA414_0064 => self.intmsk00 &= !value,
             // IMR0..12 (set mask bits)
             0xA408_0080..0xA408_00B4 if (addr & 3) == 0 => {
                 let idx = ((addr - 0xA408_0080) >> 2) as usize;
                 if idx < self.imr.len() {
-                    self.imr[idx] |= value;
+                    self.imr[idx] = (self.imr[idx] | value) & IMR_VALID_MASK[idx];
                 }
             }
             // IMCR0..12 (clear mask bits)
@@ -192,10 +210,28 @@ impl Intc {
     }
 
     pub fn read16(&self, addr: u32) -> u16 {
+        if (0xA414_0000..=0xA414_00FF).contains(&addr) {
+            let word = self.ctrl.get(&(addr & !3)).copied().unwrap_or(0);
+            return if (addr & 2) == 0 {
+                (word >> 16) as u16
+            } else {
+                word as u16
+            };
+        }
         self.ipr.get(&addr).copied().unwrap_or(0)
     }
 
     pub fn write16(&mut self, addr: u32, value: u16) {
+        if (0xA414_0000..=0xA414_00FF).contains(&addr) {
+            let aligned = addr & !3;
+            let entry = self.ctrl.entry(aligned).or_insert(0);
+            if (addr & 2) == 0 {
+                *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+            } else {
+                *entry = (*entry & 0xFFFF_0000) | (value as u32);
+            }
+            return;
+        }
         self.ipr.insert(addr, value);
     }
 

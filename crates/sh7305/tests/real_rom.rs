@@ -36,7 +36,9 @@ const KEY_1: (u8, u8) = (2, 6);
 const KEY_2: (u8, u8) = (2, 5);
 const KEY_3: (u8, u8) = (2, 4);
 const KEY_ADD: (u8, u8) = (2, 3);
+const KEY_SUB: (u8, u8) = (2, 2);
 const KEY_0: (u8, u8) = (1, 6);
+const KEY_EXP: (u8, u8) = (1, 4);
 const KEY_EXE: (u8, u8) = (1, 2);
 
 // Alpha letter shortcuts on Main Menu (Casio OS accepts the unshifted key directly on Main Menu).
@@ -52,7 +54,9 @@ const KEY_I: (u8, u8) = (5, 4); // ( -> I
 const KEY_J: (u8, u8) = (5, 3); // ) -> J
 const KEY_K: (u8, u8) = (5, 2); // , -> K
 
-const FRAME_CYCLES: u32 = 983_040; // ~16.7 ms at 58.98 MHz
+fn frame_cycles(m: &Machine) -> u32 {
+    m.cpu_hz() / 60 // ~16.7 ms at live CPG clock (29.4912 MHz stock -> 491,520 cycles)
+}
 
 fn rom_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../roms/fx9860gii.rom")
@@ -89,7 +93,8 @@ fn lit_pixels(m: &Machine) -> u32 {
 
 fn run_frames(m: &mut Machine, frames: usize) {
     for _ in 0..frames {
-        m.step_cycles(FRAME_CYCLES);
+        let cycles = frame_cycles(m);
+        m.step_cycles(cycles);
     }
 }
 
@@ -103,10 +108,15 @@ fn tap_key(m: &mut Machine, key: (u8, u8), settle_frames: usize) {
 fn boot_to_main_menu(rom: &[u8]) -> Machine {
     let mut m = Machine::new();
     m.load_rom(rom);
-    // Cold boot enters SLEEP waiting for AC/ON or renders directly to Main Menu
-    run_frames(&mut m, 45);
-    if !m.bus.lcd.is_on() || lit_pixels(&m) == 0 {
-        tap_key(&mut m, KEY_AC, 30);
+    // Cold boot runs a full 2.35 MB uncached P2 ROM checksum (~150 frames on real SH7305 silicon)
+    for _ in 0..240 {
+        run_frames(&mut m, 1);
+        if m.cpu.sleeping && m.bus.lcd.is_on() && lit_pixels(&m) > 200 {
+            break;
+        }
+    }
+    if !m.bus.lcd.is_on() || lit_pixels(&m) <= 200 {
+        tap_key(&mut m, KEY_AC, 45);
     }
     assert_healthy(&m, "boot_to_main_menu");
     assert!(m.bus.lcd.is_on(), "LCD should be ON after boot");
@@ -155,7 +165,8 @@ fn real_rom_run_mat_and_backlight() {
     let mut blink_changes = 0u32;
     let mut prev_fb = framebuffer(&m);
     for _ in 0..75 {
-        m.step_cycles(FRAME_CYCLES);
+        let cycles = frame_cycles(&m);
+        m.step_cycles(cycles);
         let cur = framebuffer(&m);
         if cur != prev_fb {
             blink_changes += 1;
@@ -408,6 +419,136 @@ fn real_rom_prgm_create_and_run() {
 }
 
 #[test]
+fn real_rom_factory_diagnostic_rom_and_flash_selftest() {
+    let Some(rom) = load_real_rom() else {
+        return;
+    };
+    let mut m = boot_to_main_menu(&rom);
+    assert_eq!(
+        m.cpu_hz(),
+        29_491_200,
+        "fx-9860GII stock CPG clock should settle at 29.4912 MHz"
+    );
+
+    // Power off (SHIFT + AC/ON), then wake with OPTN + EXP + AC/ON to enter Factory Diagnostic Mode
+    tap_key(&mut m, KEY_SHIFT, 4);
+    tap_key(&mut m, KEY_AC, 20);
+    assert!(!m.bus.lcd.is_on(), "LCD should turn off after SHIFT+AC/ON");
+
+    m.set_key(KEY_OPTN.0, KEY_OPTN.1, true);
+    m.set_key(KEY_EXP.0, KEY_EXP.1, true);
+    m.set_key(KEY_AC.0, KEY_AC.1, true);
+    run_frames(&mut m, 30);
+    m.clear_keys();
+    run_frames(&mut m, 20);
+    assert_healthy(&m, "enter =DIAGNOSTIC MODE=");
+    assert!(m.bus.lcd.is_on(), "Diagnostic wakeup should turn LCD on");
+    let diag_prompt_fb = framebuffer(&m);
+
+    // F1 -> 9 confirms Factory Hardware Self-Test Menu
+    tap_key(&mut m, KEY_F1, 15);
+    assert_ne!(
+        framebuffer(&m),
+        diag_prompt_fb,
+        "F1 should show confirmation dialog"
+    );
+    tap_key(&mut m, KEY_9, 40);
+    assert_healthy(&m, "enter factory diagnostic main menu");
+
+    // Run +. VER&SUM -> EXE to execute Casio's own OS SUM, ABS SUM, and FLASH W/R self-tests
+    tap_key(&mut m, KEY_ADD, 200);
+    assert_healthy(&m, "VER&SUM page 1 (ROM VERSION)");
+    tap_key(&mut m, KEY_EXE, 120);
+    assert_healthy(&m, "VER&SUM page 2 (ROM/FLASH TEST)");
+
+    // Verify the "OK" glyph column (x=112..126) is rendered on OS SUM (rows 16..22),
+    // ABS SUM (rows 24..30), and FLASH W/R (rows 40..46), and matches identically across all three!
+    let fb = framebuffer(&m);
+    let extract_badge = |y0: usize| -> Vec<u16> {
+        (y0..y0 + 7)
+            .map(|y| u16::from_be_bytes([fb[y * 16 + 14], fb[y * 16 + 15]]))
+            .collect()
+    };
+    let os_badge = extract_badge(16);
+    let abs_badge = extract_badge(24);
+    let flash_badge = extract_badge(40);
+    assert!(
+        os_badge.iter().any(|&w| w != 0),
+        "OS SUM should display OK badge:\n{}",
+        render_ascii(&m)
+    );
+    assert_eq!(
+        os_badge,
+        abs_badge,
+        "OS SUM and ABS SUM badges should both be OK:\n{}",
+        render_ascii(&m)
+    );
+    assert_eq!(
+        os_badge,
+        flash_badge,
+        "FLASH W/R self-test badge should match OK:\n{}",
+        render_ascii(&m)
+    );
+}
+
+#[test]
+fn real_rom_cpg_rtc_128hz_and_bcd_math_precision() {
+    let Some(rom) = load_real_rom() else {
+        return;
+    };
+    let mut m = boot_to_main_menu(&rom);
+
+    // Verify live CPG clock (29.4912 MHz Iphi, 14.7456 MHz Pphi)
+    assert_eq!(m.cpu_hz(), 29_491_200);
+    assert_eq!(m.bus.cpg.pphi_hz(), 14_745_600);
+
+    // Verify R64CNT spans full 7-bit 128 Hz range (0..=127) over 1 second
+    let mut saw_low = false;
+    let mut saw_high = false;
+    for _ in 0..60 {
+        let cycles = frame_cycles(&m);
+        m.step_cycles(cycles);
+        let r64 = m.bus.rtc.read8(0x00);
+        if r64 < 64 {
+            saw_low = true;
+        } else {
+            saw_high = true;
+        }
+    }
+    assert!(
+        saw_low && saw_high,
+        "R64CNT must span full 7-bit 0..=127 range at 128 Hz"
+    );
+
+    // Enter RUN-MAT (1) and exercise multi-word hardware BCD carry/borrow + division + trig
+    tap_key(&mut m, KEY_1, 15);
+    // 999999999 + 1 = 1000000000 (crosses 8-digit packed BCD word boundary)
+    for k in [
+        KEY_9, KEY_9, KEY_9, KEY_9, KEY_9, KEY_9, KEY_9, KEY_9, KEY_9, KEY_ADD, KEY_1, KEY_EXE,
+    ] {
+        tap_key(&mut m, k, 5);
+    }
+    assert_healthy(&m, "BCD carry 999999999+1");
+    let fb_carry = framebuffer(&m);
+
+    // Clear and compute 1000000000 - 1 = 999999999 (crosses 8-digit BCD borrow boundary)
+    tap_key(&mut m, KEY_AC, 6);
+    for k in [
+        KEY_1, KEY_0, KEY_0, KEY_0, KEY_0, KEY_0, KEY_0, KEY_0, KEY_0, KEY_0, KEY_SUB, KEY_1,
+        KEY_EXE,
+    ] {
+        tap_key(&mut m, k, 5);
+    }
+    assert_healthy(&m, "BCD borrow 1000000000-1");
+    assert_ne!(framebuffer(&m), fb_carry);
+
+    // Trigger SHIFT + 7 (CAPTURE) to exercise direct LCD VRAM readback (0x8001270C)
+    tap_key(&mut m, KEY_SHIFT, 4);
+    tap_key(&mut m, KEY_7, 15);
+    assert_healthy(&m, "LCD CAPTURE VRAM readback");
+}
+
+#[test]
 fn real_rom_savestate_instant_resume() {
     let Some(rom) = load_real_rom() else {
         return;
@@ -466,5 +607,45 @@ fn inspect_menu_shortcuts() {
         let top_rows: String = fb.lines().take(10).collect::<Vec<_>>().join("\n");
         eprintln!("=== KEY {label} ===\n{top_rows}\n");
         tap_key(&mut m, KEY_MENU, 15);
+    }
+}
+
+#[test]
+#[ignore]
+fn audit_mmio_unhandled() {
+    let Some(rom) = load_real_rom() else {
+        return;
+    };
+    let mut m = Machine::new();
+    m.bus.audit = Some(Box::default());
+    m.load_rom(&rom);
+    run_frames(&mut m, 45);
+    if !m.bus.lcd.is_on() || lit_pixels(&m) == 0 {
+        tap_key(&mut m, KEY_AC, 30);
+    }
+    tap_key(&mut m, KEY_1, 15);
+    for k in [KEY_1, KEY_2, KEY_3, KEY_ADD, KEY_4, KEY_5, KEY_6, KEY_EXE] {
+        tap_key(&mut m, k, 6);
+    }
+    tap_key(&mut m, KEY_MENU, 15);
+    tap_key(&mut m, KEY_5, 15);
+    for k in [KEY_XTT, KEY_SQ, KEY_EXE, KEY_F6] {
+        tap_key(&mut m, k, 15);
+    }
+    tap_key(&mut m, KEY_MENU, 15);
+    tap_key(&mut m, KEY_H, 20);
+    tap_key(&mut m, KEY_MENU, 15);
+    tap_key(&mut m, KEY_SHIFT, 4);
+    tap_key(&mut m, KEY_AC, 20);
+    tap_key(&mut m, KEY_AC, 20);
+
+    let audit = m.bus.audit.as_ref().unwrap();
+    eprintln!("=== UNHANDLED MMIO ({} entries) ===", audit.unhandled.len());
+    for (&(is_write, width, addr), &(count, last)) in &audit.unhandled {
+        let rw = if is_write { "W" } else { "R" };
+        eprintln!(
+            "  {rw}{:<2} 0x{addr:08X}  count={count:<8} last=0x{last:08X}",
+            width * 8
+        );
     }
 }

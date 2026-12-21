@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::Machine;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 struct Writer(Vec<u8>);
 
@@ -89,7 +89,7 @@ impl Machine {
         let mut w = Writer::new();
         w.bytes(MAGIC);
         w.u32(VERSION);
-        w.u32(self.pphi_acc);
+        w.u64(self.pphi_acc);
 
         // CPU
         for &r in &self.cpu.r {
@@ -135,6 +135,7 @@ impl Machine {
         w.bytes(&self.bus.yram);
         w.bytes(&self.bus.ilram);
         w.bytes(&self.bus.rsram);
+        w.bytes(&self.bus.sq);
 
         // CCN & MMU/UTLB
         w.u32(self.bus.pteh);
@@ -229,6 +230,7 @@ impl Machine {
 
         // RTC
         w.u8(self.bus.rtc.r64cnt);
+        w.u8(self.bus.rtc.sub256);
         w.u8(self.bus.rtc.sec);
         w.u8(self.bus.rtc.min);
         w.u8(self.bus.rtc.hour);
@@ -244,7 +246,7 @@ impl Machine {
         w.u8(self.bus.rtc.alarm_month);
         w.u8(self.bus.rtc.rcr1);
         w.u8(self.bus.rtc.rcr2);
-        w.u32(self.bus.rtc.cycle_acc);
+        w.u64(self.bus.rtc.cycle_acc);
 
         // BCD
         w.u16(self.bus.bcd.fascr);
@@ -252,6 +254,21 @@ impl Machine {
         w.u32(self.bus.bcd.fassrb);
         w.u32(self.bus.bcd.fasdr);
         w.i32(self.bus.bcd.carry);
+
+        // CPG & WDT
+        w.u32(self.bus.cpg.frqcr);
+        w.u32(self.bus.cpg.pllcr);
+        w.u32(self.bus.cpg.fllfrq);
+        w.u32(self.bus.cpg.stbcr);
+        w.u32(self.bus.cpg.mstpcr0);
+        w.u32(self.bus.cpg.mstpcr2);
+        w.u32(self.bus.cpg.extra.len() as u32);
+        for (&k, &v) in &self.bus.cpg.extra {
+            w.u32(k);
+            w.u32(v);
+        }
+        w.u8(self.bus.wdt_cnt);
+        w.u8(self.bus.wdt_csr);
 
         w.0
     }
@@ -268,7 +285,7 @@ impl Machine {
         }
 
         let mut next = self.clone();
-        next.pphi_acc = r.u32()?;
+        next.pphi_acc = r.u64()?;
 
         // CPU
         for reg in &mut next.cpu.r {
@@ -313,6 +330,7 @@ impl Machine {
         next.bus.ilram.copy_from_slice(r.take(ilram_len)?);
         let rsram_len = next.bus.rsram.len();
         next.bus.rsram.copy_from_slice(r.take(rsram_len)?);
+        next.bus.sq.copy_from_slice(r.take(64)?);
 
         // CCN & MMU/UTLB
         next.bus.pteh = r.u32()?;
@@ -374,6 +392,7 @@ impl Machine {
         next.bus.keysc.data.fill(0);
         next.bus.keysc.irq_pending = false;
         next.bus.keysc.scan_acc = 0;
+        next.bus.keysc.manual_scan_rem = 0;
         for reg in &mut next.bus.keysc.regs {
             *reg = r.u16()?;
         }
@@ -436,6 +455,7 @@ impl Machine {
 
         // RTC
         next.bus.rtc.r64cnt = r.u8()?;
+        next.bus.rtc.sub256 = r.u8()?;
         next.bus.rtc.sec = r.u8()?;
         next.bus.rtc.min = r.u8()?;
         next.bus.rtc.hour = r.u8()?;
@@ -451,7 +471,7 @@ impl Machine {
         next.bus.rtc.alarm_month = r.u8()?;
         next.bus.rtc.rcr1 = r.u8()?;
         next.bus.rtc.rcr2 = r.u8()?;
-        next.bus.rtc.cycle_acc = r.u32()?;
+        next.bus.rtc.cycle_acc = r.u64()?;
 
         // BCD
         next.bus.bcd.fascr = r.u16()?;
@@ -459,6 +479,27 @@ impl Machine {
         next.bus.bcd.fassrb = r.u32()?;
         next.bus.bcd.fasdr = r.u32()?;
         next.bus.bcd.carry = r.i32()?;
+
+        // CPG & WDT
+        next.bus.cpg.frqcr = r.u32()?;
+        next.bus.cpg.pllcr = r.u32()?;
+        next.bus.cpg.fllfrq = r.u32()?;
+        next.bus.cpg.stbcr = r.u32()?;
+        next.bus.cpg.mstpcr0 = r.u32()?;
+        next.bus.cpg.mstpcr2 = r.u32()?;
+        let cpg_extra_len = r.u32()? as usize;
+        if cpg_extra_len > 1024 {
+            return Err("invalid cpg map length");
+        }
+        let mut cpg_extra = BTreeMap::new();
+        for _ in 0..cpg_extra_len {
+            let k = r.u32()?;
+            let v = r.u32()?;
+            cpg_extra.insert(k, v);
+        }
+        next.bus.cpg.extra = cpg_extra;
+        next.bus.wdt_cnt = r.u8()?;
+        next.bus.wdt_csr = r.u8()?;
 
         *self = next;
         Ok(())

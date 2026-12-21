@@ -28,15 +28,15 @@ impl Channel {
     }
 
     /// Prescaler divider in peripheral clock ticks (Pphi/4, /16, /64, /256, /1024, or RTC 32.768 kHz).
-    fn divider(&self) -> u32 {
+    fn divider(&self, pphi_hz: u32) -> u32 {
         match self.tcr & 0x07 {
             0 => 4,
             1 => 16,
             2 => 64,
             3 => 256,
             4 => 1024,
-            // RTC_CLK (32.768 kHz) relative to nominal Pphi (14.7456 MHz / 32768 = 450)
-            5 => 450,
+            // RTC_CLK (32.768 kHz) relative to live Pphi
+            5 => (pphi_hz / 32_768).max(1),
             _ => 4,
         }
     }
@@ -76,11 +76,11 @@ impl Tmu {
 
     /// Advances active timers by `pphi_cycles`. Returns a bitmask (bits 0..2) of
     /// channels that currently have an enabled underflow interrupt pending.
-    pub fn tick(&mut self, pphi_cycles: u32) -> u8 {
+    pub fn tick(&mut self, pphi_cycles: u32, pphi_hz: u32) -> u8 {
         let mut irq_mask = 0u8;
         for (i, ch) in self.channels.iter_mut().enumerate() {
             if (self.tstr & (1 << i)) != 0 {
-                let div = ch.divider();
+                let div = ch.divider(pphi_hz);
                 ch.prescale_acc += pphi_cycles;
                 let ticks = ch.prescale_acc / div;
                 ch.prescale_acc %= div;
@@ -175,15 +175,15 @@ mod tests {
         tmu.write16(0x10, 1 << 5); // TCR0: Pphi/4, UNIE=1
         tmu.write8(0x04, 1); // Start channel 0
 
-        assert_eq!(tmu.tick(8), 0); // 2 ticks -> TCNT0 = 0
+        assert_eq!(tmu.tick(8, 14_745_600), 0); // 2 ticks -> TCNT0 = 0
         assert_eq!(tmu.read32(0x0C), 0);
 
-        assert_eq!(tmu.tick(4), 1); // 1 more tick -> underflow, reload 10, IRQ bit 0
+        assert_eq!(tmu.tick(4, 14_745_600), 1); // 1 more tick -> underflow, reload 10, IRQ bit 0
         assert_eq!(tmu.read32(0x0C), 10);
         assert_ne!(tmu.read16(0x10) & (1 << 8), 0);
 
         // Clearing UNF silences IRQ
         tmu.write16(0x10, 1 << 5);
-        assert_eq!(tmu.tick(0), 0);
+        assert_eq!(tmu.tick(0, 14_745_600), 0);
     }
 }

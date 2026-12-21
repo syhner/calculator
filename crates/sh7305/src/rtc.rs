@@ -5,8 +5,11 @@
 
 #[derive(Clone)]
 pub struct Rtc {
-    /// 64 Hz sub-second counter (0..63), exposed at +0x00 (`R64CNT`).
+    /// 7-bit 128 Hz sub-second counter (`0..=127`), exposed at +0x00 (`R64CNT`).
+    /// Bit 0 toggles at 64 Hz (1/128 s resolution), matching SH7305 silicon and Casio `RTC_GetTicks`.
     pub r64cnt: u8,
+    /// Internal 256 Hz sub-second divider (`0..=255`, `r64cnt = sub256 >> 1`).
+    pub sub256: u8,
     pub sec: u8,
     pub min: u8,
     pub hour: u8,
@@ -23,9 +26,9 @@ pub struct Rtc {
     pub alarm_month: u8,
     /// `RCR1` (+0x1C): bit 7 = CF (carry flag), bit 4 = CIE, bit 3 = AIE, bit 0 = AF (alarm flag).
     pub rcr1: u8,
-    /// `RCR2` (+0x1E): bit 7 = PEF, bits 6..4 = PES, bit 1 = RESET, bit 0 = START.
+    /// `RCR2` (+0x1E): bit 7 = PEF, bits 6..4 = PES, bit 2 = ADJ, bit 1 = RESET, bit 0 = START.
     pub rcr2: u8,
-    pub cycle_acc: u32,
+    pub cycle_acc: u64,
 }
 
 impl Default for Rtc {
@@ -38,6 +41,7 @@ impl Rtc {
     pub fn new() -> Self {
         Self {
             r64cnt: 0,
+            sub256: 0,
             sec: 0,
             min: 0,
             hour: 12,
@@ -81,6 +85,7 @@ impl Rtc {
         self.min = min.min(59);
         self.sec = sec.min(59);
         self.r64cnt = 0;
+        self.sub256 = 0;
         self.cycle_acc = 0;
     }
 
@@ -96,44 +101,47 @@ impl Rtc {
         (self.rcr1 & 0x80) != 0 && (self.rcr1 & 0x10) != 0
     }
 
-    /// Advances RTC given CPU cycles at `cpu_hz` (default 58.9824 MHz).
-    /// Returns true if a periodic interrupt (PEF + PIE) should fire.
+    /// Advances RTC given CPU cycles at `cpu_hz` (exact 256 Hz base divider, zero drift).
+    /// Returns true if a periodic interrupt (PEF + PES != 0) should fire.
     pub fn tick(&mut self, cycles: u32, cpu_hz: u32) -> bool {
-        if (self.rcr2 & 0x01) == 0 {
+        if (self.rcr2 & 0x01) == 0 || cpu_hz == 0 {
             return false;
         }
-        let cycles_per_64hz = (cpu_hz / 64).max(1);
-        self.cycle_acc += cycles;
+        let hz = cpu_hz as u64;
+        self.cycle_acc += (cycles as u64) * 256;
+        let ticks = self.cycle_acc / hz;
+        self.cycle_acc %= hz;
         let mut periodic_fired = false;
 
-        while self.cycle_acc >= cycles_per_64hz {
-            self.cycle_acc -= cycles_per_64hz;
-            self.r64cnt = (self.r64cnt + 1) & 0x3F;
+        for _ in 0..ticks {
+            self.sub256 = self.sub256.wrapping_add(1);
+            self.r64cnt = self.sub256 >> 1; // 7-bit 128 Hz counter (0..=127)
 
-            // Periodic interrupt (PES bits 4..6 of RCR2)
+            if self.sub256 == 0 {
+                self.advance_second();
+                self.rcr1 |= 0x80; // CF (1-second carry flag)
+                if self.check_alarm_match() {
+                    self.rcr1 |= 0x01; // AF (alarm flag)
+                }
+            }
+
+            // Periodic interrupt (PES bits 6..4 of RCR2):
+            // 1 = 1/256s, 2 = 1/64s, 3 = 1/16s, 4 = 1/4s, 5 = 1/2s, 6 = 1s, 7 = 2s
             let pes = (self.rcr2 >> 4) & 0x07;
             if pes != 0 {
                 let trigger = match pes {
-                    1 => true,                    // 1/256s (stepped at 64Hz resolution)
-                    2 => true,                    // 1/64s
-                    3 => (self.r64cnt & 3) == 0,  // 1/16s
-                    4 => (self.r64cnt & 15) == 0, // 1/4s
-                    5 => (self.r64cnt & 31) == 0, // 1/2s
-                    6 => self.r64cnt == 0,        // 1s
-                    7 => self.r64cnt == 0 && self.sec == 0,
+                    1 => true,
+                    2 => (self.sub256 & 3) == 0,
+                    3 => (self.sub256 & 15) == 0,
+                    4 => (self.sub256 & 63) == 0,
+                    5 => (self.sub256 & 127) == 0,
+                    6 => self.sub256 == 0,
+                    7 => self.sub256 == 0 && (self.sec & 1) == 0,
                     _ => false,
                 };
                 if trigger {
                     self.rcr2 |= 0x80; // PEF
                     periodic_fired = true;
-                }
-            }
-
-            if self.r64cnt == 0 {
-                self.advance_second();
-                self.rcr1 |= 0x80; // CF (1-second carry flag)
-                if self.check_alarm_match() {
-                    self.rcr1 |= 0x01; // AF (alarm flag)
                 }
             }
         }
@@ -233,8 +241,22 @@ impl Rtc {
                 // Writing 0 to PEF (bit 7) clears it
                 let pef = (self.rcr2 & 0x80) & (value & 0x80);
                 self.rcr2 = (value & 0x7F) | pef;
+                if (value & 0x04) != 0 {
+                    // ADJ: 30-second adjustment
+                    if self.sec >= 30 {
+                        self.sec = 59;
+                        self.advance_second();
+                    } else {
+                        self.sec = 0;
+                    }
+                    self.sub256 = 0;
+                    self.r64cnt = 0;
+                    self.cycle_acc = 0;
+                    self.rcr2 &= !0x04;
+                }
                 if (value & 0x02) != 0 {
                     // RESET bit clears divider
+                    self.sub256 = 0;
                     self.r64cnt = 0;
                     self.cycle_acc = 0;
                     self.rcr2 &= !0x02;
@@ -318,5 +340,28 @@ mod tests {
         rtc.write8(0x1C, 0x18);
         assert!(!rtc.is_alarm_irq_pending());
         assert!(!rtc.is_carry_irq_pending());
+    }
+
+    #[test]
+    fn rtc_r64cnt_is_128hz_and_pes_supports_256hz_and_adj() {
+        let mut rtc = Rtc::new();
+        rtc.set_datetime(2026, 6, 15, 1, 8, 30, 0);
+        // Enable 1/256s periodic interrupt (PES = 1 -> bits 6..4 = 0x10)
+        rtc.write8(0x1E, 0x11);
+        // Half a second at 29.4912 MHz -> R64CNT should be 64 (0x40), not wrapped!
+        rtc.tick(29_491_200 / 2, 29_491_200);
+        assert_eq!(rtc.read8(0x00), 64);
+        assert_eq!(rtc.sec, 0);
+        assert!(rtc.is_periodic_irq_pending());
+
+        // Another half second -> R64CNT wraps through 127 -> 0, sec = 1
+        rtc.tick(29_491_200 / 2, 29_491_200);
+        assert_eq!(rtc.read8(0x00), 0);
+        assert_eq!(rtc.sec, 1);
+
+        // 30-second adjustment (ADJ bit 2): 35s rounds up to next minute
+        rtc.sec = 35;
+        rtc.write8(0x1E, 0x05);
+        assert_eq!((rtc.min, rtc.sec), (31, 0));
     }
 }

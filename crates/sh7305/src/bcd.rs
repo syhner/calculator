@@ -46,7 +46,6 @@ impl Bcd {
 
     pub fn write16(&mut self, addr: u32, value: u16) {
         if addr == 0xA4CB_0010 {
-            self.fascr = value;
             self.execute(value);
         }
     }
@@ -64,9 +63,8 @@ impl Bcd {
         let is_add = (cmd & 0x01) != 0;
         let chain = (cmd & 0x02) != 0;
         let force_c = (cmd & 0x04) != 0;
-        let mut c = if chain {
-            self.carry
-        } else if force_c {
+        // Verified on real SH7305 silicon: force_c (bit 2) ORs with chained carry/borrow (bit 1).
+        let mut c = if (chain && self.carry != 0) || force_c {
             1
         } else {
             0
@@ -100,6 +98,8 @@ impl Bcd {
         }
         self.fasdr = res;
         self.carry = c;
+        // Verified on real SH7305 silicon: FASCR bit 12 (0x1000) reflects carry/borrow-out.
+        self.fascr = (cmd & 0x0FFF) | if c != 0 { 0x1000 } else { 0 };
     }
 }
 
@@ -110,22 +110,32 @@ mod tests {
     #[test]
     fn bcd_add_and_sub_with_carry_chain() {
         let mut bcd = Bcd::new();
-        // 0x9999_9999 + 0x0000_0001 = 0x0000_0000 with carry=1
+        // 0x9999_9999 + 0x0000_0001 = 0x0000_0000 with carry=1 (FASCR bit 12 = 0x1000)
         bcd.write32(0xA4CB_0014, 0x9999_9999);
         bcd.write32(0xA4CB_0018, 0x0000_0001);
         bcd.write16(0xA4CB_0010, 1); // add, no carry-in
         assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0000);
+        assert_eq!(bcd.read16(0xA4CB_0010), 0x1001);
 
-        // Chained high word: 0x0000_0001 + 0x0000_0002 + carry(1) = 0x0000_0004
+        // Chained high word: 0x0000_0001 + 0x0000_0002 + carry(1) = 0x0000_0004 (carry-out=0)
         bcd.write32(0xA4CB_0014, 0x0000_0001);
         bcd.write32(0xA4CB_0018, 0x0000_0002);
         bcd.write16(0xA4CB_0010, 3); // add with carry
         assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0004);
+        assert_eq!(bcd.read16(0xA4CB_0010), 0x0003);
 
         // Forced borrow-in: 0x1000 - 0x0999 - 1 = 0x0000
         bcd.write32(0xA4CB_0014, 0x0000_1000);
         bcd.write32(0xA4CB_0018, 0x0000_0999);
         bcd.write16(0xA4CB_0010, 4); // sub with borrow-in=1
         assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0000);
+
+        // Both chain (bit 1) + force_c (bit 2) OR together (verified on SH7305 silicon)
+        bcd.write32(0xA4CB_0014, 0x0000_0005);
+        bcd.write32(0xA4CB_0018, 0x0000_0001);
+        bcd.write16(0xA4CB_0010, 6); // sub with chain(0) | force(1) -> 5 - 1 - 1 = 3
+        assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0003);
+        bcd.write16(0xA4CB_0010, 7); // add with chain(0) | force(1) -> 5 + 1 + 1 = 7
+        assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0007);
     }
 }

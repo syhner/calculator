@@ -100,6 +100,10 @@ impl Emulator {
         self.machine.cpu.cycles as f64
     }
 
+    pub fn cpu_hz(&self) -> u32 {
+        self.machine.cpu_hz()
+    }
+
     pub fn registers(&self) -> Vec<u32> {
         self.machine.cpu.r.to_vec()
     }

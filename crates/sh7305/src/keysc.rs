@@ -17,12 +17,16 @@
 pub struct Keysc {
     /// 6 x 16-bit key matrix words (`KIUDATA0..5`).
     pub(crate) data: [u16; 6],
-    /// Control & status registers at `0xA44B_000C..0xA44B_001B`.
-    pub(crate) regs: [u16; 8],
-    /// Pending interrupt flag when key state changes.
+    /// Control & status registers at `0xA44B_000C..0xA44B_001D`:
+    /// `[0]=KIUCNTREG, [1]=KIAUTOFIXREG, [2]=KIUMODEREG, [3]=KIUSTATEREG,
+    ///  [4]=KIUINTREG, [5]=KIUWSETREG, [6]=KIUINTERVALREG, [7]=KOUTPINSET, [8]=KINPINSET`.
+    pub(crate) regs: [u16; 9],
+    /// Pending interrupt flag when an enabled `KIUINTREG` status flag is set.
     pub(crate) irq_pending: bool,
-    /// Cycle accumulator for periodic scan-complete interrupts while keys are held.
+    /// Cycle accumulator for periodic scan-complete events while keys are held.
     pub(crate) scan_acc: u32,
+    /// Remaining cycles until a software-triggered single scan (`KIUMODEREG = 0x0800`) completes.
+    pub(crate) manual_scan_rem: u32,
 }
 
 impl Default for Keysc {
@@ -35,9 +39,10 @@ impl Keysc {
     pub fn new() -> Self {
         Self {
             data: [0; 6],
-            regs: [0; 8],
+            regs: [0; 9],
             irq_pending: false,
             scan_acc: 0,
+            manual_scan_rem: 0,
         }
     }
 
@@ -86,20 +91,36 @@ impl Keysc {
         self.data.iter().any(|&w| w != 0)
     }
 
-    /// Generates periodic ~20 ms scan-complete interrupts (`0x0002`) while any key is held
-    /// so Casio OS key-repeat and rollover scanning work like real SH7305 silicon.
-    pub fn tick(&mut self, cpu_cycles: u32) {
-        const SCAN_INTERVAL_CYCLES: u32 = 1_180_000; // ~20 ms at 58.98 MHz
+    /// Advances KEYSC scan timers.
+    ///
+    /// - Completes software-initiated polled scans (`KIUMODEREG = 0x0800`) by setting
+    ///   `KIUINTREG` bit 1 (`0x02`) regardless of whether the interrupt enable bit (`0x0200`) is set.
+    /// - Periodically raises scan-complete (`0x02`) while keys remain held so Casio OS
+    ///   key-repeat and rollover scanning match SH7305 silicon.
+    pub fn tick(&mut self, cpu_cycles: u32, cpu_hz: u32) {
+        if self.manual_scan_rem > 0 {
+            if cpu_cycles >= self.manual_scan_rem {
+                self.manual_scan_rem = 0;
+                self.regs[4] |= 0x0002;
+                self.update_irq();
+            } else {
+                self.manual_scan_rem -= cpu_cycles;
+            }
+        }
+
         if !self.any_key_pressed() {
             self.scan_acc = 0;
             return;
         }
-        if (self.regs[4] & 0x0200) == 0 {
+        // Only run continuous hardware scanning when KIUCNTREG bit 15 (enable) is set
+        if (self.regs[0] & 0x8000) == 0 {
             return;
         }
+        // ~20 ms nominal scan interval (scales dynamically with CPU clock)
+        let interval_cycles = (cpu_hz / 50).max(1);
         self.scan_acc = self.scan_acc.saturating_add(cpu_cycles);
-        if self.scan_acc >= SCAN_INTERVAL_CYCLES {
-            self.scan_acc -= SCAN_INTERVAL_CYCLES;
+        if self.scan_acc >= interval_cycles {
+            self.scan_acc -= interval_cycles;
             self.regs[4] |= 0x0002;
             self.update_irq();
         }
@@ -108,12 +129,7 @@ impl Keysc {
     fn update_irq(&mut self) {
         let enable = (self.regs[4] >> 8) & 0x00FF;
         let flags = self.regs[4] & 0x00FF;
-        // If OS hasn't configured KIUINTREG enables yet (e.g. simple test ROM), default to any flag.
-        self.irq_pending = if enable == 0 {
-            flags != 0
-        } else {
-            (flags & enable) != 0
-        };
+        self.irq_pending = (flags & enable) != 0;
     }
 
     pub fn is_key_pressed(&self, row: u8, col: u8) -> bool {
@@ -150,8 +166,13 @@ impl Keysc {
         if idx < 6 {
             self.data[idx]
         } else if idx - 6 < self.regs.len() {
-            // KIUSTATEREG (offset 0x12 -> idx 9 -> regs[3]): return ready/idle bits
-            self.regs[idx - 6]
+            // KIUSTATEREG (offset 0x12 -> regs[3]): returns 1 (waiting/idle) when KEYSC enabled,
+            // matching real SH7305 silicon probe.
+            if offset == 0x12 && (self.regs[0] & 0x8000) != 0 {
+                1
+            } else {
+                self.regs[idx - 6]
+            }
         } else {
             0
         }
@@ -167,6 +188,11 @@ impl Keysc {
                 self.update_irq();
             } else {
                 self.regs[idx - 6] = value;
+                // KIUMODEREG (offset 0x10): writing 0x0800 while KIUCNTREG.EN (bit 15) is set
+                // initiates a forced key-matrix scan (polled via KIUINTREG bit 1 = 0x02).
+                if offset == 0x10 && (value & 0x0800) != 0 && (self.regs[0] & 0x8000) != 0 {
+                    self.manual_scan_rem = 512;
+                }
             }
         }
     }
@@ -226,6 +252,21 @@ mod tests {
         // Write-1-to-clear bit 3 while switching enable mask to 0x76
         keysc.write16(0x14, 0x7608);
         assert_eq!(keysc.read16(0x14), 0x7600);
+        assert!(!keysc.is_irq_pending());
+    }
+
+    #[test]
+    fn manual_polled_scan_sets_status_bit_without_irq_enable() {
+        let mut keysc = Keysc::new();
+        // Enable KEYSC, disable all IRQ enables (high byte = 0), trigger forced scan (0x0800)
+        keysc.write16(0x0C, 0x8000);
+        keysc.write16(0x14, 0x00FF);
+        keysc.write16(0x10, 0x0800);
+        assert_eq!(keysc.read16(0x14) & 0x0002, 0);
+
+        keysc.tick(1024, 29_491_200);
+        // Scan-complete flag (bit 1) must be set for polling, without firing masked IRQ
+        assert_eq!(keysc.read16(0x14) & 0x0002, 0x0002);
         assert!(!keysc.is_irq_pending());
     }
 }

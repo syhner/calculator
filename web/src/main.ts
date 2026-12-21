@@ -12,8 +12,7 @@ import {
   saveState,
 } from "./storage";
 
-// Nominal SH7305 clock frequency (paced by real wall-clock dt so 60/120/144/240 Hz displays all run at 1.0x speed)
-const CPU_HZ = 58_982_400;
+// Cap per-frame delta so backgrounded tabs don't cause giant catch-up bursts
 const MAX_FRAME_DT_MS = 50;
 
 async function main() {
@@ -352,8 +351,8 @@ async function main() {
     const illegal = emu.last_illegal();
 
     const lines = [
-      `PC  ${hex32(pc)}   SR  ${hex32(emu.sr())}   CYC ${Math.floor(emu.cycles())}`,
-      `PR  ${hex32(emu.pr())}   VBR ${hex32(emu.vbr())}   GBR ${hex32(emu.gbr())}`,
+      `PC  ${hex32(pc)}   SR  ${hex32(emu.sr())}   CLK ${(emu.cpu_hz() / 1_000_000).toFixed(2)}MHz`,
+      `PR  ${hex32(emu.pr())}   VBR ${hex32(emu.vbr())}   GBR ${hex32(emu.gbr())}   CYC ${Math.floor(emu.cycles())}`,
     ];
     if (illegal) lines.push(`ILL ${illegal}`);
     for (let i = 0; i < 16; i += 4) {
@@ -391,7 +390,7 @@ async function main() {
     lastFrameTime = now;
 
     if (!paused) {
-      const cycles = Math.round((dtMs / 1000) * CPU_HZ);
+      const cycles = Math.round((dtMs / 1000) * emu.cpu_hz());
       if (cycles > 0) {
         emu.step_cycles(cycles);
       }
