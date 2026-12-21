@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::bcd::Bcd;
 use crate::cmt::Cmt;
 use crate::cpg::Cpg;
-use crate::etmu::Etmu;
+use crate::etmu::{ETMU_INT_EVENTS, Etmu};
 use crate::intc::Intc;
 use crate::keysc::Keysc;
 use crate::lcd::Lcd;
 use crate::rtc::Rtc;
-use crate::tmu::Tmu;
+use crate::tmu::{TMU_INT_EVENTS, Tmu};
 
 pub const FLASH_SIZE: usize = 4 * 1024 * 1024; // 4 MiB NOR Flash
 pub const RAM_SIZE: usize = 512 * 1024; // 512 KiB Main RAM
@@ -360,73 +360,10 @@ impl Bus {
         self.mmucr = (self.mmucr & !(0x3F << 10)) | ((next_urc as u32) << 10);
     }
 
-    /// Executes SH-4A `PREF @Rn`. When targeting the Store Queue window
-    /// (`0xE000_0000..0xE3FF_FFFF`), bursts the 32-byte queue (SQ0 or SQ1) to
-    /// the destination specified by UTLB (when MMU enabled) or `QACR0`/`QACR1`.
-    pub fn pref(&mut self, vaddr: u32) -> Result<(), BusError> {
-        if !(0xE000_0000..0xE400_0000).contains(&vaddr) {
-            return Ok(());
-        }
-        // MMUCR.SQMD (bit 9): 1 restricts Store Queue bursts to privileged mode only.
-        if !self.privileged && (self.mmucr & (1 << 9)) != 0 {
-            return Err(BusError::AddressError {
-                addr: vaddr,
-                is_write: true,
-            });
-        }
-        let sq_off = if (vaddr & 0x20) != 0 { 32 } else { 0 };
-        let dst_phys = if (self.mmucr & 1) != 0 {
-            let asid = (self.pteh & 0xFF) as u8;
-            let single_vm = (self.mmucr & (1 << 8)) != 0;
-            let mut found = None;
-            for entry in &self.utlb {
-                if entry.matches(vaddr, asid, single_vm) {
-                    if !entry.allows(true, self.privileged) {
-                        self.tea = vaddr;
-                        self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
-                        return Err(BusError::TlbProtection {
-                            addr: vaddr,
-                            is_write: true,
-                        });
-                    }
-                    if !entry.dirty {
-                        self.tea = vaddr;
-                        self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
-                        return Err(BusError::InitialPageWrite { addr: vaddr });
-                    }
-                    found = Some(entry.translate(vaddr) & !0x1F);
-                    break;
-                }
-            }
-            match found {
-                Some(p) => p,
-                None => {
-                    self.tea = vaddr;
-                    self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
-                    return Err(BusError::TlbMiss {
-                        addr: vaddr,
-                        is_write: true,
-                    });
-                }
-            }
-        } else {
-            let qacr = if sq_off == 0 { self.qacr0 } else { self.qacr1 };
-            (((qacr >> 2) & 0x3F) << 26) | (vaddr & 0x03FF_FFE0)
-        };
-
-        let mut words = [0u32; 8];
-        for (i, w) in words.iter_mut().enumerate() {
-            let o = sq_off + i * 4;
-            *w = u32::from_be_bytes([
-                self.sq[o],
-                self.sq[o + 1],
-                self.sq[o + 2],
-                self.sq[o + 3],
-            ]);
-        }
-        for (i, &w) in words.iter().enumerate() {
-            self.write32_phys(dst_phys.wrapping_add((i as u32) * 4), w);
-        }
+    /// Executes SH-4A `PREF @Rn`.
+    /// Verified on real fx-9860GII SH7305 silicon (SH4AL-DSP): `QACR0`/`QACR1` are unimplemented
+    /// (read 0) and Store Queue bursts at `0xE000_0000` are no-ops; `PREF` acts as a cache hint.
+    pub fn pref(&mut self, _vaddr: u32) -> Result<(), BusError> {
         Ok(())
     }
 
@@ -859,6 +796,17 @@ impl Bus {
             } else {
                 *entry = (*entry & 0xFFFF_0000) | (value as u32);
             }
+            // Enabling DMAOR.DME (0xFE00_8060 bit 0) runs any already-armed DMAC channels
+            if addr == 0xFE00_8060 && (value & 0x0007) == 0x0001 {
+                for chcr_off in [0x2Cu32, 0x3C, 0x4C, 0x5C, 0x7C, 0x8C] {
+                    let chcr_addr = 0xFE00_8000 + chcr_off;
+                    if let Some(&chcr) = self.mmio_fallback.get(&chcr_addr)
+                        && (chcr & 3) == 1
+                    {
+                        self.write32_dmac(chcr_addr, chcr);
+                    }
+                }
+            }
             return;
         }
         let bytes = value.to_be_bytes();
@@ -959,8 +907,8 @@ impl Bus {
             0xFF00_0028 => self.intevt,
             0xFF00_0030 => 0x1030_0B00, // PVR: SH-4A (SH7305)
             0xFF00_0034 => self.ptea,
-            0xFF00_0038 => self.qacr0,
-            0xFF00_003C => self.qacr1,
+            // Verified on real SH7305 silicon: QACR0/QACR1 are unimplemented (always read 0).
+            0xFF00_0038 | 0xFF00_003C => 0,
             0xFF00_0044 => 0x0000_2C00, // PRR: SH7305
             0xFF00_0070 => self.pascr,
             0xFF00_0078 => self.irmcr,
@@ -991,8 +939,7 @@ impl Bus {
             0xFF00_0024 => self.expevt = value,
             0xFF00_0028 => self.intevt = value,
             0xFF00_0034 => self.ptea = value,
-            0xFF00_0038 => self.qacr0 = value,
-            0xFF00_003C => self.qacr1 = value,
+            0xFF00_0038 | 0xFF00_003C => {} // QACR0/QACR1 unimplemented on SH7305
             0xFF00_0070 => self.pascr = value,
             0xFF00_0078 => self.irmcr = value,
             _ => {}
@@ -1127,7 +1074,9 @@ impl Bus {
         if !te {
             self.intc.clear(intevt);
         }
-        if !de || te {
+        // Verified on real SH7305 silicon: DMAOR (0xFE00_8060, 16-bit) must have DME=1 and AE=NMIF=0.
+        let dmaor = (self.mmio_fallback.get(&0xFE00_8060).copied().unwrap_or(0) >> 16) as u16;
+        if !de || te || (dmaor & 0x0007) != 0x0001 {
             return;
         }
         let base = addr - 0x0C;
@@ -1209,12 +1158,69 @@ impl Bus {
         }
     }
 
+    /// Synchronizes peripheral IRQ lines into `INTC` immediately on flag/enable writes.
+    pub(crate) fn sync_tmu_irqs(&mut self) {
+        for (ch, &intevt) in TMU_INT_EVENTS.iter().enumerate() {
+            let tcr = self.tmu.channels[ch].tcr;
+            if (tcr & (1 << 8)) != 0 && (tcr & (1 << 5)) != 0 {
+                self.intc.raise(intevt);
+            } else {
+                self.intc.clear(intevt);
+            }
+        }
+    }
+
+    pub(crate) fn sync_etmu_irqs(&mut self) {
+        for (ch, &intevt) in ETMU_INT_EVENTS.iter().enumerate() {
+            if (self.etmu.channels[ch].tcr & 0x03) == 0x03 {
+                self.intc.raise(intevt);
+            } else {
+                self.intc.clear(intevt);
+            }
+        }
+    }
+
+    pub(crate) fn sync_rtc_irqs(&mut self) {
+        if self.rtc.is_alarm_irq_pending() {
+            self.intc.raise(0xA80);
+        } else {
+            self.intc.clear(0xA80);
+        }
+        if self.rtc.is_periodic_irq_pending() {
+            self.intc.raise(0xAA0);
+        } else {
+            self.intc.clear(0xAA0);
+        }
+        if self.rtc.is_carry_irq_pending() {
+            self.intc.raise(0xAC0);
+        } else {
+            self.intc.clear(0xAC0);
+        }
+    }
+
+    pub(crate) fn sync_keysc_irq(&mut self) {
+        if self.keysc.is_irq_pending() {
+            self.intc.raise(0xBE0);
+        } else {
+            self.intc.clear(0xBE0);
+        }
+    }
+
     fn write8_mmio(&mut self, addr: u32, value: u8) {
         match addr {
             0xA449_0000..=0xA449_002F => self.tmu.write8(addr - 0xA449_0000, value),
-            0xA44D_0030..=0xA44D_00EF => self.etmu.write8(addr, value),
-            0xA44B_0000..=0xA44B_001F => self.keysc.write8(addr - 0xA44B_0000, value),
-            0xA413_FEC0..=0xA413_FEDF => self.rtc.write8(addr - 0xA413_FEC0, value),
+            0xA44D_0030..=0xA44D_00EF => {
+                self.etmu.write8(addr, value);
+                self.sync_etmu_irqs();
+            }
+            0xA44B_0000..=0xA44B_001F => {
+                self.keysc.write8(addr - 0xA44B_0000, value);
+                self.sync_keysc_irq();
+            }
+            0xA413_FEC0..=0xA413_FEDF => {
+                self.rtc.write8(addr - 0xA413_FEC0, value);
+                self.sync_rtc_irqs();
+            }
             0xA408_0080..=0xA408_00FF | 0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
                 self.intc.write8(addr, value)
             }
@@ -1233,9 +1239,15 @@ impl Bus {
 
     fn write16_mmio(&mut self, addr: u32, value: u16) {
         match addr {
-            0xA449_0000..=0xA449_002F => self.tmu.write16(addr - 0xA449_0000, value),
+            0xA449_0000..=0xA449_002F => {
+                self.tmu.write16(addr - 0xA449_0000, value);
+                self.sync_tmu_irqs();
+            }
             0xA44A_0000..=0xA44A_007F => self.cmt.write16(addr, value),
-            0xA44B_0000..=0xA44B_001F => self.keysc.write16(addr - 0xA44B_0000, value),
+            0xA44B_0000..=0xA44B_001F => {
+                self.keysc.write16(addr - 0xA44B_0000, value);
+                self.sync_keysc_irq();
+            }
             0xA452_0000 => {
                 // RWTCNT requires 0x5A password in upper byte
                 if (value >> 8) == 0x5A {
@@ -1249,7 +1261,10 @@ impl Bus {
                 }
             }
             0xA461_0080..=0xA461_009F => self.write16_adc(addr, value),
-            0xA413_FEC0..=0xA413_FEDF => self.rtc.write16(addr - 0xA413_FEC0, value),
+            0xA413_FEC0..=0xA413_FEDF => {
+                self.rtc.write16(addr - 0xA413_FEC0, value);
+                self.sync_rtc_irqs();
+            }
             0xA4CB_0010..=0xA4CB_001F => self.bcd.write16(addr, value),
             0xA408_0000..=0xA408_007F | 0xA414_0010..=0xA414_003F => self.intc.write16(addr, value),
             _ => {
@@ -1628,10 +1643,14 @@ mod tests {
         bus.write32(0xFE00_8070, 0x8800_0100).unwrap();
         bus.write32(0xFE00_8074, 0x8800_0200).unwrap();
         bus.write32(0xFE00_8078, 4).unwrap(); // 4 x 4-byte transfers
-        // DM=1 (bits 15..14), SM=1 (bits 13..12), TS=2 (4B, bits 4..3), DE=1 (bit 0)
+        // With DMAOR.DME = 0, channel stays idle (TE = 0, no copy)
         bus.write32(0xFE00_807C, (1 << 14) | (1 << 12) | (2 << 3) | 1)
             .unwrap();
+        assert_eq!(bus.read32(0xFE00_807C).unwrap() & 2, 0);
+        assert_eq!(bus.ram[0x200], 0);
 
+        // Enabling DMAOR.DME = 1 executes the armed channel immediately
+        bus.write16(0xFE00_8060, 0x0001).unwrap();
         assert_eq!(bus.read32(0xFE00_807C).unwrap() & 2, 2); // TE set
         assert_eq!(&bus.ram[0x200..0x210], &bus.ram[0x100..0x110]);
     }
@@ -1639,6 +1658,7 @@ mod tests {
     #[test]
     fn dmac_copies_from_p4_xram_without_masking_high_bits() {
         let mut bus = Bus::new();
+        bus.write16(0xFE00_8060, 0x0001).unwrap(); // DMAOR.DME = 1
         for i in 0..32u8 {
             bus.xram[i as usize] = 0x50 + i;
         }
@@ -1654,17 +1674,13 @@ mod tests {
     }
 
     #[test]
-    fn store_queue_pref_bursts_32_bytes_via_qacr() {
+    fn qacr_and_pref_match_sh7305_no_store_queues() {
         let mut bus = Bus::new();
-        // Target physical 0x0800_1000 -> bits 28..26 = 0b010 -> QACR0 = (2 << 2) = 0x08
         bus.write32(0xFF00_0038, 0x08).unwrap();
-        for i in 0..8u32 {
-            bus.write32(0xE000_1000 + i * 4, 0xCAFE_0000 + i).unwrap();
-        }
+        assert_eq!(bus.read32(0xFF00_0038).unwrap(), 0);
+        bus.write32(0xE000_1000, 0xCAFE_0000).unwrap();
         bus.pref(0xE000_1000).unwrap();
-        for i in 0..8u32 {
-            assert_eq!(bus.read32(0x8800_1000 + i * 4).unwrap(), 0xCAFE_0000 + i);
-        }
+        assert_eq!(bus.read32(0x8800_1000).unwrap(), 0);
     }
 
     #[test]

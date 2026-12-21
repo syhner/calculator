@@ -11,7 +11,8 @@ pub const SR_FD: u32 = 1 << 15;
 pub const SR_BL: u32 = 1 << 28;
 pub const SR_RB: u32 = 1 << 29;
 pub const SR_MD: u32 = 1 << 30;
-const SR_VALID_MASK: u32 = 0x7000_83F3;
+// Verified on real fx-9860GII SH7305 silicon (SH4AL-DSP: 12-bit RC, DSP/DMY/DMX, no FPU FD):
+const SR_VALID_MASK: u32 = 0x7FFF_1FF3;
 
 pub const RESET_PC: u32 = 0xA000_0000;
 pub const RESET_SR: u32 = SR_MD | SR_RB | SR_BL | SR_IMASK_MASK; // 0x7000_00F0
@@ -131,8 +132,9 @@ impl Cpu {
     }
 
     /// Checks and services a pending hardware interrupt if priority > `SR.IMASK`.
-    /// Per SH-4A spec, a pending unmasked interrupt cancels `SLEEP` even when `SR.BL == 1`,
-    /// while vectoring is deferred until `SR.BL == 0`.
+    /// Per SH-4A spec and verified on real SH7305 silicon: while in `SLEEP`, an unmasked
+    /// interrupt wakes the CPU and is accepted even when `SR.BL == 1`. Outside `SLEEP`,
+    /// `SR.BL == 1` defers vectoring until `SR.BL` is cleared.
     pub fn check_interrupt(&mut self, bus: &mut Bus) -> bool {
         if self.delayed_target.is_some() {
             return false;
@@ -140,8 +142,9 @@ impl Cpu {
         let Some(irq) = bus.intc.highest_pending(self.imask()) else {
             return false;
         };
+        let was_sleeping = self.sleeping;
         self.sleeping = false;
-        if (self.sr & SR_BL) != 0 {
+        if !was_sleeping && (self.sr & SR_BL) != 0 {
             return false;
         }
         bus.intevt = irq.intevt;
@@ -549,7 +552,6 @@ impl Cpu {
                         }
                         self.r[n] = self.sgr;
                     }
-                    0x4 => self.r[n] = self.tbr,
                     0xF => {
                         if !self.privileged() {
                             self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
@@ -1077,11 +1079,10 @@ impl Cpu {
                 self.pr = bus.read32(self.r[n])?;
                 self.r[n] = self.r[n].wrapping_add(4);
             }
-            // LDS Rn, {MACH,MACL,PR,TBR}
+            // LDS Rn, {MACH,MACL,PR} (TBR is SH-2A only; verified illegal on SH7305 silicon)
             0x0A => self.mach = self.r[n],
             0x1A => self.macl = self.r[n],
             0x2A => self.pr = self.r[n],
-            0x4A => self.tbr = self.r[n],
             // LDC.L @Rn+, {SR,GBR,VBR,SSR,SPC,MOD,RS,RE,DBR,R0..7_BANK}
             0x07 => {
                 if !self.privileged() {

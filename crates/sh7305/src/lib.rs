@@ -123,7 +123,10 @@ impl Machine {
                     self.bus.intc.clear(intevt);
                 }
             }
-            self.bus.cmt.tick(pphi);
+            // Verified on real SH7305 silicon: MSTPCR0 bit 14 gates CMT clock (bit 21 does not gate TMU0)
+            if (self.bus.cpg.mstpcr0 & (1 << 14)) == 0 {
+                self.bus.cmt.tick(pphi);
+            }
         }
 
         let etmu_irqs = self.bus.etmu.tick(cpu_cycles, cpu_hz);

@@ -32,12 +32,14 @@ impl Default for CmtChannel {
 }
 
 impl CmtChannel {
-    fn divider(&self) -> u32 {
+    /// Clock divider relative to Pphi (verified on real SH7305 silicon:
+    /// CKS=4 -> Pphi/8, CKS=5 -> Pphi/32, CKS=6 -> Pphi/128, CKS=7 -> unclocked/0).
+    fn divider(&self) -> Option<u32> {
         match self.cmcsr & 0x07 {
-            4 | 0 => 8,
-            5 | 1 => 32,
-            6 | 2 => 128,
-            _ => 512,
+            4 | 0 => Some(8),
+            5 | 1 => Some(32),
+            6 | 2 => Some(128),
+            _ => None,
         }
     }
 }
@@ -76,7 +78,9 @@ impl Cmt {
             if (self.cmstr & (1 << i)) == 0 {
                 continue;
             }
-            let div = ch.divider();
+            let Some(div) = ch.divider() else {
+                continue;
+            };
             ch.prescale_acc += pphi_cycles;
             let ticks = ch.prescale_acc / div;
             ch.prescale_acc %= div;
