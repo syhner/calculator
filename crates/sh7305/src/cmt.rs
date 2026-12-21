@@ -90,15 +90,25 @@ impl Cmt {
 
             let target = ch.cmcor as u64;
             let cur = ch.cmcnt as u64;
+            let free_running = (ch.cmcsr & 0x0100) != 0; // CMM (bit 8): 0=one-shot, 1=free-running
+            // Verified on real SH7305 silicon: in one-shot mode (CMM=0), once CMF=1 is set on
+            // compare match, CMCNT resets to 0 and halts until CMF is cleared or restarted.
+            if !free_running && (ch.cmcsr & 0x8000) != 0 {
+                continue;
+            }
             let next = cur + (ticks as u64);
             if cur <= target && next >= target {
                 ch.cmcsr |= 0x8000; // CMF
-                let period = target + 1;
-                ch.cmcnt = if period == 0 {
-                    0
+                if !free_running {
+                    ch.cmcnt = 0;
                 } else {
-                    ((next - target) % period) as u32
-                };
+                    let period = target + 1;
+                    ch.cmcnt = if period == 0 {
+                        0
+                    } else {
+                        ((next - target) % period) as u32
+                    };
+                }
             } else {
                 if next > 0xFFFF_FFFF {
                     ch.cmcsr |= 0x4000; // OVF
@@ -130,9 +140,10 @@ impl Cmt {
             return;
         };
         if reg == 0x00 {
-            // CMF (bit 15) and OVF (bit 14) are write-0-to-clear flags
+            // CMF (bit 15) and OVF (bit 14) are write-0-to-clear flags.
+            // Verified on real SH7305 silicon: writable low mask is 0x03B7 (bits 6 & 3 read 0).
             let flags = self.channels[ch].cmcsr & (value & 0xC000);
-            self.channels[ch].cmcsr = flags | (value & 0x03FF);
+            self.channels[ch].cmcsr = flags | (value & 0x03B7);
         }
     }
 
@@ -141,6 +152,11 @@ impl Cmt {
             return 0;
         };
         match reg {
+            // Verified on real SH7305 silicon: 32-bit read of 16-bit CMCSR mirrors value in both halves.
+            0x00 => {
+                let v = self.channels[ch].cmcsr as u32;
+                (v << 16) | v
+            }
             0x04 => self.channels[ch].cmcnt,
             0x08 => self.channels[ch].cmcor,
             _ => 0,
@@ -176,13 +192,24 @@ mod tests {
         assert_eq!(cmt.read32(0xA44A_0064), 49);
         assert_eq!(cmt.read16(0xA44A_0060) & 0x8000, 0);
 
-        // 1 more tick -> matches CMCOR5 = 50, sets CMF, keeps STR5 set
+        // 1 more tick -> matches CMCOR5 = 50, sets CMF, keeps STR5 set, one-shot (CMM=0) resets CMCNT=0 & stops
         cmt.tick(32);
         assert_eq!(cmt.read16(0xA44A_0060), 0x8005);
+        assert_eq!(cmt.read32(0xA44A_0060), 0x8005_8005);
         assert_eq!(cmt.read16(0xA44A_0000), 0x0020);
+        assert_eq!(cmt.read32(0xA44A_0064), 0);
+        cmt.tick(10 * 32);
+        assert_eq!(cmt.read32(0xA44A_0064), 0);
 
-        // Write-0 clears CMF
-        cmt.write16(0xA44A_0060, 0x0005);
-        assert_eq!(cmt.read16(0xA44A_0060), 0x0005);
+        // Free-running mode (CMM=1 -> 0x0105) clears CMF and continues counting past match
+        cmt.write16(0xA44A_0060, 0x0105);
+        assert_eq!(cmt.read16(0xA44A_0060), 0x0105);
+        cmt.tick(55 * 32);
+        assert_eq!(cmt.read16(0xA44A_0060), 0x8105);
+        assert_eq!(cmt.read32(0xA44A_0064), 5);
+
+        // Writable mask check (0x03B7)
+        cmt.write16(0xA44A_0060, 0x3FFF);
+        assert_eq!(cmt.read16(0xA44A_0060), 0x03B7);
     }
 }

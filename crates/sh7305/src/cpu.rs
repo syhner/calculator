@@ -1,13 +1,17 @@
 //! Renesas SH-4A (SH7305) big-endian CPU core.
 
 use crate::bus::{Bus, BusError};
+use crate::dsp::Dsp;
 
 pub const SR_T: u32 = 1 << 0;
 pub const SR_S: u32 = 1 << 1;
+pub const SR_RF_MASK: u32 = 0x3 << 2;
 pub const SR_IMASK_MASK: u32 = 0xF << 4;
 pub const SR_Q: u32 = 1 << 8;
 pub const SR_M: u32 = 1 << 9;
+pub const SR_DSP: u32 = 1 << 12;
 pub const SR_FD: u32 = 1 << 15;
+pub const SR_RC_MASK: u32 = 0xFFF << 16;
 pub const SR_BL: u32 = 1 << 28;
 pub const SR_RB: u32 = 1 << 29;
 pub const SR_MD: u32 = 1 << 30;
@@ -36,12 +40,15 @@ pub struct Cpu {
     pub sr: u32,
     pub mach: u32,
     pub macl: u32,
+    pub dsp: Dsp,
 
     pub sleeping: bool,
     pub halted: bool,
     pub cycles: u64,
     /// Load-locked reservation flag set by `MOVLI.L` and consumed by `MOVCO.L`.
     pub ll_active: bool,
+    /// SH4AL-DSP repeat-loop arming delay (verified on SH7305 silicon: `RE` must be >= 3 instructions after `SETRC`).
+    pub(crate) repeat_arm_delay: u8,
 
     /// Pending branch target while executing a delay slot instruction.
     pub(crate) delayed_target: Option<u32>,
@@ -77,10 +84,12 @@ impl Cpu {
             sr: RESET_SR,
             mach: 0,
             macl: 0,
+            dsp: Dsp::default(),
             sleeping: false,
             halted: false,
             cycles: 0,
             ll_active: false,
+            repeat_arm_delay: 0,
             delayed_target: None,
             branch_pc: 0,
             last_illegal: None,
@@ -223,7 +232,7 @@ impl Cpu {
         bus.privileged = self.privileged();
         bus.wait_cycles = 0;
 
-        let op = match bus.read16(current_pc) {
+        let op = match bus.fetch16(current_pc) {
             Ok(v) => v,
             Err(err) => {
                 self.handle_bus_error(bus, err, current_pc);
@@ -237,6 +246,7 @@ impl Cpu {
         let next_pc = current_pc.wrapping_add(2);
         let mut jump_immediate: Option<u32> = None;
         let mut new_delayed: Option<u32> = None;
+        let mut step_len: u32 = 2;
 
         if let Err(err) = self.execute(
             op,
@@ -245,6 +255,7 @@ impl Cpu {
             bus,
             &mut jump_immediate,
             &mut new_delayed,
+            &mut step_len,
         ) {
             self.handle_bus_error(bus, err, current_pc);
             let c = 2 + bus.wait_cycles;
@@ -254,6 +265,7 @@ impl Cpu {
         }
         bus.privileged = self.privileged();
 
+        let fallthrough_pc = current_pc.wrapping_add(step_len);
         // Advance PC (+1 extra cycle for taken branches)
         let mut cycles = 1 + bus.wait_cycles;
         bus.wait_cycles = 0;
@@ -262,15 +274,30 @@ impl Cpu {
             self.pc = target;
             cycles += 1;
         } else if in_delay_slot {
-            self.pc = self.delayed_target.take().unwrap_or(next_pc);
+            self.pc = self.delayed_target.take().unwrap_or(fallthrough_pc);
             cycles += 1;
         } else if let Some(target) = new_delayed {
             self.branch_pc = current_pc;
             self.delayed_target = Some(target);
-            self.pc = next_pc;
+            self.pc = fallthrough_pc;
+        } else if self.repeat_arm_delay == 0 && (self.sr & SR_RF_MASK) != 0 && current_pc == self.re {
+            // SH4AL-DSP zero-overhead repeat loop end check
+            let rc = (self.sr & SR_RC_MASK) >> 16;
+            if rc > 1 {
+                let next_rc = rc - 1;
+                self.sr = (self.sr & !SR_RC_MASK) | (next_rc << 16);
+                self.pc = self.rs;
+            } else {
+                self.sr &= !(SR_RC_MASK | SR_RF_MASK);
+                self.pc = fallthrough_pc;
+            }
         } else {
-            self.pc = next_pc;
+            if self.repeat_arm_delay > 0 {
+                self.repeat_arm_delay -= 1;
+            }
+            self.pc = fallthrough_pc;
         }
+        let _ = next_pc;
 
         self.cycles += cycles as u64;
         // Service any already-pending unmasked interrupt immediately (e.g. right after LDC SR / RTE clears SR.BL)
@@ -278,6 +305,20 @@ impl Cpu {
             self.check_interrupt(bus);
         }
         cycles
+    }
+
+    /// Executes SH4AL-DSP `SETRC` (sets 12-bit `SR.RC` and repeat-loop `SR.RF` flags).
+    fn set_rc(&mut self, count: u32) {
+        let rc = count & 0x0FFF;
+        self.sr = (self.sr & !(SR_RC_MASK | SR_RF_MASK)) | (rc << 16);
+        if rc > 0 {
+            let rf = if self.re == self.rs { 0x0C } else { 0x08 };
+            self.sr |= rf;
+            // Verified on physical SH7305 silicon: SETRC takes 2 instructions before RE match arms
+            self.repeat_arm_delay = 3; // decremented on SETRC itself + 2 subsequent instructions
+        } else {
+            self.repeat_arm_delay = 0;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -289,6 +330,7 @@ impl Cpu {
         bus: &mut Bus,
         jump_immediate: &mut Option<u32>,
         new_delayed: &mut Option<u32>,
+        step_len: &mut u32,
     ) -> Result<(), BusError> {
         let n = ((op >> 8) & 0xF) as usize;
         let m = ((op >> 4) & 0xF) as usize;
@@ -371,9 +413,48 @@ impl Cpu {
             0xE => {
                 self.r[n] = s8;
             }
-            // Fxxx: FPU/DSP (FPU not present on SH7305; DSP unimplemented)
+            // Fxxx: SH4AL-DSP instructions (verified EXPEVT=0x180 when SR.DSP == 0)
             _ => {
-                self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                if (self.sr & SR_DSP) == 0 {
+                    self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
+                } else if (op & 0x0C00) == 0x0400 {
+                    // 0xF400..=0xF7FF: 16-bit MOVS.W / MOVS.L
+                    self.dsp.exec_movs(op, &mut self.r, bus)?;
+                } else if (op & 0x0800) == 0 {
+                    // 0xF000..=0xF3FF: 16-bit standalone MOVX.W / MOVY.W
+                    self.dsp
+                        .exec_xy_transfer(op, &mut self.r, self.sr, self.mod_reg, bus)?;
+                } else {
+                    // 0xF800..=0xFFFF: 32-bit parallel DSP instruction (XY transfer + ALU/MAC word)
+                    if in_delay_slot {
+                        self.slot_illegal(pc, op, bus, jump_immediate);
+                        return Ok(());
+                    }
+                    let op2 = bus.fetch16(pc.wrapping_add(2))?;
+                    *step_len = 4;
+                    // Parallel semantics: snapshot DSP regs for ALU, run XY transfer, then ALU on snapshot?
+                    // On SH4AL-DSP, ALU reads operands BEFORE XY transfer loads overwrite X0/X1/Y0/Y1,
+                    // while XY store writes old A0/A1 before ALU updates A0/A1.
+                    let mut alu_dsp = self.dsp;
+                    self.dsp
+                        .exec_xy_transfer(op, &mut self.r, self.sr, self.mod_reg, bus)?;
+                    alu_dsp.exec_alu(op2, self.sr);
+                    // Merge: keep XY-loaded registers (X0/X1/Y0/Y1 if loaded), apply ALU outputs (A0/A1/M0/M1/DSR)
+                    let ix = (op >> 2) & 3;
+                    let iy = op & 3;
+                    let da = (op >> 6) & 3;
+                    let x_load = ix != 0 && (op & (1 << 5)) == 0;
+                    let y_load = iy != 0 && (op & (1 << 4)) == 0;
+                    let new_x0 = if x_load && (da & 2) == 0 { self.dsp.x0 } else { alu_dsp.x0 };
+                    let new_x1 = if x_load && (da & 2) != 0 { self.dsp.x1 } else { alu_dsp.x1 };
+                    let new_y0 = if y_load && (da & 1) == 0 { self.dsp.y0 } else { alu_dsp.y0 };
+                    let new_y1 = if y_load && (da & 1) != 0 { self.dsp.y1 } else { alu_dsp.y1 };
+                    self.dsp = alu_dsp;
+                    self.dsp.x0 = new_x0;
+                    self.dsp.x1 = new_x1;
+                    self.dsp.y0 = new_y0;
+                    self.dsp.y1 = new_y1;
+                }
             }
         }
         Ok(())
@@ -520,8 +601,12 @@ impl Cpu {
                     0x8 => {
                         bus.pref(self.r[n])?;
                     }
-                    // Cache hints (OCBI, OCBP, OCBWB, PREFI, ICBI)
-                    0x9 | 0xA | 0xB | 0xD | 0xE => {}
+                    // Cache control instructions: OCBI, OCBP, OCBWB, PREFI, ICBI
+                    0x9 => bus.ocbi(self.r[n])?,
+                    0xA => bus.ocbp(self.r[n])?,
+                    0xB => bus.ocbwb(self.r[n])?,
+                    0xD => {} // PREFI @Rn (prefetch hint)
+                    0xE => bus.icbi(self.r[n])?,
                     // MOVCA.L R0, @Rn
                     0xC => {
                         bus.write32(self.r[n], self.r[0])?;
@@ -552,6 +637,13 @@ impl Cpu {
                         }
                         self.r[n] = self.sgr;
                     }
+                    // SH4AL-DSP STS {DSR, A0, X0, X1, Y0, Y1}, Rn
+                    0x6 => self.r[n] = self.dsp.dsr,
+                    0x7 => self.r[n] = self.dsp.a0_lo(),
+                    0x8 => self.r[n] = self.dsp.x0,
+                    0x9 => self.r[n] = self.dsp.x1,
+                    0xA => self.r[n] = self.dsp.y0,
+                    0xB => self.r[n] = self.dsp.y1,
                     0xF => {
                         if !self.privileged() {
                             self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
@@ -919,6 +1011,8 @@ impl Cpu {
                 self.r[n] = self.r[n].wrapping_sub(1);
                 self.set_t(self.r[n] == 0);
             }
+            // SETRC Rn (SH4AL-DSP repeat count)
+            0x14 => self.set_rc(self.r[n]),
             // CMP/PZ Rn (>= 0)
             0x11 => self.set_t((self.r[n] as i32) >= 0),
             // CMP/PL Rn (> 0)
@@ -988,6 +1082,37 @@ impl Cpu {
                 }
                 let addr = self.r[n].wrapping_sub(4);
                 bus.write32(addr, self.sgr)?;
+                self.r[n] = addr;
+            }
+            // SH4AL-DSP STS.L {DSR, A0, X0, X1, Y0, Y1}, @-Rn
+            0x62 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dsp.dsr)?;
+                self.r[n] = addr;
+            }
+            0x72 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dsp.a0_lo())?;
+                self.r[n] = addr;
+            }
+            0x82 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dsp.x0)?;
+                self.r[n] = addr;
+            }
+            0x92 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dsp.x1)?;
+                self.r[n] = addr;
+            }
+            0xA2 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dsp.y0)?;
+                self.r[n] = addr;
+            }
+            0xB2 => {
+                let addr = self.r[n].wrapping_sub(4);
+                bus.write32(addr, self.dsp.y1)?;
                 self.r[n] = addr;
             }
             0xF2 => {
@@ -1079,10 +1204,42 @@ impl Cpu {
                 self.pr = bus.read32(self.r[n])?;
                 self.r[n] = self.r[n].wrapping_add(4);
             }
-            // LDS Rn, {MACH,MACL,PR} (TBR is SH-2A only; verified illegal on SH7305 silicon)
+            // SH4AL-DSP LDS.L @Rn+, {DSR, A0, X0, X1, Y0, Y1}
+            0x66 => {
+                self.dsp.dsr = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x76 => {
+                let v = bus.read32(self.r[n])?;
+                self.dsp.set_a0(v);
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x86 => {
+                self.dsp.x0 = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0x96 => {
+                self.dsp.x1 = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0xA6 => {
+                self.dsp.y0 = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            0xB6 => {
+                self.dsp.y1 = bus.read32(self.r[n])?;
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            // LDS Rn, {MACH,MACL,PR,DSR,A0,X0,X1,Y0,Y1} (TBR is SH-2A only; verified illegal on SH7305 silicon)
             0x0A => self.mach = self.r[n],
             0x1A => self.macl = self.r[n],
             0x2A => self.pr = self.r[n],
+            0x6A => self.dsp.dsr = self.r[n],
+            0x7A => self.dsp.set_a0(self.r[n]),
+            0x8A => self.dsp.x0 = self.r[n],
+            0x9A => self.dsp.x1 = self.r[n],
+            0xAA => self.dsp.y0 = self.r[n],
+            0xBA => self.dsp.y1 = self.r[n],
             // LDC.L @Rn+, {SR,GBR,VBR,SSR,SPC,MOD,RS,RE,DBR,R0..7_BANK}
             0x07 => {
                 if !self.privileged() {
@@ -1270,6 +1427,8 @@ impl Cpu {
         match sub {
             0x0 => bus.write8(self.r[m].wrapping_add(d4), self.r[0] as u8)?,
             0x1 => bus.write16(self.r[m].wrapping_add(d4 * 2), self.r[0] as u16)?,
+            // SETRC #imm (SH4AL-DSP)
+            0x2 => self.set_rc((op & 0xFF) as u32),
             0x4 => {
                 self.r[0] = (bus.read8(self.r[m].wrapping_add(d4))? as i8) as i32 as u32;
             }
@@ -1299,6 +1458,16 @@ impl Cpu {
                     *jump_immediate = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
                 }
             }
+            // LDRS @(disp*2, PC) (SH4AL-DSP repeat start; clears RF until SETRC re-arms)
+            0xC => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                let disp = (op & 0xFF) as u32;
+                self.rs = pc.wrapping_add(4).wrapping_add(disp * 2);
+                self.sr &= !SR_RF_MASK;
+            }
             // BT/S disp (delayed)
             0xD => {
                 if in_delay_slot {
@@ -1309,6 +1478,16 @@ impl Cpu {
                     let disp = (op as i8) as i32;
                     *new_delayed = Some(pc.wrapping_add(4).wrapping_add((disp * 2) as u32));
                 }
+            }
+            // LDRE @(disp*2, PC) (SH4AL-DSP repeat end; clears RF until SETRC re-arms)
+            0xE => {
+                if in_delay_slot {
+                    self.slot_illegal(pc, op, bus, jump_immediate);
+                    return Ok(());
+                }
+                let disp = (op & 0xFF) as u32;
+                self.re = pc.wrapping_add(4).wrapping_add(disp * 2);
+                self.sr &= !SR_RF_MASK;
             }
             // BF/S disp (delayed)
             0xF => {

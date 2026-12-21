@@ -4,13 +4,32 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::bcd::Bcd;
+use crate::cache::{CACHE_LINE_BYTES, Cache, CacheMem};
 use crate::cmt::Cmt;
+
+struct BusBacking<'a> {
+    flash: &'a [u8],
+    ram: &'a mut [u8],
+}
+
+impl CacheMem for BusBacking<'_> {
+    #[inline]
+    fn read_line(&self, line_paddr: u32, dst: &mut [u8; CACHE_LINE_BYTES]) {
+        Bus::fill_cache_line(self.flash, self.ram, line_paddr, dst);
+    }
+    #[inline]
+    fn write_line(&mut self, line_paddr: u32, src: &[u8; CACHE_LINE_BYTES]) {
+        Bus::flush_cache_line(self.ram, line_paddr, src);
+    }
+}
 use crate::cpg::Cpg;
 use crate::etmu::{ETMU_INT_EVENTS, Etmu};
+use crate::gpio::Gpio;
 use crate::intc::Intc;
 use crate::keysc::Keysc;
 use crate::lcd::Lcd;
 use crate::rtc::Rtc;
+use crate::scif::Scif;
 use crate::tmu::{TMU_INT_EVENTS, Tmu};
 
 pub const FLASH_SIZE: usize = 4 * 1024 * 1024; // 4 MiB NOR Flash
@@ -151,9 +170,12 @@ pub struct Bus {
     pub rtc: Rtc,
     pub bcd: Bcd,
     pub cpg: Cpg,
+    pub gpio: Gpio,
+    pub scif: Scif,
     /// SH7305 Watchdog Timer (`RWTCNT` at `0xA452_0000`, `RWTCSR` at `0xA452_0004`).
     pub wdt_cnt: u8,
     pub wdt_csr: u8,
+    pub(crate) wdt_acc: u64,
 
     // CCN / MMU control registers (0xFF00_0000..0xFF00_0080)
     pub pteh: u32,
@@ -172,6 +194,9 @@ pub struct Bus {
     pub irmcr: u32,
 
     pub utlb: [TlbEntry; 64],
+    pub itlb: [TlbEntry; 4],
+    pub ocache: Cache,
+    pub icache: Cache,
     /// Current CPU privilege mode (`SR.MD`), used for P1..P4 and UTLB `PR` checks.
     pub privileged: bool,
     /// Extra bus wait-state cycles accumulated during the current CPU instruction
@@ -216,8 +241,11 @@ impl Bus {
             rtc: Rtc::new(),
             bcd: Bcd::new(),
             cpg: Cpg::new(),
+            gpio: Gpio::new(),
+            scif: Scif::new(),
             wdt_cnt: 0,
             wdt_csr: 0,
+            wdt_acc: 0,
             pteh: 0,
             ptel: 0,
             ttb: 0,
@@ -233,6 +261,9 @@ impl Bus {
             pascr: 0x8000_0082, // SH7305 reset value (verified on real silicon)
             irmcr: 0,
             utlb: [TlbEntry::default(); 64],
+            itlb: [TlbEntry::default(); 4],
+            ocache: Cache::new(),
+            icache: Cache::new(),
             privileged: true,
             wait_cycles: 0,
             flash_state: FlashState::ReadArray,
@@ -247,28 +278,14 @@ impl Bus {
 
     fn init_mmio_defaults(&mut self) {
         self.mmio_fallback.clear();
-        // SH7305 / fx-9860GII PG2 board & BSC defaults verified via real-silicon probe:
-        // - Port N (0xA405_0138): bit 4 (0x10) = LCD backlight (active-low: 1 = off, 0 = on)
-        // - Port P (0xA405_013A): bits 2..0 (0x07) = fx-9860GII SH-4A hardware-ID strap pins
-        // - 0xA405_0162: bit 1 (0x02) = USB VBUS detect (0x08 = unplugged, 0x0A = USB plugged in)
-        self.mmio_fallback.insert(0xA405_0138, 0x3F00_0700);
-        self.mmio_fallback.insert(0xA405_0160, 0x0000_0800); // 0xA405_0162 = 0x08 (USB unplugged)
-        self.mmio_fallback.insert(0xA405_01C0, 0x0000_0002); // 0xA405_01C3 = 0x02
-        self.mmio_fallback.insert(0xA405_01F8, 0x0000_F500); // 0xA405_01FA = 0xF5
-        // BSC CS4 reset defaults
+        // BSC CS4 reset defaults (verified via real-silicon probe)
         self.mmio_fallback.insert(0xFEC1_0010, 0x36DB_0400); // CS4BCR
         self.mmio_fallback.insert(0xFEC1_0030, 0x0000_0540); // CS4WCR
     }
 
     /// Returns true when the SH7305 LCD backlight GPIO (Port N `0xA405_0138` bit 4, active-low) is driven ON.
     pub fn is_backlight_on(&self) -> bool {
-        let word = self
-            .mmio_fallback
-            .get(&0xA405_0138)
-            .copied()
-            .unwrap_or(0x3F00_0100);
-        let pndr = (word >> 24) as u8;
-        (pndr & 0x10) == 0
+        self.gpio.is_backlight_on()
     }
 
     pub fn reset_volatile(&mut self) {
@@ -287,8 +304,11 @@ impl Bus {
         self.rtc.reset();
         self.bcd.reset();
         self.cpg.reset();
+        self.gpio.reset();
+        self.scif.reset();
         self.wdt_cnt = 0;
         self.wdt_csr = 0;
+        self.wdt_acc = 0;
         self.pteh = 0;
         self.ptel = 0;
         self.ttb = 0;
@@ -300,6 +320,9 @@ impl Bus {
         self.intevt = 0;
         self.pascr = 0x8000_0082;
         self.utlb = [TlbEntry::default(); 64];
+        self.itlb = [TlbEntry::default(); 4];
+        self.ocache.invalidate_all();
+        self.icache.invalidate_all();
         self.privileged = true;
         self.wait_cycles = 0;
         self.flash_state = FlashState::ReadArray;
@@ -367,8 +390,8 @@ impl Bus {
         Ok(())
     }
 
-    /// Translates virtual address to physical address (or P4 direct address).
-    pub fn translate(&mut self, vaddr: u32, is_write: bool) -> Result<u32, BusError> {
+    /// Translates virtual address to `(physical_address, cacheable, copy_back)`.
+    fn translate_with_attrs(&mut self, vaddr: u32, is_write: bool) -> Result<(u32, bool, bool), BusError> {
         // Store Queue window (0xE000_0000..0xE3FF_FFFF) is accessible in user mode when MMUCR.SQMD == 0
         if (0xE000_0000..0xE400_0000).contains(&vaddr) {
             if !self.privileged && (self.mmucr & (1 << 9)) != 0 {
@@ -377,7 +400,7 @@ impl Bus {
                     is_write,
                 });
             }
-            return Ok(vaddr);
+            return Ok((vaddr, false, false));
         }
         // User mode cannot access P1..P4 (0x8000_0000..0xFFFF_FFFF)
         if !self.privileged && vaddr >= 0x8000_0000 {
@@ -386,17 +409,26 @@ impl Bus {
                 is_write,
             });
         }
-        // P4: 0xE000_0000..0xFFFF_FFFF (direct on-chip space)
+        // P4: 0xE000_0000..0xFFFF_FFFF (direct on-chip space, uncached)
         if vaddr >= 0xE000_0000 {
-            return Ok(vaddr);
+            return Ok((vaddr, false, false));
         }
-        // P1 (0x8000_0000..0x9FFF_FFFF) & P2 (0xA000_0000..0xBFFF_FFFF): unmapped direct
-        if (0x8000_0000..0xC000_0000).contains(&vaddr) {
-            return Ok(vaddr & 0x1FFF_FFFF);
+        // P1 (0x8000_0000..0x9FFF_FFFF): cached.
+        // Verified live on physical fx-9860GII SH7305 silicon (`calc_rpc probe cache`) AND required
+        // by Casio's own cold-boot ROM (`0xA000_F670` pushes PR to P1 `0x8801_BFE0` with `CCR=0x0105`,
+        // then immediately calls `0xA000_07B8` to invalidate+disable caches before popping PR):
+        // P1 writes to CS2 RAM are write-through (no write-allocate) even with `CCR=0x0105`.
+        if (0x8000_0000..0xA000_0000).contains(&vaddr) {
+            return Ok((vaddr & 0x1FFF_FFFF, true, false));
+        }
+        // P2 (0xA000_0000..0xBFFF_FFFF): uncached direct
+        if (0xA000_0000..0xC000_0000).contains(&vaddr) {
+            return Ok((vaddr & 0x1FFF_FFFF, false, false));
         }
         // P0 or P3: check MMUCR.AT (bit 0)
         if (self.mmucr & 1) == 0 {
-            return Ok(vaddr & 0x1FFF_FFFF);
+            let cb = (self.ccr & (1 << 1)) == 0;
+            return Ok((vaddr & 0x1FFF_FFFF, true, cb));
         }
         let asid = (self.pteh & 0xFF) as u8;
         let single_vm = (self.mmucr & (1 << 8)) != 0;
@@ -415,7 +447,8 @@ impl Bus {
                     self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
                     return Err(BusError::InitialPageWrite { addr: vaddr });
                 }
-                return Ok(entry.translate(vaddr));
+                let cb = !entry.wt && (self.ccr & (1 << 1)) == 0;
+                return Ok((entry.translate(vaddr), entry.c, cb));
             }
         }
         // TLB miss: latch TEA and PTEH.VPN
@@ -425,6 +458,83 @@ impl Bus {
             addr: vaddr,
             is_write,
         })
+    }
+
+    /// Translates virtual address to physical address (or P4 direct address).
+    pub fn translate(&mut self, vaddr: u32, is_write: bool) -> Result<u32, BusError> {
+        Ok(self.translate_with_attrs(vaddr, is_write)?.0)
+    }
+
+    #[inline]
+    fn is_phys_cacheable(&self, paddr: u32) -> bool {
+        (0x0800_0000..0x0810_0000).contains(&paddr)
+            || ((paddr as usize) + CACHE_LINE_BYTES <= self.flash.len()
+                && self.flash_state == FlashState::ReadArray)
+    }
+
+    #[inline]
+    fn fill_cache_line(flash: &[u8], ram: &[u8], line_paddr: u32, dst: &mut [u8; CACHE_LINE_BYTES]) {
+        if (0x0800_0000..0x0810_0000).contains(&line_paddr) {
+            let off = ((line_paddr - 0x0800_0000) as usize) % ram.len();
+            if off + CACHE_LINE_BYTES <= ram.len() {
+                dst.copy_from_slice(&ram[off..off + CACHE_LINE_BYTES]);
+            } else {
+                for (k, slot) in dst.iter_mut().enumerate() {
+                    *slot = ram[(off + k) % ram.len()];
+                }
+            }
+        } else if (line_paddr as usize) + CACHE_LINE_BYTES <= flash.len() {
+            let off = line_paddr as usize;
+            dst.copy_from_slice(&flash[off..off + CACHE_LINE_BYTES]);
+        } else {
+            dst.fill(0);
+        }
+    }
+
+    #[inline]
+    fn flush_cache_line(ram: &mut [u8], line_paddr: u32, src: &[u8; CACHE_LINE_BYTES]) {
+        if (0x0800_0000..0x0810_0000).contains(&line_paddr) {
+            let off = ((line_paddr - 0x0800_0000) as usize) % ram.len();
+            if off + CACHE_LINE_BYTES <= ram.len() {
+                ram[off..off + CACHE_LINE_BYTES].copy_from_slice(src);
+            } else {
+                for (k, &b) in src.iter().enumerate() {
+                    ram[(off + k) % ram.len()] = b;
+                }
+            }
+        }
+    }
+
+    /// `OCBI @Rn`: invalidate O-Cache line without write-back.
+    pub fn ocbi(&mut self, vaddr: u32) -> Result<(), BusError> {
+        let paddr = self.translate(vaddr, false)?;
+        self.ocache.invalidate_line(paddr);
+        Ok(())
+    }
+
+    /// `OCBP @Rn`: write back dirty O-Cache line and invalidate.
+    pub fn ocbp(&mut self, vaddr: u32) -> Result<(), BusError> {
+        let paddr = self.translate(vaddr, false)?;
+        let ram = &mut self.ram;
+        self.ocache
+            .purge_line(paddr, |base, line| Self::flush_cache_line(ram, base, line));
+        Ok(())
+    }
+
+    /// `OCBWB @Rn`: write back dirty O-Cache line, keeping it valid.
+    pub fn ocbwb(&mut self, vaddr: u32) -> Result<(), BusError> {
+        let paddr = self.translate(vaddr, false)?;
+        let ram = &mut self.ram;
+        self.ocache
+            .writeback_line(paddr, |base, line| Self::flush_cache_line(ram, base, line));
+        Ok(())
+    }
+
+    /// `ICBI @Rn`: invalidate matching I-Cache line.
+    pub fn icbi(&mut self, vaddr: u32) -> Result<(), BusError> {
+        let paddr = self.translate(vaddr, false)?;
+        self.icache.invalidate_line(paddr);
+        Ok(())
     }
 
     /// Adds uncached P2 (`0xA000_0000..0xBFFF_FFFF`) bus wait-state cycles calibrated
@@ -446,8 +556,140 @@ impl Bus {
         }
     }
 
+    /// Updates the SH-4A 6-bit ITLB LRU matrix (`MMUCR[31:26]`) when `way` (0..4) is accessed.
+    fn touch_itlb_lru(&mut self, way: usize) {
+        let mut lrui = (self.mmucr >> 26) & 0x3F;
+        match way & 3 {
+            0 => lrui &= 0b00_0111,
+            1 => lrui = (lrui & 0b11_1001) | 0b10_0000,
+            2 => lrui = (lrui & 0b11_1110) | 0b01_0100,
+            _ => lrui |= 0b00_1011,
+        }
+        self.mmucr = (self.mmucr & !(0x3F << 26)) | (lrui << 26);
+    }
+
+    /// Selects the ITLB replacement victim using `MMUCR.LRUI` (`[31:26]`).
+    fn itlb_lru_victim(&self) -> usize {
+        let lrui = (self.mmucr >> 26) & 0x3F;
+        if (lrui & 0b11_1000) == 0b11_1000 {
+            0
+        } else if (lrui & 0b10_0110) == 0b00_0110 {
+            1
+        } else if (lrui & 0b01_0101) == 0b00_0001 {
+            2
+        } else if (lrui & 0b00_1011) == 0b00_0000 {
+            3
+        } else {
+            0
+        }
+    }
+
+    /// Instruction fetch: uses the 4-entry ITLB (refilled from UTLB on miss, updating `MMUCR.LRUI`)
+    /// and the 32 KiB 4-way I-Cache when `CCR.ICE` (bit 8) is enabled.
+    pub fn fetch16(&mut self, vaddr: u32) -> Result<u16, BusError> {
+        if (vaddr & 1) != 0 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: false,
+            });
+        }
+        // Fast path for P1/P2/P4 or MMU disabled
+        let (paddr, cacheable) = if (0x8000_0000..0xA000_0000).contains(&vaddr) {
+            if !self.privileged {
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write: false,
+                });
+            }
+            (vaddr & 0x1FFF_FFFF, true)
+        } else if (0xA000_0000..0xC000_0000).contains(&vaddr) {
+            if !self.privileged {
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write: false,
+                });
+            }
+            (vaddr & 0x1FFF_FFFF, false)
+        } else if vaddr >= 0xE000_0000 {
+            if !self.privileged {
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write: false,
+                });
+            }
+            (vaddr, false)
+        } else if (self.mmucr & 1) == 0 {
+            (vaddr & 0x1FFF_FFFF, true)
+        } else {
+            // P0/P3 with MMU enabled: check 4-entry ITLB first
+            let asid = (self.pteh & 0xFF) as u8;
+            let single_vm = (self.mmucr & (1 << 8)) != 0;
+            let mut hit: Option<(usize, TlbEntry)> = None;
+            for (i, &e) in self.itlb.iter().enumerate() {
+                if e.matches(vaddr, asid, single_vm) {
+                    hit = Some((i, e));
+                    break;
+                }
+            }
+            let entry = if let Some((way, e)) = hit {
+                self.touch_itlb_lru(way);
+                e
+            } else {
+                // ITLB miss -> refill from UTLB
+                let mut found = None;
+                for &e in &self.utlb {
+                    if e.matches(vaddr, asid, single_vm) {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                let Some(e) = found else {
+                    self.tea = vaddr;
+                    self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
+                    return Err(BusError::TlbMiss {
+                        addr: vaddr,
+                        is_write: false,
+                    });
+                };
+                let victim = self.itlb_lru_victim();
+                self.itlb[victim] = e;
+                self.touch_itlb_lru(victim);
+                e
+            };
+            if !entry.allows(false, self.privileged) {
+                self.tea = vaddr;
+                self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
+                return Err(BusError::TlbProtection {
+                    addr: vaddr,
+                    is_write: false,
+                });
+            }
+            (entry.translate(vaddr), entry.c)
+        };
+        if cacheable && (self.ccr & (1 << 8)) != 0 && self.is_phys_cacheable(paddr) {
+            let mut bytes = [0u8; 2];
+            let mut backing = BusBacking {
+                flash: &self.flash,
+                ram: &mut self.ram,
+            };
+            self.icache.read_bytes(paddr, &mut bytes, &mut backing);
+            return Ok(u16::from_be_bytes(bytes));
+        }
+        self.add_p2_wait_states(vaddr, false);
+        Ok(self.read16_phys(paddr))
+    }
+
     pub fn read8(&mut self, vaddr: u32) -> Result<u8, BusError> {
-        let paddr = self.translate(vaddr, false)?;
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
+            let mut b = [0u8; 1];
+            let mut backing = BusBacking {
+                flash: &self.flash,
+                ram: &mut self.ram,
+            };
+            self.ocache.read_bytes(paddr, &mut b, &mut backing);
+            return Ok(b[0]);
+        }
         self.add_p2_wait_states(vaddr, false);
         Ok(self.read8_phys(paddr))
     }
@@ -459,7 +701,16 @@ impl Bus {
                 is_write: false,
             });
         }
-        let paddr = self.translate(vaddr, false)?;
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
+            let mut b = [0u8; 2];
+            let mut backing = BusBacking {
+                flash: &self.flash,
+                ram: &mut self.ram,
+            };
+            self.ocache.read_bytes(paddr, &mut b, &mut backing);
+            return Ok(u16::from_be_bytes(b));
+        }
         self.add_p2_wait_states(vaddr, false);
         Ok(self.read16_phys(paddr))
     }
@@ -471,13 +722,33 @@ impl Bus {
                 is_write: false,
             });
         }
-        let paddr = self.translate(vaddr, false)?;
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
+            let mut b = [0u8; 4];
+            let mut backing = BusBacking {
+                flash: &self.flash,
+                ram: &mut self.ram,
+            };
+            self.ocache.read_bytes(paddr, &mut b, &mut backing);
+            return Ok(u32::from_be_bytes(b));
+        }
         self.add_p2_wait_states(vaddr, true);
         Ok(self.read32_phys(paddr))
     }
 
     pub fn write8(&mut self, vaddr: u32, value: u8) -> Result<(), BusError> {
-        let paddr = self.translate(vaddr, true)?;
+        let (paddr, cacheable, cb) = self.translate_with_attrs(vaddr, true)?;
+        if cacheable && (self.ccr & 1) != 0 && (0x0800_0000..0x0810_0000).contains(&paddr) {
+            if cb {
+                let mut backing = BusBacking {
+                    flash: &self.flash,
+                    ram: &mut self.ram,
+                };
+                self.ocache.write_copyback(paddr, &[value], &mut backing);
+                return Ok(());
+            }
+            self.ocache.write_through_update(paddr, &[value]);
+        }
         self.add_p2_wait_states(vaddr, false);
         self.write8_phys(paddr, value);
         Ok(())
@@ -490,7 +761,19 @@ impl Bus {
                 is_write: true,
             });
         }
-        let paddr = self.translate(vaddr, true)?;
+        let (paddr, cacheable, cb) = self.translate_with_attrs(vaddr, true)?;
+        if cacheable && (self.ccr & 1) != 0 && (0x0800_0000..0x0810_0000).contains(&paddr) {
+            let bytes = value.to_be_bytes();
+            if cb {
+                let mut backing = BusBacking {
+                    flash: &self.flash,
+                    ram: &mut self.ram,
+                };
+                self.ocache.write_copyback(paddr, &bytes, &mut backing);
+                return Ok(());
+            }
+            self.ocache.write_through_update(paddr, &bytes);
+        }
         self.add_p2_wait_states(vaddr, false);
         self.write16_phys(paddr, value);
         Ok(())
@@ -503,7 +786,19 @@ impl Bus {
                 is_write: true,
             });
         }
-        let paddr = self.translate(vaddr, true)?;
+        let (paddr, cacheable, cb) = self.translate_with_attrs(vaddr, true)?;
+        if cacheable && (self.ccr & 1) != 0 && (0x0800_0000..0x0810_0000).contains(&paddr) {
+            let bytes = value.to_be_bytes();
+            if cb {
+                let mut backing = BusBacking {
+                    flash: &self.flash,
+                    ram: &mut self.ram,
+                };
+                self.ocache.write_copyback(paddr, &bytes, &mut backing);
+                return Ok(());
+            }
+            self.ocache.write_through_update(paddr, &bytes);
+        }
         self.add_p2_wait_states(vaddr, true);
         self.write32_phys(paddr, value);
         Ok(())
@@ -683,9 +978,38 @@ impl Bus {
                 | (if e.shared { 1 << 1 } else { 0 })
                 | (if e.wt { 1 } else { 0 });
         }
-        // Memory-mapped ITLB (0xF200/0xF300) and Operand Cache (0xF400/0xF500) arrays
-        if (0xF200_0000..0xF600_0000).contains(&addr) {
-            return 0;
+        // Memory-mapped I-Cache arrays (0xF000 addr, 0xF100 data)
+        if (0xF000_0000..0xF100_0000).contains(&addr) {
+            return self.icache.read_addr_array(addr);
+        }
+        if (0xF100_0000..0xF200_0000).contains(&addr) {
+            return self.icache.read_data_array(addr);
+        }
+        // Memory-mapped ITLB arrays (0xF200_0000 addr array, 0xF300_0000 data array)
+        if (0xF200_0000..0xF300_0000).contains(&addr) {
+            let idx = ((addr >> 8) & 0x03) as usize;
+            let e = &self.itlb[idx];
+            return (e.vpn & 0xFFFF_FC00)
+                | (if e.valid { 1 << 8 } else { 0 })
+                | (e.asid as u32);
+        }
+        if (0xF300_0000..0xF400_0000).contains(&addr) {
+            let idx = ((addr >> 8) & 0x03) as usize;
+            let e = &self.itlb[idx];
+            return (e.ppn & 0x1FFF_FC00)
+                | (if e.valid { 1 << 8 } else { 0 })
+                | (((e.size as u32 >> 1) & 1) << 7)
+                | (((e.pr as u32) & 3) << 5)
+                | (((e.size as u32) & 1) << 4)
+                | (if e.c { 1 << 3 } else { 0 })
+                | (if e.shared { 1 << 1 } else { 0 });
+        }
+        // Memory-mapped Operand Cache arrays (0xF400 addr, 0xF500 data)
+        if (0xF400_0000..0xF500_0000).contains(&addr) {
+            return self.ocache.read_addr_array(addr);
+        }
+        if (0xF500_0000..0xF600_0000).contains(&addr) {
+            return self.ocache.read_data_array(addr);
         }
         if (0xFE00_8000..0xFE00_8100).contains(&addr)
             || (0xFEC1_0000..0xFEC1_0100).contains(&addr)
@@ -839,8 +1163,56 @@ impl Bus {
             self.mmio_fallback.insert(addr, value);
             return;
         }
-        // Memory-mapped ITLB / Operand Cache arrays (cache purge/invalidation)
-        if (0xF200_0000..0xF600_0000).contains(&addr) {
+        // Memory-mapped I-Cache arrays (0xF000 addr, 0xF100 data)
+        if (0xF000_0000..0xF100_0000).contains(&addr) {
+            self.icache.write_addr_array(addr, value, |_, _| {});
+            return;
+        }
+        if (0xF100_0000..0xF200_0000).contains(&addr) {
+            self.icache.write_data_array(addr, value);
+            return;
+        }
+        // Memory-mapped ITLB arrays (0xF200_0000 addr array, 0xF300_0000 data array)
+        if (0xF200_0000..0xF300_0000).contains(&addr) {
+            let associative = (addr & 0x80) != 0;
+            let vpn = value & 0xFFFF_FC00;
+            let asid = (value & 0xFF) as u8;
+            let valid = (value & (1 << 8)) != 0;
+            if associative {
+                let single_vm = (self.mmucr & (1 << 8)) != 0;
+                for e in &mut self.itlb {
+                    if e.matches(vpn, asid, single_vm) {
+                        e.valid = valid;
+                    }
+                }
+            } else {
+                let idx = ((addr >> 8) & 0x03) as usize;
+                self.itlb[idx].vpn = vpn;
+                self.itlb[idx].asid = asid;
+                self.itlb[idx].valid = valid;
+            }
+            return;
+        }
+        if (0xF300_0000..0xF400_0000).contains(&addr) {
+            let idx = ((addr >> 8) & 0x03) as usize;
+            let sz = ((((value >> 7) & 1) << 1) | ((value >> 4) & 1)) as u8;
+            self.itlb[idx].ppn = value & 0x1FFF_FC00;
+            self.itlb[idx].valid = (value & (1 << 8)) != 0;
+            self.itlb[idx].pr = ((value >> 5) & 3) as u8;
+            self.itlb[idx].c = (value & (1 << 3)) != 0;
+            self.itlb[idx].shared = (value & (1 << 1)) != 0;
+            self.itlb[idx].size = sz;
+            return;
+        }
+        // Memory-mapped Operand Cache arrays (0xF400 addr, 0xF500 data)
+        if (0xF400_0000..0xF500_0000).contains(&addr) {
+            let ram = &mut self.ram;
+            self.ocache
+                .write_addr_array(addr, value, |base, line| Self::flush_cache_line(ram, base, line));
+            return;
+        }
+        if (0xF500_0000..0xF600_0000).contains(&addr) {
+            self.ocache.write_data_array(addr, value);
             return;
         }
         // Memory-mapped UTLB arrays (0xF600_0000 addr array, 0xF700_0000 data array)
@@ -923,9 +1295,12 @@ impl Bus {
             0xFF00_0008 => self.ttb = value,
             0xFF00_000C => self.tea = value,
             0xFF00_0010 => {
-                // MMUCR.TI (bit 2): invalidate all UTLB entries
+                // MMUCR.TI (bit 2): invalidate all UTLB and ITLB entries
                 if (value & (1 << 2)) != 0 {
                     for e in &mut self.utlb {
+                        e.valid = false;
+                    }
+                    for e in &mut self.itlb {
                         e.valid = false;
                     }
                 }
@@ -933,6 +1308,12 @@ impl Bus {
             }
             0xFF00_001C => {
                 // CCR: ICI (bit 11) and OCI (bit 3) are write-only cache-invalidate triggers that auto-clear
+                if (value & 0x0008) != 0 {
+                    self.ocache.invalidate_all();
+                }
+                if (value & 0x0800) != 0 {
+                    self.icache.invalidate_all();
+                }
                 self.ccr = value & !0x0808;
             }
             0xFF00_0020 => self.tra = value,
@@ -946,15 +1327,51 @@ impl Bus {
         }
     }
 
+    /// Ticks the SH7305 RWDT (`0xA452_0000`) at 32.768 kHz `RCLK` divided by `RWTCSR.CKS[2:0]`.
+    pub fn tick_wdt(&mut self, cpu_cycles: u32, cpu_hz: u32) {
+        // RWTCSR bit 7 (TME = 0x80) enables counting.
+        if (self.wdt_csr & 0x80) == 0 || cpu_hz == 0 {
+            return;
+        }
+        const RCLK_HZ: u64 = 32_768;
+        const DIVS: [u64; 8] = [1, 64, 128, 256, 512, 1024, 4096, 8192];
+        let div = DIVS[(self.wdt_csr & 7) as usize];
+        self.wdt_acc += (cpu_cycles as u64) * RCLK_HZ;
+        let denom = (cpu_hz as u64) * div;
+        let ticks = self.wdt_acc / denom;
+        self.wdt_acc %= denom;
+        if ticks > 0 {
+            let sum = (self.wdt_cnt as u64) + ticks;
+            if sum >= 256 {
+                // Set IOVF (bit 4) in interval timer mode or WOVF (bit 5) in watchdog mode
+                if (self.wdt_csr & 0x40) != 0 {
+                    self.wdt_csr |= 0x20;
+                } else {
+                    self.wdt_csr |= 0x10;
+                }
+            }
+            self.wdt_cnt = (sum & 0xFF) as u8;
+        }
+    }
+
     // ---- MMIO peripheral dispatch (0xA4xx_xxxx) ----
 
     fn read8_mmio(&mut self, addr: u32) -> u8 {
         match addr {
+            0xA405_0100..=0xA405_01FF => self.gpio.read8(addr),
+            0xA441_0000..=0xA441_002F => {
+                if (self.cpg.mstpcr0 & (1 << 7)) == 0 {
+                    self.scif.read8(addr - 0xA441_0000)
+                } else {
+                    0
+                }
+            }
             0xA449_0000..=0xA449_002F => self.tmu.read8(addr - 0xA449_0000),
             0xA44D_0030..=0xA44D_00EF => self.etmu.read8(addr),
             0xA44B_0000..=0xA44B_001F => self.keysc.read8(addr - 0xA44B_0000),
-            0xA452_0000 => self.wdt_cnt,
-            0xA452_0004 => self.wdt_csr,
+            // Verified live on physical SH7305 silicon: 0xA452_0000..0xA452_0007 (RWDT) always reads 0
+            // across all MSTPCR0/MSTPCR2 states and widths (RAZ/WI on SH7305).
+            0xA452_0000 | 0xA452_0004 => 0,
             0xA413_FEC0..=0xA413_FEDF => self.rtc.read8(addr - 0xA413_FEC0),
             0xA408_0080..=0xA408_00FF | 0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
                 self.intc.read8(addr)
@@ -973,11 +1390,18 @@ impl Bus {
 
     fn read16_mmio(&mut self, addr: u32) -> u16 {
         match addr {
+            0xA405_0100..=0xA405_01FF => self.gpio.read16(addr),
+            0xA441_0000..=0xA441_002F => {
+                if (self.cpg.mstpcr0 & (1 << 7)) == 0 {
+                    self.scif.read16(addr - 0xA441_0000)
+                } else {
+                    0
+                }
+            }
             0xA449_0000..=0xA449_002F => self.tmu.read16(addr - 0xA449_0000),
             0xA44A_0000..=0xA44A_007F => self.cmt.read16(addr),
             0xA44B_0000..=0xA44B_001F => self.keysc.read16(addr - 0xA44B_0000),
-            0xA452_0000 => self.wdt_cnt as u16,
-            0xA452_0004 => self.wdt_csr as u16,
+            0xA452_0000 | 0xA452_0004 => 0,
             0xA461_0080..=0xA461_009F => self.read16_adc(addr),
             0xA413_FEC0..=0xA413_FEDF => self.rtc.read16(addr - 0xA413_FEC0),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.read16(addr),
@@ -1208,6 +1632,12 @@ impl Bus {
 
     fn write8_mmio(&mut self, addr: u32, value: u8) {
         match addr {
+            0xA405_0100..=0xA405_01FF => self.gpio.write8(addr, value),
+            0xA441_0000..=0xA441_002F => {
+                if (self.cpg.mstpcr0 & (1 << 7)) == 0 {
+                    self.scif.write8(addr - 0xA441_0000, value);
+                }
+            }
             0xA449_0000..=0xA449_002F => self.tmu.write8(addr - 0xA449_0000, value),
             0xA44D_0030..=0xA44D_00EF => {
                 self.etmu.write8(addr, value);
@@ -1239,6 +1669,12 @@ impl Bus {
 
     fn write16_mmio(&mut self, addr: u32, value: u16) {
         match addr {
+            0xA405_0100..=0xA405_01FF => self.gpio.write16(addr, value),
+            0xA441_0000..=0xA441_002F => {
+                if (self.cpg.mstpcr0 & (1 << 7)) == 0 {
+                    self.scif.write16(addr - 0xA441_0000, value);
+                }
+            }
             0xA449_0000..=0xA449_002F => {
                 self.tmu.write16(addr - 0xA449_0000, value);
                 self.sync_tmu_irqs();

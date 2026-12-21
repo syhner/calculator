@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::Machine;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 struct Writer(Vec<u8>);
 
@@ -113,6 +113,15 @@ impl Machine {
         w.u32(self.cpu.sr);
         w.u32(self.cpu.mach);
         w.u32(self.cpu.macl);
+        w.u64(self.cpu.dsp.a0 as u64);
+        w.u64(self.cpu.dsp.a1 as u64);
+        w.u32(self.cpu.dsp.x0);
+        w.u32(self.cpu.dsp.x1);
+        w.u32(self.cpu.dsp.y0);
+        w.u32(self.cpu.dsp.y1);
+        w.u32(self.cpu.dsp.m0);
+        w.u32(self.cpu.dsp.m1);
+        w.u32(self.cpu.dsp.dsr);
         w.bool(self.cpu.sleeping);
         w.bool(self.cpu.halted);
         w.u64(self.cpu.cycles);
@@ -129,8 +138,17 @@ impl Machine {
         }
         w.u32(self.cpu.branch_pc);
 
-        // Volatile memories
-        w.bytes(&self.bus.ram);
+        // Volatile memories (flush dirty O-Cache copy-back lines into RAM view so savestate is 100% coherent)
+        let mut ram_snapshot = self.bus.ram.clone();
+        self.bus.ocache.writeback_all(|line_paddr, line| {
+            if (0x0800_0000..0x0810_0000).contains(&line_paddr) {
+                let off = ((line_paddr - 0x0800_0000) as usize) % ram_snapshot.len();
+                if off + line.len() <= ram_snapshot.len() {
+                    ram_snapshot[off..off + line.len()].copy_from_slice(line);
+                }
+            }
+        });
+        w.bytes(&ram_snapshot);
         w.bytes(&self.bus.xram);
         w.bytes(&self.bus.yram);
         w.bytes(&self.bus.ilram);
@@ -164,6 +182,35 @@ impl Machine {
             w.u8(e.pr);
             w.bool(e.c);
             w.bool(e.wt);
+        }
+        for e in &self.bus.itlb {
+            w.u32(e.vpn);
+            w.u8(e.asid);
+            w.bool(e.valid);
+            w.bool(e.shared);
+            w.u32(e.ppn);
+            w.u8(e.size);
+            w.bool(e.dirty);
+            w.u8(e.pr);
+            w.bool(e.c);
+            w.bool(e.wt);
+        }
+
+        // GPIO/PFC
+        w.u32(self.bus.gpio.ctrl16.len() as u32);
+        for (&k, &v) in &self.bus.gpio.ctrl16 {
+            w.u32(k);
+            w.u16(v);
+        }
+        w.u32(self.bus.gpio.out8.len() as u32);
+        for (&k, &v) in &self.bus.gpio.out8 {
+            w.u32(k);
+            w.u8(v);
+        }
+        w.u32(self.bus.gpio.ext_in8.len() as u32);
+        for (&k, &v) in &self.bus.gpio.ext_in8 {
+            w.u32(k);
+            w.u8(v);
         }
 
         // MMIO fallback map
@@ -278,6 +325,24 @@ impl Machine {
         }
         w.u8(self.bus.wdt_cnt);
         w.u8(self.bus.wdt_csr);
+        w.u64(self.bus.wdt_acc);
+
+        // SCIF0
+        w.u16(self.bus.scif.scsmr);
+        w.u8(self.bus.scif.scbrr);
+        w.u16(self.bus.scif.scscr);
+        w.u16(self.bus.scif.scfsr);
+        w.u16(self.bus.scif.scfcr);
+        w.u16(self.bus.scif.scsptr);
+        w.u16(self.bus.scif.sclsr);
+        w.u8(self.bus.scif.tx_fifo.len() as u8);
+        for &b in &self.bus.scif.tx_fifo {
+            w.u8(b);
+        }
+        w.u8(self.bus.scif.rx_fifo.len() as u8);
+        for &b in &self.bus.scif.rx_fifo {
+            w.u8(b);
+        }
 
         w.0
     }
@@ -318,6 +383,15 @@ impl Machine {
         next.cpu.sr = r.u32()?;
         next.cpu.mach = r.u32()?;
         next.cpu.macl = r.u32()?;
+        next.cpu.dsp.a0 = r.u64()? as i64;
+        next.cpu.dsp.a1 = r.u64()? as i64;
+        next.cpu.dsp.x0 = r.u32()?;
+        next.cpu.dsp.x1 = r.u32()?;
+        next.cpu.dsp.y0 = r.u32()?;
+        next.cpu.dsp.y1 = r.u32()?;
+        next.cpu.dsp.m0 = r.u32()?;
+        next.cpu.dsp.m1 = r.u32()?;
+        next.cpu.dsp.dsr = r.u32()?;
         next.cpu.sleeping = r.bool()?;
         next.cpu.halted = r.bool()?;
         next.cpu.cycles = r.u64()?;
@@ -369,6 +443,53 @@ impl Machine {
             e.c = r.bool()?;
             e.wt = r.bool()?;
         }
+        for e in &mut next.bus.itlb {
+            e.vpn = r.u32()?;
+            e.asid = r.u8()?;
+            e.valid = r.bool()?;
+            e.shared = r.bool()?;
+            e.ppn = r.u32()?;
+            e.size = r.u8()?;
+            e.dirty = r.bool()?;
+            e.pr = r.u8()?;
+            e.c = r.bool()?;
+            e.wt = r.bool()?;
+        }
+
+        // GPIO/PFC
+        let ctrl_len = r.u32()? as usize;
+        if ctrl_len > 1024 {
+            return Err("invalid gpio ctrl length");
+        }
+        let mut g_ctrl = BTreeMap::new();
+        for _ in 0..ctrl_len {
+            let k = r.u32()?;
+            let v = r.u16()?;
+            g_ctrl.insert(k, v);
+        }
+        next.bus.gpio.ctrl16 = g_ctrl;
+        let out_len = r.u32()? as usize;
+        if out_len > 1024 {
+            return Err("invalid gpio out length");
+        }
+        let mut g_out = BTreeMap::new();
+        for _ in 0..out_len {
+            let k = r.u32()?;
+            let v = r.u8()?;
+            g_out.insert(k, v);
+        }
+        next.bus.gpio.out8 = g_out;
+        let ext_len = r.u32()? as usize;
+        if ext_len > 1024 {
+            return Err("invalid gpio ext length");
+        }
+        let mut g_ext = BTreeMap::new();
+        for _ in 0..ext_len {
+            let k = r.u32()?;
+            let v = r.u8()?;
+            g_ext.insert(k, v);
+        }
+        next.bus.gpio.ext_in8 = g_ext;
 
         // MMIO fallback
         let mmio_len = r.u32()? as usize;
@@ -518,6 +639,36 @@ impl Machine {
         next.bus.cpg.extra = cpg_extra;
         next.bus.wdt_cnt = r.u8()?;
         next.bus.wdt_csr = r.u8()?;
+        next.bus.wdt_acc = r.u64()?;
+
+        // SCIF0
+        next.bus.scif.scsmr = r.u16()?;
+        next.bus.scif.scbrr = r.u8()?;
+        next.bus.scif.scscr = r.u16()?;
+        next.bus.scif.scfsr = r.u16()?;
+        next.bus.scif.scfcr = r.u16()?;
+        next.bus.scif.scsptr = r.u16()?;
+        next.bus.scif.sclsr = r.u16()?;
+        let tx_len = r.u8()? as usize;
+        if tx_len > 16 {
+            return Err("invalid scif tx fifo length");
+        }
+        next.bus.scif.tx_fifo.clear();
+        for _ in 0..tx_len {
+            next.bus.scif.tx_fifo.push_back(r.u8()?);
+        }
+        let rx_len = r.u8()? as usize;
+        if rx_len > 16 {
+            return Err("invalid scif rx fifo length");
+        }
+        next.bus.scif.rx_fifo.clear();
+        for _ in 0..rx_len {
+            next.bus.scif.rx_fifo.push_back(r.u8()?);
+        }
+
+        // Invalidate caches so restored RAM is coherent
+        next.bus.ocache.invalidate_all();
+        next.bus.icache.invalidate_all();
 
         *self = next;
         Ok(())

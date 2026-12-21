@@ -2,15 +2,19 @@
 
 pub mod bcd;
 pub mod bus;
+pub mod cache;
 pub mod cmt;
 pub mod cpg;
 pub mod cpu;
 pub mod disasm;
+pub mod dsp;
 pub mod etmu;
+pub mod gpio;
 pub mod intc;
 pub mod keysc;
 pub mod lcd;
 pub mod rtc;
+pub mod scif;
 pub mod state;
 pub mod test_rom;
 pub mod tmu;
@@ -160,6 +164,13 @@ impl Machine {
             self.bus.intc.raise(0xBE0); // KEYSC interrupt
         } else {
             self.bus.intc.clear(0xBE0);
+        }
+
+        self.bus.tick_wdt(cpu_cycles, cpu_hz);
+        if self.bus.scif.is_irq_pending() {
+            self.bus.intc.raise(0xC00); // SCIF0 interrupt
+        } else {
+            self.bus.intc.clear(0xC00);
         }
 
         self.cpu.check_interrupt(&mut self.bus);

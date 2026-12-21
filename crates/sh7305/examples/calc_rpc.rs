@@ -206,6 +206,9 @@ impl Asm {
     fn and_reg(&mut self, rm: u16, rn: u16) {
         self.emit(0x2009 | (rn << 8) | (rm << 4));
     }
+    fn and_imm(&mut self, imm: u8) {
+        self.emit(0xC900 | (imm as u16));
+    }
     fn or_reg(&mut self, rm: u16, rn: u16) {
         self.emit(0x200B | (rn << 8) | (rm << 4));
     }
@@ -223,6 +226,9 @@ impl Asm {
     }
     fn cmp_hs(&mut self, rm: u16, rn: u16) {
         self.emit(0x3002 | (rn << 8) | (rm << 4));
+    }
+    fn cmp_ge(&mut self, rm: u16, rn: u16) {
+        self.emit(0x3003 | (rn << 8) | (rm << 4));
     }
     fn dt(&mut self, rn: u16) {
         self.emit(0x4010 | (rn << 8));
@@ -2213,6 +2219,1463 @@ fn run_emu_test(rom_path: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Live Silicon-vs-Emulator Hardware Probe Suites (run via USB EXEC!)
+// ---------------------------------------------------------------------------
+
+/// Runs a probe snippet (which writes `names.len()` u32 words to `out_buf` @ r4)
+/// on both the local `sh7305::Machine` emulator AND the live USB calculator,
+/// then prints a side-by-side comparison table.
+fn run_live_probe(
+    suite_name: &str,
+    flags: u32,
+    code: &[u8],
+    names: &[String],
+    emu_only: bool,
+) -> (Vec<u32>, Option<Vec<u32>>) {
+    let out_len = (names.len() * 4) as u32;
+    assert!(out_len <= MAX_OUT);
+
+    // 1. Run in local emulator (always first as safety dry-run!)
+    let mut m = Machine::new();
+    let code_base: u32 = 0x8802_07C8;
+    let out_base: u32 = 0x8801_EFC0;
+    let scratch_base: u32 = 0x8801_FFC0;
+    let sp_init: u32 = 0x8801_E7B8;
+    let ret_sentinel: u32 = 0x8800_0000;
+
+    for (i, &b) in code.iter().enumerate() {
+        m.bus.write8(code_base + i as u32, b).expect("write emu code");
+    }
+    // Match Casio OS boot-written 0xA44C latches so non-destructive MMIO reads compare cleanly
+    let _ = m.bus.write16(0xA44C_0004, 0xC000);
+    let _ = m.bus.write8(0xA44C_0006, 0x20);
+    let _ = m.bus.write8(0xA44C_0020, 0x04);
+    m.bus.ccr = 0x0000_0105; // match Casio OS live CCR (OCE=1, CB=1, ICE=1)
+    let _ = m.bus.write32(0xA415_0030, 0x000A_3086); // match Casio OS live MSTPCR0
+    let _ = m.bus.write32(0xA415_0038, 0xF7EF_FF8F); // match Casio OS live MSTPCR2
+    let entry = if (flags & EXEC_FLAG_UNCACHED) != 0 {
+        code_base | 0x2000_0000
+    } else {
+        code_base
+    };
+    m.cpu.pc = entry;
+    m.cpu.pr = ret_sentinel;
+    m.cpu.r[4] = out_base;
+    m.cpu.r[5] = out_len;
+    m.cpu.r[6] = scratch_base;
+    m.cpu.r[7] = entry;
+    m.cpu.r[15] = sp_init;
+    m.cpu.sr = 0x4000_00F0; // privileged, IMASK=15, BL=0
+
+    let mut emu_fault: Option<u32> = None;
+    for _ in 0..5_000_000u64 {
+        if m.cpu.pc == ret_sentinel {
+            break;
+        }
+        if m.cpu.last_illegal.is_some() {
+            emu_fault = Some(0x180);
+            break;
+        }
+        m.step_instruction();
+    }
+
+    let mut emu_vals = vec![0u32; names.len()];
+    for (i, slot) in emu_vals.iter_mut().enumerate() {
+        *slot = m.bus.read32(out_base + (i as u32) * 4).unwrap_or(0);
+    }
+
+    if emu_only {
+        println!("=== Probe '{suite_name}' (EMU ONLY, fault={emu_fault:X?}) ===");
+        for (i, name) in names.iter().enumerate() {
+            println!("  [{i:02}] {name:<32} EMU=0x{:08X} ({})", emu_vals[i], emu_vals[i]);
+        }
+        return (emu_vals, None);
+    }
+
+    // 2. Run on live physical calculator over USB!
+    let mut c = UsbRpcClient::open().unwrap_or_else(|e| {
+        eprintln!("USB Error: {e}");
+        process::exit(1);
+    });
+    let resp = c.exec(flags, out_len, code).unwrap_or_else(|e| {
+        eprintln!("USB EXEC Error: {e}");
+        process::exit(1);
+    });
+    if resp.status == STATUS_EXEC_EXCEPTION {
+        let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
+        let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
+        let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
+        let ssr = u32::from_be_bytes(resp.payload[12..16].try_into().unwrap());
+        let tra = u32::from_be_bytes(resp.payload[16..20].try_into().unwrap());
+        println!(
+            "=== Probe '{suite_name}' CAUGHT SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X} SSR=0x{ssr:08X} TRA=0x{tra:X} (emu_fault={emu_fault:X?}) ==="
+        );
+        return (emu_vals, None);
+    }
+    assert_eq!(resp.status, STATUS_OK, "unexpected RPC status {}", resp.status);
+
+    let mut real_vals = vec![0u32; names.len()];
+    for (i, chunk) in resp.payload.as_chunks::<4>().0.iter().enumerate() {
+        if i < real_vals.len() {
+            real_vals[i] = u32::from_be_bytes(*chunk);
+        }
+    }
+
+    println!("=== Live Silicon vs Emulator: '{suite_name}' ({} fields) ===", names.len());
+    let mut matched = 0usize;
+    let mut differed = 0usize;
+    for (i, name) in names.iter().enumerate() {
+        let r = real_vals[i];
+        let e = emu_vals[i];
+        if r == e {
+            matched += 1;
+            println!("  OK   [{i:02}] {name:<32} 0x{r:08X}");
+        } else {
+            differed += 1;
+            println!("  DIFF [{i:02}] {name:<32} REAL=0x{r:08X} ({r:>10})  EMU=0x{e:08X} ({e:>10})");
+        }
+    }
+    println!("Summary: {matched} matched, {differed} differed\n");
+    (emu_vals, Some(real_vals))
+}
+
+fn emit_probe_rec(a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16) {
+    let idx = names.len();
+    names.push(name.to_string());
+    if idx < 16 {
+        a.mov_l_store_disp(reg, 4, idx as u16);
+    } else {
+        a.mov_l_lit(3, (idx * 4) as u32);
+        a.add_reg(4, 3);
+        a.mov_l_store(reg, 3);
+    }
+}
+
+/// Emits a wait for `ticks` of RTC R64CNT (128 Hz; each tick = 7.8125 ms).
+/// Clobbers r0, r1, r2, r3.
+fn emit_wait_r64_probe(a: &mut Asm, ticks: u8) {
+    let l_edge = a.uid("r64_edge");
+    let l_wait = a.uid("r64_wait");
+    a.mov_l_lit(1, 0xA413_FEC0); // R64CNT
+    a.mov_b_load(1, 2);
+    a.extu_b(2, 2);
+    // Wait for first edge so we start on a clean 1/128s boundary
+    a.label(&l_edge);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    a.cmp_eq(2, 0);
+    a.bt(&l_edge);
+    a.mov_reg(0, 2); // start tick
+    a.mov_imm(3, ticks as i8);
+    a.label(&l_wait);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    a.sub_reg(2, 0);
+    a.mov_l_lit(1, 0x7F);
+    a.and_reg(1, 0);
+    a.mov_l_lit(1, 0xA413_FEC0);
+    a.cmp_hs(3, 0); // T=1 if elapsed >= ticks
+    a.bf(&l_wait);
+}
+
+fn build_probe_cmt_gpio_wdt_scif() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+
+    // --- 1. CMT5 one-shot (CMM=0) vs free-running (CMM=1) + CMCSR read32/mask ---
+    // Save CMSTR, CMCSR5, CMCNT5, CMCOR5
+    a.mov_l_lit(8, 0xA44A_0000); // CMSTR
+    a.mov_l_lit(9, 0xA44A_0060); // CMT5 base
+    a.mov_w_load(8, 10);
+    a.extu_w(10, 10);
+    a.mov_l_push(10, 15);
+    a.mov_w_load(9, 10);
+    a.extu_w(10, 10);
+    a.mov_l_push(10, 15);
+    a.mov_l_load_disp(9, 1, 10);
+    a.mov_l_push(10, 15);
+    a.mov_l_load_disp(9, 2, 10);
+    a.mov_l_push(10, 15);
+
+    // Stop CMT5, test CMCSR writable mask (write 0x3FFF, read16 & read32)
+    a.mov_imm(0, 0);
+    a.mov_w_store(0, 8);
+    a.mov_l_lit(0, 0x3FFF);
+    a.mov_w_store(0, 9);
+    a.mov_w_load(9, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMCSR_MASK16", 0);
+    a.mov_l_load(9, 0);
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMCSR_READ32", 0);
+
+    // Test CMM=0 (one-shot): CKS=5 (460.8 kHz), CMCOR=100, CMCNT=0, run 2 R64 ticks (~7200 ticks!)
+    a.mov_imm(0, 0x05);
+    a.mov_w_store(0, 9);
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 9, 1); // CMCNT = 0
+    a.mov_imm(0, 100);
+    a.mov_l_store_disp(0, 9, 2); // CMCOR = 100
+    a.mov_imm(0, 0x20);
+    a.mov_w_store(0, 8); // Start CMT5
+    emit_wait_r64_probe(&mut a, 2);
+    a.mov_w_load(8, 10);
+    a.extu_w(10, 10); // CMSTR while still enabled
+    a.mov_imm(0, 0);
+    a.mov_w_store(0, 8); // Stop CMT5
+    a.mov_w_load(9, 11);
+    a.extu_w(11, 11); // CMCSR
+    a.mov_l_load_disp(9, 1, 0); // CMCNT
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMM0_CMSTR", 10);
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMM0_CMCSR", 11);
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMM0_CMCNT", 0);
+    a.maybe_flush_lits();
+
+    // Test CMM=1 (free-running): CMCSR=0x0105, CMCOR=100, CMCNT=0, run 2 R64 ticks
+    a.mov_l_lit(0, 0x0105);
+    a.mov_w_store(0, 9);
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 9, 1);
+    a.mov_imm(0, 100);
+    a.mov_l_store_disp(0, 9, 2);
+    a.mov_imm(0, 0x20);
+    a.mov_w_store(0, 8);
+    emit_wait_r64_probe(&mut a, 2);
+    a.mov_imm(0, 0);
+    a.mov_w_store(0, 8);
+    a.mov_w_load(9, 11);
+    a.extu_w(11, 11);
+    a.mov_l_load_disp(9, 1, 0);
+    // Check whether CMCNT is non-zero (keeps counting!) and CMF=1
+    a.mov_imm(1, 0);
+    a.tst_reg(0, 0);
+    a.bt("cmm1_zero");
+    a.mov_imm(1, 1);
+    a.label("cmm1_zero");
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMM1_CMCSR", 11);
+    emit_probe_rec(&mut a, &mut names, "CMT5_CMM1_CMCNT_NONZERO", 1);
+
+    // Restore CMT5
+    a.mov_l_load_postinc(15, 0);
+    a.mov_l_store_disp(0, 9, 2);
+    a.mov_l_load_postinc(15, 0);
+    a.mov_l_store_disp(0, 9, 1);
+    a.mov_l_load_postinc(15, 0);
+    a.mov_w_store(0, 9);
+    a.mov_l_load_postinc(15, 0);
+    a.mov_w_store(0, 8);
+    a.maybe_flush_lits();
+
+    // --- 2. GPIO input-pin behavior: 0xA405_01C3 and Port P (0xA405_013A) ---
+    a.mov_l_lit(8, 0xA405_01C3);
+    a.mov_b_load(8, 10);
+    a.extu_b(10, 10);
+    a.mov_imm(0, 0);
+    a.mov_b_store(0, 8);
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    a.mov_b_store(10, 8);
+    emit_probe_rec(&mut a, &mut names, "GPIO_01C3_AFTER_W0", 0);
+
+    a.mov_l_lit(8, 0xA405_013A); // Port P
+    a.mov_b_load(8, 10);
+    a.extu_b(10, 10);
+    a.mov_imm(0, 0);
+    a.mov_b_store(0, 8);
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    a.mov_b_store(10, 8);
+    emit_probe_rec(&mut a, &mut names, "GPIO_PORTP_AFTER_W0", 0);
+
+    // --- 3. WDT (0xA452_0000 / 0xA452_0004) safe counting test ---
+    // CKS=7 (slowest), TME=1 (bit 7 = 0x80) -> RWTCSR write 0xA587, RWTCNT write 0x5A00
+    a.mov_l_lit(8, 0xA452_0000);
+    a.mov_l_lit(9, 0xA452_0004);
+    a.mov_b_load(9, 10);
+    a.extu_b(10, 10); // initial RWTCSR
+    emit_probe_rec(&mut a, &mut names, "WDT_CSR_INIT", 10);
+    a.mov_l_lit(0, 0xA500);
+    a.mov_w_store(0, 9); // stop WDT
+    a.mov_l_lit(0, 0x5A00);
+    a.mov_w_store(0, 8); // RWTCNT = 0
+    a.mov_l_lit(0, 0xA587); // TME=1, CKS=7
+    a.mov_w_store(0, 9);
+    emit_wait_r64_probe(&mut a, 2); // ~15.6 ms
+    a.mov_l_lit(0, 0xA507); // TME=0 (stop immediately!)
+    a.mov_w_store(0, 9);
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_CNT_CKS7_15MS", 0);
+    a.mov_b_load(9, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_CSR_AFTER_STOP", 0);
+    // Clean up WDT back to 0
+    a.mov_l_lit(0, 0xA500);
+    a.mov_w_store(0, 9);
+    a.mov_l_lit(0, 0x5A00);
+    a.mov_w_store(0, 8);
+    a.maybe_flush_lits();
+
+    // --- 4. SCIF0 (0xA441_0000..0x24) register snapshot ---
+    for &(label, addr) in &[
+        ("SCIF0_SCSMR", 0xA441_0000u32),
+        ("SCIF0_SCBRR", 0xA441_0004),
+        ("SCIF0_SCSCR", 0xA441_0008),
+        ("SCIF0_SCFSR", 0xA441_0010),
+        ("SCIF0_SCFCR", 0xA441_0018),
+        ("SCIF0_SCFDR", 0xA441_001C),
+        ("SCIF0_SCSPTR", 0xA441_0020),
+        ("SCIF0_SCLSR", 0xA441_0024),
+    ] {
+        a.mov_l_lit(1, addr);
+        a.mov_w_load(1, 0);
+        a.extu_w(0, 0);
+        emit_probe_rec(&mut a, &mut names, label, 0);
+    }
+
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+fn build_probe_dsp_basic() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+
+    // Save SR in r8, set SR.DSP (bit 12 = 0x1000)
+    a.stc_sr(8);
+    a.mov_reg(8, 0);
+    a.mov_l_lit(1, 0x0000_1000);
+    a.or_reg(1, 0);
+    a.ldc_sr(0);
+    a.stc_sr(0);
+    a.and_reg(1, 0);
+    emit_probe_rec(&mut a, &mut names, "SR_DSP_BIT", 0);
+
+    // 1. Test LDC/STC RS, RE, MOD and LDS/STS DSR, A0, X0, X1, Y0, Y1
+    // LDC r0, RS (0x405E) / STC RS, r0 (0x0052)
+    a.mov_l_lit(0, 0x1234_5678);
+    a.emit(0x405E); // ldc r0, rs
+    a.mov_imm(0, 0);
+    a.emit(0x0052); // stc rs, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_RS_RW", 0);
+
+    a.mov_l_lit(0, 0x9ABC_DEF0);
+    a.emit(0x406E); // ldc r0, re
+    a.mov_imm(0, 0);
+    a.emit(0x0062); // stc re, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_RE_RW", 0);
+
+    a.mov_l_lit(0, 0xDEAD_BEEF);
+    a.emit(0x407E); // ldc r0, mod
+    a.mov_imm(0, 0);
+    a.emit(0x0072); // stc mod, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_MOD_RW", 0);
+
+    a.mov_l_lit(0, 0x1122_3344);
+    a.emit(0x407A); // lds r0, a0
+    a.mov_imm(0, 0);
+    a.emit(0x007A); // sts a0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_A0_RW", 0);
+
+    a.mov_l_lit(0, 0x0010_0000);
+    a.emit(0x408A); // lds r0, x0
+    a.mov_imm(0, 0);
+    a.emit(0x008A); // sts x0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_X0_RW", 0);
+
+    a.mov_l_lit(0, 0x0025_0000);
+    a.emit(0x40AA); // lds r0, y0
+    a.mov_imm(0, 0);
+    a.emit(0x00AA); // sts y0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_Y0_RW", 0);
+
+    // 2. Test 32-bit DSP PADD X0, Y0, A0:
+    // Word1 = 0xF800 (NOPX NOPY), Word2 = 0xA005 (PADD X0, Y0, A0)? Wait:
+    // SH4AL-DSP PADD Sx, Sy, Dz encoding:
+    //   1011_00_00_xx_yy_00_zz -> 0xB000 | (sx<<6) | (sy<<4) | dz (sx=0:X0, sy=0:Y0, dz=5:A0 -> 0xB005!)
+    a.emit(0xF800);
+    a.emit(0xB005); // PADD X0, Y0, A0 (0x0010_0000 + 0x0025_0000 = 0x0035_0000)
+    a.emit(0x007A); // sts a0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_PADD_X0_Y0_A0", 0);
+    a.emit(0x006A); // sts dsr, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_DSR_AFTER_PADD", 0);
+
+    // 3. Test SETRC #5 (0x8205) + LDRS + LDRE zero-overhead repeat loop!
+    // Loop body: add #7, r1 (1 instruction! Or 2 instructions: add #7, r1; add #1, r2)
+    // Wait: on SH4AL-DSP, LDRS/LDRE offsets:
+    //   LDRS @(disp*2 + PC): RS = PC + 4 + disp*2  (0x8Cdd)
+    //   LDRE @(disp*2 + PC): RE = PC + 4 + disp*2  (0x8Edd)
+    // For a 2-instruction loop starting at `lp_start` and ending at `lp_end`:
+    //   0: ldre +2  (PC+4+4 = lp_end)
+    //   2: ldrs +0  (PC+4+0 = lp_start)
+    //   4: setrc #5 (0x8205)
+    //   6: add #7, r1  <-- lp_start (offset 6)
+    //   8: add #1, r2  <-- lp_end   (offset 8)
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.emit(0x8E02); // ldre @(4 + 2*2) -> points to `add #1, r2`
+    a.emit(0x8C00); // ldrs @(4 + 0*2) -> points to `add #7, r1`
+    a.emit(0x8205); // setrc #5
+    a.add_imm(1, 7);
+    a.add_imm(2, 1);
+    emit_probe_rec(&mut a, &mut names, "DSP_LOOP_R1_EXPECT35", 1);
+    emit_probe_rec(&mut a, &mut names, "DSP_LOOP_R2_EXPECT5", 2);
+    a.stc_sr(0);
+    a.mov_l_lit(1, 0x0FFF_0000);
+    a.and_reg(1, 0);
+    emit_probe_rec(&mut a, &mut names, "DSP_LOOP_SR_RC_AFTER", 0);
+
+    // Restore original SR
+    a.ldc_sr(8);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+fn build_probe_dsp_explore() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+
+    // Enable SR.DSP (bit 12 = 0x1000)
+    a.stc_sr(8);
+    a.mov_reg(8, 0);
+    a.mov_l_lit(1, 0x0000_1000);
+    a.or_reg(1, 0);
+    a.ldc_sr(0);
+
+    // --- Test A: Zero-overhead repeat loop orderings & lengths ---
+    // A1: ldrs, ldre, setrc #5 with a 4-instruction loop body!
+    //   +0: ldrs +2  (PC+4+4 = +8 = add #7, r1)
+    //   +2: ldre +4  (PC+4+8 = +14 = nop (last insn))
+    //   +4: setrc #5 (0x8205)
+    //   +6: nop      (gap? wait: +6 is BEFORE +8!)
+    // Let's place loop immediately after setrc:
+    //   +0: ldrs +1  (PC+4+2 = +6)
+    //   +2: ldre +3  (PC+4+6 = +12)
+    //   +4: setrc #5
+    //   +6: add #7, r1   (RS)
+    //   +8: add #1, r2
+    //   +10: nop
+    //   +12: nop         (RE)
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.emit(0x8C01); // ldrs +1 -> +6
+    a.emit(0x8E03); // ldre +3 -> +12
+    a.emit(0x8205); // setrc #5
+    a.add_imm(1, 7);
+    a.add_imm(2, 1);
+    a.nop();
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "LOOP4_LDRS_LDRE_SETRC_R1", 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP4_LDRS_LDRE_SETRC_R2", 2);
+    a.stc_sr(0);
+    a.mov_l_lit(3, 0x0FFF_0000);
+    a.and_reg(3, 0);
+    emit_probe_rec(&mut a, &mut names, "LOOP4_SR_RC_AFTER", 0);
+
+    // A2: setrc #5 BEFORE ldrs/ldre (4-insn loop)
+    //   +0: setrc #5
+    //   +2: ldrs +1  (PC+4+2 = +8)
+    //   +4: ldre +3  (PC+4+6 = +14)
+    //   +6: nop
+    //   +8: add #7, r1 (RS)
+    //   +10: add #1, r2
+    //   +12: nop
+    //   +14: nop (RE)
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.emit(0x8205); // setrc #5
+    a.emit(0x8C01); // ldrs +1 -> +8
+    a.emit(0x8E03); // ldre +3 -> +14
+    a.nop();
+    a.add_imm(1, 7);
+    a.add_imm(2, 1);
+    a.nop();
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "LOOP4_SETRC_FIRST_R1", 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP4_SETRC_FIRST_R2", 2);
+
+    // A3: 1-instruction loop (RS == RE, setrc #5 after ldrs/ldre)
+    //   +0: ldrs +1 (+6)
+    //   +2: ldre +0 (+6)
+    //   +4: setrc #5
+    //   +6: add #7, r1
+    a.mov_imm(1, 0);
+    a.emit(0x8C01);
+    a.emit(0x8E00);
+    a.emit(0x8205);
+    a.add_imm(1, 7);
+    emit_probe_rec(&mut a, &mut names, "LOOP1_RS_EQ_RE_R1", 1);
+
+    // A4: 2-instruction loop (RE = RS + 2, setrc #5)
+    //   +0: ldrs +1 (+6)
+    //   +2: ldre +1 (+8)
+    //   +4: setrc #5
+    //   +6: add #7, r1
+    //   +8: add #1, r2
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.emit(0x8C01);
+    a.emit(0x8E01);
+    a.emit(0x8205);
+    a.add_imm(1, 7);
+    a.add_imm(2, 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP2_RE_RS2_R1", 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP2_RE_RS2_R2", 2);
+
+    // A5: 3-instruction loop (RE = RS + 4, setrc #5)
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.emit(0x8C01); // +6
+    a.emit(0x8E02); // +10
+    a.emit(0x8205);
+    a.add_imm(1, 7);
+    a.add_imm(2, 1);
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "LOOP3_RE_RS4_R1", 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP3_RE_RS4_R2", 2);
+
+    // A6: SETRC Rm (0x4m14) with 4-insn loop (r3 = 4)
+    a.mov_imm(1, 0);
+    a.mov_imm(3, 4);
+    a.emit(0x8C01); // +6
+    a.emit(0x8E03); // +12
+    a.emit(0x4314); // setrc r3
+    a.add_imm(1, 10);
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "LOOP4_SETRC_RM_R1", 1);
+    a.maybe_flush_lits();
+
+    // --- Test B: DSP ALU / MAC / MOVS / MOVX / MOVY exact encodings ---
+    // Load X0 = 0x0010_0000, X1 = 0x0003_0000, Y0 = 0x0025_0000, Y1 = 0x0004_0000
+    a.mov_l_lit(0, 0x0010_0000);
+    a.emit(0x408A); // lds r0, x0
+    a.mov_l_lit(0, 0x0003_0000);
+    a.emit(0x409A); // lds r0, x1
+    a.mov_l_lit(0, 0x0025_0000);
+    a.emit(0x40AA); // lds r0, y0
+    a.mov_l_lit(0, 0x0004_0000);
+    a.emit(0x40BA); // lds r0, y1
+    a.mov_imm(0, 0);
+    a.emit(0x406A); // lds r0, dsr (clear DSR)
+
+    // PADD X0, Y0, A0: op2 = 0xB007 (dz=7 -> A0!)
+    a.emit(0xF800);
+    a.emit(0xB007);
+    a.emit(0x007A); // sts a0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_PADD_A0", 0);
+    a.emit(0x006A); // sts dsr, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_DSR_PADD_POS", 0);
+
+    // PSUB X0, Y0, A0: op2 = 0xA007 (0x0010_0000 - 0x0025_0000 = -0x0015_0000 = 0xFFEB_0000)
+    a.emit(0xF800);
+    a.emit(0xA007);
+    a.emit(0x007A); // sts a0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_PSUB_A0_NEG", 0);
+    a.emit(0x006A); // sts dsr, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_DSR_PSUB_NEG", 0);
+
+    // PABS A0, A0? Let's test PCLR A0 (op2 = 0x8D07? Wait: let's check PCLR/PNEG/PABS/PMULS!)
+    // PMULS X0, Y0, M0 (16x16 signed fixed-point multiply: op2 = 0x4000? Let's check!)
+    // SH-DSP 32-bit DSP ALU op2 encodings:
+    //   PMULS Se, Sf, Dg: 01_ee_ff_00_0000_0000? No: 0100_ee_ff_g_000_0000 -> let's test 0x4000 (X0*Y0 -> M0) + PADD M0, X0, A0 (or MOVS.L M0, @r6)!
+    // Wait: MOVS.L Dz, @Rn: 0xF400 | ((rn - 2)<<8) | (dz<<4) | 0x0D! (Single Data Transfer: 1111_01_rn_dddd_1101 -> r6 is scratch_buf!)
+    // Store A0 via MOVS.L A0, @r6 (r6 = scratch_buf, reg field for r6 = 6, dz=7=A0 -> 0xF67D? Let's check!)
+    // Wait: in MOVS: 1111_01_xx_dddd_s_t_ww where xx selects R2..R5 (0=R4,1=R5,2=R2,3=R3)!
+    // Let's put scratch_buf in r2 (xx=2 -> 0xF6..): MOVS.L A0(7), @R2 = 1111_0110_0111_0101 = 0xF675!
+    // Actually let's test MOVS.L A0 -> @r2 and MOVS.L M0 -> @r2 after PMULS!
+    a.mov_l_lit(0, 0x4000_0000); // +0.5 in Q15 (upper 16 bits = 0x4000)
+    a.emit(0x408A); // x0 = 0x4000_0000
+    a.mov_l_lit(0, 0x2000_0000); // +0.25 in Q15 (upper 16 bits = 0x2000)
+    a.emit(0x40AA); // y0 = 0x2000_0000
+    // PMULS X0, Y0, M0: bits 15..14 = 01, bits 13..12 = 00, Se=00(X0), Sf=00(Y0), Dg=0(M0) -> 0x4000!
+    // Wait: in SH4AL-DSP manual, PMULS is 0100_00_ee_ff_00_0000 (ee=00:X0, ff=00:Y0, Dg=0->M0? Or bits 13..10 = 0000?)
+    a.emit(0xF800);
+    a.emit(0x4000); // PMULS X0, Y0, M0 (expected M0 = 2 * 0x4000 * 0x2000 = 0x1000_0000 in fractional mode, or 0x0800_0000 in integer mode!)
+    // Read M0 via PADD M0(sx=10? no, sy=10:M0), X1(0), A0(7) -> PADD X1, M0, A0: op2 = 0xB007 | (1<<6) | (2<<4)?
+    // Wait: let's test sy=00(Y0), sy=01(Y1), sy=10(M0), sy=11(M1) with X0=0!
+    a.mov_imm(0, 0);
+    a.emit(0x408A); // x0 = 0
+    a.emit(0xF800);
+    a.emit(0xB027); // PADD X0, M0?, A0 (bits 5..4 = 2)
+    a.emit(0x007A); // sts a0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_PMULS_M0_VIA_B027", 0);
+
+    // Also try bits 7..6 = 2 (0xB087)
+    a.emit(0xF800);
+    a.emit(0xB087);
+    a.emit(0x007A); // sts a0, r0
+    emit_probe_rec(&mut a, &mut names, "DSP_PMULS_M0_VIA_B087", 0);
+
+    // Restore original SR
+    a.ldc_sr(8);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+fn build_probe_dsp_enc() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+
+    // Enable SR.DSP
+    a.stc_sr(8);
+    a.mov_reg(8, 0);
+    a.mov_l_lit(1, 0x0000_1000);
+    a.or_reg(1, 0);
+    a.ldc_sr(0);
+
+    // 1. Verify which STC code (5, 6, 7) holds MOD, RS, RE after LDRS / LDRE!
+    a.mov_imm(0, 0);
+    a.emit(0x405E);
+    a.emit(0x406E);
+    a.emit(0x407E);
+    a.emit(0x8C00); // ldrs +0
+    a.emit(0x8E05); // ldre +5
+    a.emit(0x0052); // stc m=5, r0
+    emit_probe_rec(&mut a, &mut names, "STC_M5_AFTER_LDRS_LDRE", 0);
+    a.emit(0x0062); // stc m=6, r0
+    emit_probe_rec(&mut a, &mut names, "STC_M6_AFTER_LDRS_LDRE", 0);
+    a.emit(0x0072); // stc m=7, r0
+    emit_probe_rec(&mut a, &mut names, "STC_M7_AFTER_LDRS_LDRE", 0);
+
+    // 2. Check SR.RF (bits 3..2) set by SETRC for 1-, 2-, 3-, 4-insn loops (with RC=1 & safe NOP bodies)
+    // 1-insn: RE == RS -> RE - RS == 0
+    a.emit(0x8C02); // RS -> +8 (nop)
+    a.emit(0x8E01); // RE -> +8 (nop)
+    a.emit(0x8201); // setrc #1
+    a.stc_sr(0);    // +6 (BEFORE loop body!)
+    a.nop();        // +8 (loop body!)
+    a.mov_l_lit(1, 0x0000_000C);
+    a.and_reg(1, 0);
+    emit_probe_rec(&mut a, &mut names, "SR_RF_1INSN", 0);
+    // 2-insn: RE - RS == 2
+    a.emit(0x8C02);
+    a.emit(0x8E02);
+    a.emit(0x8201);
+    a.stc_sr(0);
+    a.nop();
+    a.nop();
+    a.and_reg(1, 0);
+    emit_probe_rec(&mut a, &mut names, "SR_RF_2INSN", 0);
+    // 3-insn: RE - RS == 4
+    a.emit(0x8C02);
+    a.emit(0x8E03);
+    a.emit(0x8201);
+    a.stc_sr(0);
+    a.nop();
+    a.nop();
+    a.nop();
+    a.and_reg(1, 0);
+    emit_probe_rec(&mut a, &mut names, "SR_RF_3INSN", 0);
+    // 4-insn: RE - RS == 6
+    a.emit(0x8C02);
+    a.emit(0x8E04);
+    a.emit(0x8201);
+    a.stc_sr(0);
+    a.nop();
+    a.nop();
+    a.nop();
+    a.nop();
+    a.and_reg(1, 0);
+    emit_probe_rec(&mut a, &mut names, "SR_RF_4INSN", 0);
+    a.maybe_flush_lits();
+
+    // 3. Test 1-insn & 2-insn loop with LDRE pointing to RS - 4 / RS - 2?
+    // Actually in SH-DSP, 1-insn loop has RE == RS (and RF=01), wait: why did LOOP1_RS_EQ_RE only run once earlier?
+    // Because `emit_probe_rec` was 1 insn after `add #7, r1` and `setrc` needs a 1-insn delay before RS!
+    // Let's test 1-insn loop WITH 1 NOP between `setrc #5` and `RS`!
+    //   +0: ldrs +2 (+8)
+    //   +2: ldre +1 (+8)
+    //   +4: setrc #5
+    //   +6: nop
+    //   +8: add #7, r1  (RS == RE)
+    a.mov_imm(1, 0);
+    a.emit(0x8C02);
+    a.emit(0x8E01);
+    a.emit(0x8205);
+    a.nop();
+    a.add_imm(1, 7);
+    emit_probe_rec(&mut a, &mut names, "LOOP1_WITH_GAP_R1", 1);
+
+    // 2-insn loop WITH 1 NOP gap:
+    //   +0: ldrs +2 (+8)
+    //   +2: ldre +2 (+10)
+    //   +4: setrc #5
+    //   +6: nop
+    //   +8: add #7, r1
+    //   +10: add #1, r2
+    a.mov_imm(1, 0);
+    a.mov_imm(2, 0);
+    a.emit(0x8C02);
+    a.emit(0x8E02);
+    a.emit(0x8205);
+    a.nop();
+    a.add_imm(1, 7);
+    a.add_imm(2, 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP2_WITH_GAP_R1", 1);
+    emit_probe_rec(&mut a, &mut names, "LOOP2_WITH_GAP_R2", 2);
+
+    // 4. Test MOVS.L store/load with r2 = scratch_buf (AA=10 -> 0xF6xx)
+    // Low nibble = [mode:2][L:1][store:1]: 0x4=W load @As, 0x5=W store @As, 0x6=L load @As, 0x7=L store @As
+    a.mov_reg(6, 2); // r2 = scratch_buf
+    a.mov_l_lit(0, 0x1122_3344);
+    a.emit(0x407A); // lds r0, a0
+    a.emit(0xF677); // movs.l a0, @r2
+    a.mov_l_load(2, 0);
+    emit_probe_rec(&mut a, &mut names, "MOVS_L_STORE_A0", 0);
+
+    // Load A1(5) from @r2 via MOVS.L @R2, A1 (0xF656), then store A1 via MOVS.L A1, @r2 (0xF657)
+    a.mov_l_lit(0, 0x5566_7788);
+    a.mov_l_store(0, 2);
+    a.emit(0xF656); // movs.l @r2, a1
+    a.mov_imm(0, 0);
+    a.mov_l_store(0, 2);
+    a.emit(0xF657); // movs.l a1, @r2
+    a.mov_l_load(2, 0);
+    emit_probe_rec(&mut a, &mut names, "MOVS_L_LOAD_STORE_A1", 0);
+
+    // Test MOVS.W load X0(8) = 0x1234 -> upper 16 bits = 0x1234_0000
+    a.mov_l_lit(0, 0x1234_5678);
+    a.mov_l_store(0, 2);
+    a.emit(0xF684); // movs.w @r2, x0
+    a.emit(0x008A); // sts x0, r0
+    emit_probe_rec(&mut a, &mut names, "MOVS_W_LOAD_X0", 0);
+
+    // Test PMULS X0(0x4000), Y0(0x2000) -> M0, read M0 via MOVS.L reg 0xC and 0xA
+    a.mov_l_lit(0, 0x4000_0000);
+    a.emit(0x408A);
+    a.mov_l_lit(0, 0x2000_0000);
+    a.emit(0x40AA);
+    a.emit(0xF800);
+    a.emit(0x4000); // PMULS X0, Y0, M0
+    a.emit(0xF6C7); // movs.l reg 0xC, @r2
+    a.mov_l_load(2, 0);
+    emit_probe_rec(&mut a, &mut names, "MOVS_L_REG_C_AFTER_PMULS", 0);
+    a.emit(0xF6A7); // movs.l reg 0xA, @r2
+    a.mov_l_load(2, 0);
+    emit_probe_rec(&mut a, &mut names, "MOVS_L_REG_A_AFTER_PMULS", 0);
+
+    // Test PADD (0xB107), PAND (0x9107), POR (0x9907), PXOR (0x9507), PCLR (0x8D07), PNEG (0xC907?), PABS (0x8907?), PDMSB, PSHA, PSHL
+    a.mov_l_lit(0, 0x0F0F_0000);
+    a.emit(0x408A); // x0
+    a.mov_l_lit(0, 0x00FF_0000);
+    a.emit(0x40AA); // y0
+    a.emit(0xF800);
+    a.emit(0xB107); // PADD X0, Y0, A0
+    a.emit(0x007A);
+    emit_probe_rec(&mut a, &mut names, "DSP_PADD_B107", 0);
+    a.emit(0xF800);
+    a.emit(0x9107); // PAND?
+    a.emit(0x007A);
+    emit_probe_rec(&mut a, &mut names, "DSP_OP_9107", 0);
+    a.emit(0xF800);
+    a.emit(0x9507); // PXOR?
+    a.emit(0x007A);
+    emit_probe_rec(&mut a, &mut names, "DSP_OP_9507", 0);
+    a.emit(0xF800);
+    a.emit(0x9907); // POR?
+    a.emit(0x007A);
+    emit_probe_rec(&mut a, &mut names, "DSP_OP_9907", 0);
+    a.emit(0xF800);
+    a.emit(0x8D07); // PCLR?
+    a.emit(0x007A);
+    emit_probe_rec(&mut a, &mut names, "DSP_OP_8D07", 0);
+
+    // Restore SR
+    a.ldc_sr(8);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Safe P2 O-Cache / I-Cache / CCR / `0xF400` array silicon probe.
+fn build_probe_cache() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    // r8 = P1 32B-aligned scratch line (r6 + 64), r9 = P2 uncached alias (r8 | 0x2000_0000)
+    a.mov_reg(6, 8);
+    a.add_imm(8, 64);
+    a.mov_l_lit(0, 0xFFFF_FFE0);
+    a.and_reg(0, 8);
+    a.mov_l_lit(0, 0x2000_0000);
+    a.mov_reg(8, 9);
+    a.or_reg(0, 9);
+
+    // 1. Initial CCR
+    a.mov_l_lit(1, 0xFF00_001C);
+    a.mov_l_load(1, 0);
+    emit_probe_rec(&mut a, &mut names, "CCR_INITIAL", 0);
+
+    // 2. Copy-back on write-hit + OCBWB
+    a.ocbp(8);
+    a.synco();
+    a.mov_l_lit(0, 0x1122_3344);
+    a.mov_l_store(0, 9); // P2 backing = 0x11223344
+    a.mov_l_load(8, 0);  // P1 read -> fill line
+    emit_probe_rec(&mut a, &mut names, "P1_INIT_READ", 0);
+    a.mov_l_lit(0, 0xAABB_CCDD);
+    a.mov_l_store(0, 8); // P1 write (should stay dirty in O-Cache if copy-back!)
+    a.mov_l_load(9, 0);  // P2 read before flush
+    emit_probe_rec(&mut a, &mut names, "P2_BEFORE_OCBWB", 0);
+    a.mov_l_load(8, 0);  // P1 read after write
+    emit_probe_rec(&mut a, &mut names, "P1_AFTER_WRITE", 0);
+    a.emit(0x08B3);      // ocbwb @r8
+    a.synco();
+    a.mov_l_load(9, 0);  // P2 read after OCBWB
+    emit_probe_rec(&mut a, &mut names, "P2_AFTER_OCBWB", 0);
+    a.maybe_flush_lits();
+
+    // 3. OCBI discards dirty data
+    a.mov_l_lit(0, 0xDEAD_BEEF);
+    a.mov_l_store(0, 8); // P1 write dirty
+    a.mov_l_load(9, 0);  // P2 still 0xAABBCCDD
+    emit_probe_rec(&mut a, &mut names, "P2_BEFORE_OCBI", 0);
+    a.emit(0x0893);      // ocbi @r8
+    a.synco();
+    a.mov_l_load(8, 0);  // P1 reload from backing -> 0xAABBCCDD
+    emit_probe_rec(&mut a, &mut names, "P1_AFTER_OCBI", 0);
+
+    // 4. OCBP writes back + invalidates
+    a.mov_l_lit(0, 0xCAFE_BABE);
+    a.mov_l_store(0, 8);
+    a.ocbp(8);
+    a.synco();
+    a.mov_l_load(9, 0);
+    emit_probe_rec(&mut a, &mut names, "P2_AFTER_OCBP", 0);
+
+    // 5. Inspect 0xF400_xxxx O-Cache address array (dirty -> clean -> purged)
+    // Helper inline: scan 4 ways at 0xF400_0000 | ((r8 & 0x1FE0)) | (way << 13)
+    // matching tag = r8 & 0x1FFF_E000 -> returns (meta & 3) in r0 (or 0 if absent).
+    let emit_scan_oc_vu = |a: &mut Asm| {
+        let l_loop = a.uid("oc_scan");
+        let l_next = a.uid("oc_next");
+        let l_done = a.uid("oc_done");
+        a.mov_l_lit(1, 0x1FE0);
+        a.and_reg(8, 1);
+        a.mov_l_lit(2, 0xF400_0000);
+        a.or_reg(2, 1); // r1 = 0xF400_0000 | (set << 5)
+        a.mov_l_lit(2, 0x1FFF_E000);
+        a.and_reg(8, 2); // r2 = expected tag
+        a.mov_imm(3, 4); // 4 ways
+        a.mov_imm(0, 0); // default result = 0
+        a.label(&l_loop);
+        a.mov_l_load(1, 10); // r10 = addr array entry
+        a.mov_l_lit(11, 0x1FFF_E000);
+        a.and_reg(10, 11);
+        a.cmp_eq(2, 11);
+        a.bf(&l_next);
+        // Check valid bit (bit 0)
+        a.mov_reg(10, 0);
+        a.and_imm(1);
+        a.cmp_eq_imm(0);
+        a.bt(&l_next);
+        // Matched valid way! r0 = meta & 3, r14 = raw meta
+        a.mov_reg(10, 14);
+        a.mov_reg(10, 0);
+        a.and_imm(3);
+        a.bra(&l_done);
+        a.nop();
+        a.label(&l_next);
+        a.mov_l_lit(11, 0x2000);
+        a.add_reg(11, 1);
+        a.dt(3);
+        a.bf(&l_loop);
+        a.mov_imm(0, 0);
+        a.label(&l_done);
+    };
+
+    a.mov_l_lit(0, 0x5566_7788);
+    a.mov_l_store(0, 8); // write dirty into O-Cache
+    a.mov_imm(14, 0);
+    emit_scan_oc_vu(&mut a);
+    emit_probe_rec(&mut a, &mut names, "OC_ARR_VU_DIRTY", 0);
+    emit_probe_rec(&mut a, &mut names, "OC_ARR_RAW_DIRTY", 14);
+    a.emit(0x08B3); // ocbwb @r8
+    a.synco();
+    emit_scan_oc_vu(&mut a);
+    emit_probe_rec(&mut a, &mut names, "OC_ARR_VU_CLEAN", 0);
+    a.ocbp(8);
+    a.synco();
+    emit_scan_oc_vu(&mut a);
+    emit_probe_rec(&mut a, &mut names, "OC_ARR_VU_PURGED", 0);
+    a.maybe_flush_lits();
+
+    // 6. Test Casio bootloader's exact 0xA000_07B8 sequence (CCR |= 0x0808; CCR = 0)
+    // FIRST: mask interrupts (SR.BL=1) and purge ALL dirty lines in O-Cache via 0xF400 scan!
+    a.stc_sr(13); // save original SR in r13
+    a.mov_l_lit(0, 0x1000_00F0); // BL=1, IMASK=15
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+
+    // Flush entire O-Cache (1024 entries @ 0xF400_0000 stride 32)
+    let l_fl_loop = a.uid("fl_loop");
+    let l_fl_next = a.uid("fl_next");
+    a.mov_l_lit(1, 0xF400_0000);
+    a.mov_imm(2, 0); // idx = 0..1024
+    a.mov_l_lit(3, 1024);
+    a.label(&l_fl_loop);
+    a.mov_l_load(1, 0);
+    a.mov_reg(0, 10);
+    a.and_imm(3);
+    a.cmp_eq_imm(3);
+    a.bf(&l_fl_next);
+    // Dirty valid line -> compute P1 addr = (meta & 0x1FFF_E000) | 0x8000_0000 | ((idx & 0xFF) << 5)
+    a.mov_l_lit(11, 0x1FFF_E000);
+    a.and_reg(11, 10);
+    a.mov_l_lit(11, 0x8000_0000);
+    a.or_reg(11, 10);
+    a.extu_b(2, 11);
+    a.shll2(11);
+    a.shll2(11);
+    a.shll(11);
+    a.or_reg(11, 10);
+    a.ocbp(10);
+    a.label(&l_fl_next);
+    a.add_imm(1, 32);
+    a.add_imm(2, 1);
+    a.cmp_hs(3, 2);
+    a.bf(&l_fl_loop);
+    a.synco();
+    a.maybe_flush_lits();
+
+    // Now ZERO OS/RPC lines are dirty in O-Cache! Make ONLY our scratch line r8 dirty:
+    a.mov_l_lit(0, 0x1357_2468);
+    a.mov_l_store(0, 9); // P2 backing = 0x13572468
+    a.mov_l_load(8, 0);  // P1 load into cache
+    a.mov_l_lit(0, 0x2468_ACE0);
+    a.mov_l_store(0, 8); // P1 write dirty = 0x2468ACE0
+    a.mov_l_load(9, 10); // r10 = P2_BEFORE_07B8
+
+    // Execute Casio 0xA000_07B8 exact sequence: CCR |= 0x0808; icbi; CCR = 0; icbi;
+    a.mov_l_lit(1, 0xFF00_001C);
+    a.mov_l_lit(2, 0xA000_0000);
+    a.mov_l_lit(3, 0x0000_0808);
+    a.mov_l_load(1, 0);
+    a.or_reg(3, 0);
+    a.mov_l_store(0, 1); // CCR = 0x090D
+    a.icbi(2);
+    a.mov_imm(0, 0);
+    a.mov_l_store(0, 1); // CCR = 0
+    a.icbi(2);
+
+    // Read P2 and P1 while CCR == 0!
+    a.mov_l_load(9, 11); // r11 = P2_AFTER_07B8
+    a.mov_l_load(8, 12); // r12 = P1_AFTER_07B8_CCR0
+
+    // Restore CCR = 0x0105, icbi, restore SR
+    a.mov_l_lit(0, 0x0000_0105);
+    a.mov_l_store(0, 1);
+    a.icbi(2);
+    a.ldc_sr(13);
+
+    emit_probe_rec(&mut a, &mut names, "P2_BEFORE_07B8", 10);
+    emit_probe_rec(&mut a, &mut names, "P2_AFTER_07B8", 11);
+    emit_probe_rec(&mut a, &mut names, "P1_AFTER_07B8_CCR0", 12);
+    a.maybe_flush_lits();
+
+    // 7. O-Cache READ caching + 0xF400 read-hit entry + P2 aliasing + OCBI refresh
+    a.ocbp(8);
+    a.synco();
+    a.mov_l_lit(0, 0x1111_2222);
+    a.mov_l_store(0, 9); // P2 write 0x11112222
+    a.mov_l_load(8, 0);  // P1 read -> allocates O-Cache line (V=1, U=0)
+    emit_probe_rec(&mut a, &mut names, "OC_READ_ALLOC", 0);
+    a.mov_imm(14, 0);
+    emit_scan_oc_vu(&mut a);
+    emit_probe_rec(&mut a, &mut names, "OC_ARR_VU_READ_HIT", 0);
+    emit_probe_rec(&mut a, &mut names, "OC_ARR_RAW_READ_HIT", 14);
+    a.mov_l_lit(0, 0x3333_4444);
+    a.mov_l_store(0, 9); // P2 overwrite backing RAM behind O-Cache's back!
+    a.mov_l_load(8, 0);  // P1 read -> should return STALE 0x11112222 from O-Cache!
+    emit_probe_rec(&mut a, &mut names, "OC_P1_STALE_HIT", 0);
+    a.emit(0x0893);      // ocbi @r8
+    a.synco();
+    a.mov_l_load(8, 0);  // P1 read -> reloads FRESH 0x33334444 from RAM!
+    emit_probe_rec(&mut a, &mut names, "OC_P1_FRESH_AFTER_OCBI", 0);
+    a.maybe_flush_lits();
+
+    // 8. I-Cache fetch caching + P2 self-modifying overwrite + ICBI refresh
+    // Use r10 = r8 + 64 (P1 32B-aligned), r11 = r9 + 64 (P2 uncached)
+    a.mov_reg(8, 10);
+    a.add_imm(10, 64);
+    a.mov_reg(9, 11);
+    a.add_imm(11, 64);
+    a.ocbp(10);
+    a.icbi(10);
+    a.synco();
+    // Write tiny function via P2: mov #0x11, r0 (0xE011); rts (0x000B); nop (0x0009); nop (0x0009)
+    a.mov_l_lit(0, 0xE011_000B);
+    a.mov_l_store(0, 11);
+    a.mov_l_lit(0, 0x0009_0009);
+    a.mov_l_store_disp(0, 11, 1);
+    a.synco();
+    a.jsr(10); // call via P1 -> fills I-Cache, returns 0x11
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "IC_CALL_INITIAL", 0);
+    // Overwrite via P2: mov #0x22, r0 (0xE022); rts (0x000B) WITHOUT icbi!
+    a.mov_l_lit(0, 0xE022_000B);
+    a.mov_l_store(0, 11);
+    a.synco();
+    a.jsr(10); // call via P1 -> should return STALE 0x11 from I-Cache!
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "IC_CALL_STALE_NO_ICBI", 0);
+    a.icbi(10); // invalidate I-Cache line!
+    a.synco();
+    a.jsr(10); // call via P1 -> should return FRESH 0x22!
+    a.nop();
+    emit_probe_rec(&mut a, &mut names, "IC_CALL_FRESH_AFTER_ICBI", 0);
+
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Probes WDT (`0xA452`), SCIF0 (`0xA441`), GPIO `0xA405_01C3`, mystery MMIO (`0xA44C`, `0xA4CF`),
+/// and LCD T6K11 counter modes (non-destructive).
+fn build_probe_wdt_scif_lcd() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+
+    // Save MSTPCR0 (0xA415_0030) in r12 and discover which MSTPCR0 bits gate WDT and SCIF0!
+    a.mov_l_lit(8, 0xA415_0030);
+    a.mov_l_load(8, 12);
+    emit_probe_rec(&mut a, &mut names, "MSTPCR0_INIT", 12);
+
+    // Scan bits 0..31 of MSTPCR0: for each bit that is 1 in r12, clear it briefly and test WDT & SCIF0
+    a.mov_imm(10, -1); // WDT bit (-1 = none)
+    a.mov_imm(11, -1); // SCIF0 bit (-1 = none)
+    for bit in [1u32, 2, 7, 12, 13, 17, 19] {
+        let l_skip_wdt = a.uid("skip_wdt");
+        let l_skip_scif = a.uid("skip_scif");
+        a.mov_l_lit(0, !(1u32 << bit));
+        a.and_reg(12, 0);
+        a.mov_l_store(0, 8); // clear bit in MSTPCR0
+        a.nop();
+        a.nop();
+        a.nop();
+        a.nop();
+        // Test WDT: write 0x5A42 -> 0xA452_0000, read byte
+        a.mov_l_lit(9, 0xA452_0000);
+        a.mov_l_lit(0, 0x5A42);
+        a.mov_w_store(0, 9);
+        a.mov_b_load(9, 0);
+        a.extu_b(0, 0);
+        a.cmp_eq_imm(0x42);
+        a.bf(&l_skip_wdt);
+        a.mov_imm(10, bit as i8);
+        a.mov_l_lit(0, 0x5A00);
+        a.mov_w_store(0, 9);
+        a.label(&l_skip_wdt);
+        // Test SCIF0: read SCFSR (0xA441_0010) -> non-zero (0x60) when ungated!
+        a.mov_l_lit(9, 0xA441_0010);
+        a.mov_w_load(9, 0);
+        a.extu_w(0, 0);
+        a.tst_reg(0, 0);
+        a.bt(&l_skip_scif);
+        a.mov_imm(11, bit as i8);
+        a.label(&l_skip_scif);
+        // Restore MSTPCR0
+        a.mov_l_store(12, 8);
+        a.maybe_flush_lits();
+    }
+    emit_probe_rec(&mut a, &mut names, "WDT_MSTPCR0_BIT", 10);
+    emit_probe_rec(&mut a, &mut names, "SCIF_MSTPCR0_BIT", 11);
+
+    // Also scan MSTPCR2 (0xA415_0038) bits 0..31 to see if WDT is gated by MSTPCR2 (and check 16-bit reads!)
+    let l_m2_loop = a.uid("m2_lp");
+    let l_m2_next = a.uid("m2_nx");
+    a.mov_l_push(13, 15);
+    a.mov_l_lit(8, 0xA415_0038);
+    a.mov_l_load(8, 13); // r13 = saved MSTPCR2
+    a.mov_imm(1, 0);     // bit index 0..31
+    a.mov_imm(3, -1);    // found MSTPCR2 bit
+    a.label(&l_m2_loop);
+    a.mov_imm(2, 1);
+    a.emit(0x421D); // shld r1, r2 -> (1 << bit)
+    a.tst_reg(2, 13);
+    a.bt(&l_m2_next); // bit already 0 in MSTPCR2 -> skip
+    a.emit(0x6227); // not r2, r2
+    a.mov_reg(13, 0);
+    a.and_reg(2, 0);
+    a.mov_l_store(0, 8); // clear bit in MSTPCR2
+    a.nop();
+    a.nop();
+    a.nop();
+    a.nop();
+    a.mov_l_lit(9, 0xA452_0000);
+    a.mov_l_lit(0, 0x5A42);
+    a.mov_w_store(0, 9);
+    a.mov_w_load(9, 0); // 16-bit read catches BOTH byte 0 and byte 1!
+    a.extu_w(0, 0);
+    a.tst_reg(0, 0);
+    a.bt(&l_m2_next);
+    a.mov_reg(1, 3); // found non-zero WDT read!
+    a.mov_l_lit(0, 0x5A00);
+    a.mov_w_store(0, 9);
+    a.label(&l_m2_next);
+    a.mov_l_store(13, 8); // restore MSTPCR2
+    a.add_imm(1, 1);
+    a.mov_imm(0, 32);
+    a.cmp_eq(1, 0);
+    a.bf(&l_m2_loop);
+    a.mov_l_load_postinc(15, 13);
+    emit_probe_rec(&mut a, &mut names, "WDT_MSTPCR2_BIT", 3);
+    a.mov_l_lit(8, 0xA415_0030); // restore r8 = MSTPCR0 addr!
+    a.maybe_flush_lits();
+
+    // Clear BOTH bits (7 and 19, plus whatever was discovered via clearing bits 1,2,7,12,13,17,19 -> wait: just clear bit 7 & bit 19 & bit 17 if found!)
+    // Actually compute mask = ~((1<<r10) | (1<<r11)) using shld!
+    let l_no_wdt_bit = a.uid("no_wdt_b");
+    let l_no_scif_bit = a.uid("no_scif_b");
+    a.mov_reg(12, 0);
+    a.mov_imm(1, 0);
+    a.cmp_ge(1, 10); // T=1 if r10 >= 0
+    a.bf(&l_no_wdt_bit);
+    a.mov_imm(2, 1);
+    a.emit(0x42AD); // shld r10, r2
+    a.emit(0x6227); // not r2, r2
+    a.and_reg(2, 0);
+    a.label(&l_no_wdt_bit);
+    a.cmp_ge(1, 11); // T=1 if r11 >= 0
+    a.bf(&l_no_scif_bit);
+    a.mov_imm(2, 1);
+    a.emit(0x42BD); // shld r11, r2
+    a.emit(0x6227); // not r2, r2
+    a.and_reg(2, 0);
+    a.label(&l_no_scif_bit);
+    a.mov_l_store(0, 8); // ungate WDT & SCIF0!
+    a.nop();
+    a.nop();
+    a.nop();
+    a.nop();
+    a.maybe_flush_lits();
+
+    // --- 1. WDT (0xA452_0000) ---
+    a.mov_l_lit(8, 0xA452_0000);
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_INIT_CNT_B0", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 4);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_INIT_CSR_B0", 0);
+
+    // Write 0x5A42 -> RWTCNT, read +0 and +1
+    a.mov_l_lit(0, 0x5A42);
+    a.mov_w_store(0, 8);
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_CNT_B0_AFTER_5A42", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 1);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_CNT_B1_AFTER_5A42", 0);
+
+    // Write 0xA507 -> RWTCSR (+4), read +4 and +5
+    a.mov_reg(8, 9);
+    a.add_imm(9, 4);
+    a.mov_l_lit(0, 0xA507);
+    a.mov_w_store(0, 9);
+    a.mov_b_load(9, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_CSR_B0_AFTER_A507", 0);
+    a.mov_reg(9, 1);
+    a.add_imm(1, 1);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_CSR_B1_AFTER_A507", 0);
+
+    // Safe interval-timer tick: RWTCNT=0x5A00, RWTCSR=0xA581 (TME=1, WT/IT=0, CKS=1 => 512Hz), wait 4 R64 ticks (~31.25ms => ~16)
+    a.mov_l_lit(0, 0x5A00);
+    a.mov_w_store(0, 8);
+    a.mov_l_lit(0, 0xA581);
+    a.mov_w_store(0, 9);
+    emit_wait_r64_probe(&mut a, 4);
+    a.mov_l_lit(0, 0xA500);
+    a.mov_w_store(0, 9); // stop WDT
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "WDT_TICK_31MS_CKS1", 0);
+    a.mov_l_lit(0, 0x5A00);
+    a.mov_w_store(0, 8);
+    a.maybe_flush_lits();
+
+    // --- 2. SCIF0 (0xA441_0000) ---
+    a.mov_l_lit(8, 0xA441_0000);
+    // Clear any latched SCFSR flags from prior runs so SCIF_INIT_SCFSR starts cleanly
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x10);
+    a.mov_imm(0, 0);
+    a.mov_w_store(0, 1);
+    a.mov_w_load(8, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_INIT_SCSMR", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x10);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_INIT_SCFSR", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x1C);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_INIT_SCFDR", 0);
+
+    // Configure SCIF0 loopback: SCSCR=0, SCSMR=0, SCBRR=0, SCFCR=7 (reset+loop), SCFCR=1 (loop), SCSCR=0x30 (TE|RE)
+    a.mov_imm(0, 0);
+    a.mov_reg(8, 9);
+    a.add_imm(9, 0x08);
+    a.mov_w_store(0, 9); // SCSCR = 0
+    a.mov_w_store(0, 8); // SCSMR = 0
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x04);
+    a.mov_b_store(0, 1); // SCBRR = 0 (fastest baud)
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x18);
+    a.mov_imm(0, 7);
+    a.mov_w_store(0, 1); // SCFCR = TFRST|RFRST|LOOP
+    a.mov_imm(0, 1);
+    a.mov_w_store(0, 1); // SCFCR = LOOP
+    a.mov_imm(0, 0x30);
+    a.mov_w_store(0, 9); // SCSCR = TE|RE
+
+    // Send 0x5A, 0xA5 into SCFTDR (+0x0C)
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x0C);
+    a.mov_imm(0, 0x5A);
+    a.mov_b_store(0, 1);
+    a.mov_l_lit(0, 0xA5);
+    a.mov_b_store(0, 1);
+
+    // Wait ~15000 cycles (~500us) so physical SCIF serial shifter completes 2 bytes in loopback
+    let l_scif_wait = a.uid("scif_w");
+    a.mov_l_lit(2, 5000);
+    a.label(&l_scif_wait);
+    a.dt(2);
+    a.bf(&l_scif_wait);
+
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x1C);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_LOOP_SCFDR", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x14);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_LOOP_RX0", 0);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_LOOP_RX1", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x1C);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "SCIF_LOOP_SCFDR_AFTER", 0);
+
+    // Restore SCIF0 cleanly (including clearing latched SCFSR flags)
+    a.mov_imm(0, 0);
+    a.mov_w_store(0, 9); // SCSCR = 0
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x10);
+    a.mov_w_store(0, 1); // clear SCFSR RDF/DR
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x18);
+    a.mov_w_store(0, 1); // SCFCR = 0
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x04);
+    a.mov_imm(0, -1);
+    a.mov_b_store(0, 1); // SCBRR = 0xFF
+    a.maybe_flush_lits();
+
+    // --- 3. GPIO 0xA405_01C3 & mystery MMIO blocks (0xA44C, 0xA4CF) ---
+    a.mov_l_lit(8, 0xA405_01C3);
+    a.mov_b_load(8, 10);
+    a.extu_b(10, 10);
+    emit_probe_rec(&mut a, &mut names, "GPIO_01C3_INIT", 10);
+    a.mov_imm(0, 0);
+    a.mov_b_store(0, 8);
+    a.mov_b_load(8, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "GPIO_01C3_AFTER_W0", 0);
+    a.mov_b_store(10, 8); // restore
+
+    a.mov_l_lit(8, 0xA44C_0000);
+    a.mov_w_load(8, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "MMIO_A44C_0000", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x04);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "MMIO_A44C_0004", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x06);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "MMIO_A44C_0006", 0);
+    a.mov_reg(8, 1);
+    a.add_imm(1, 0x20);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    emit_probe_rec(&mut a, &mut names, "MMIO_A44C_0020", 0);
+
+    a.mov_l_lit(8, 0xA4CF_0020);
+    a.mov_w_load(8, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "MMIO_A4CF_0020", 0);
+    a.add_imm(8, 2);
+    a.mov_w_load(8, 0);
+    a.extu_w(0, 0);
+    emit_probe_rec(&mut a, &mut names, "MMIO_A4CF_0022", 0);
+    a.maybe_flush_lits();
+
+    // --- 4. LCD T6K11 counter modes (R1=0x01 inc col, R1=0x00 dec col) on row 63 cols 0..3 ---
+    a.mov_l_lit(8, 0xB400_0000); // LCD select
+    a.mov_l_lit(9, 0xB401_0000); // LCD data
+    // Set R1 = 0x01 (inc col), R4 = 0xBF (row 63), R4 = 0x00 (col 0), select R7 and write 4 bytes
+    a.mov_imm(0, 1);
+    a.mov_b_store(0, 8);
+    a.mov_imm(0, 1);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 4);
+    a.mov_b_store(0, 8);
+    a.mov_l_lit(0, 0xBF);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 0);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 7);
+    a.mov_b_store(0, 8);
+    // Write 0xAA, 0x55, 0xCC, 0x33
+    a.mov_l_lit(0, 0xAA);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 0x55);
+    a.mov_b_store(0, 9);
+    a.mov_l_lit(0, 0xCC);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 0x33);
+    a.mov_b_store(0, 9);
+
+    // Switch to R1 = 0x00 (dec col), set row 63 col 3, read 4 bytes packed into r10!
+    a.mov_imm(0, 1);
+    a.mov_b_store(0, 8);
+    a.mov_imm(0, 0);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 4);
+    a.mov_b_store(0, 8);
+    a.mov_l_lit(0, 0xBF);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 3);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 7);
+    a.mov_b_store(0, 8);
+    a.mov_imm(10, 0);
+    for _ in 0..4 {
+        a.shll8(10);
+        a.mov_b_load(9, 0);
+        a.extu_b(0, 0);
+        a.or_reg(0, 10);
+    }
+    emit_probe_rec(&mut a, &mut names, "LCD_DEC_COL_READ4", 10);
+
+    // Restore R1=0x01 and clear row 63 cols 0..3
+    a.mov_imm(0, 1);
+    a.mov_b_store(0, 8);
+    a.mov_imm(0, 1);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 4);
+    a.mov_b_store(0, 8);
+    a.mov_l_lit(0, 0xBF);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 0);
+    a.mov_b_store(0, 9);
+    a.mov_imm(0, 7);
+    a.mov_b_store(0, 8);
+    a.mov_imm(0, 0);
+    for _ in 0..4 {
+        a.mov_b_store(0, 9);
+    }
+
+    // Restore MSTPCR0 (0xA415_0030) from r12!
+    a.mov_l_lit(8, 0xA415_0030);
+    a.mov_l_store(12, 8);
+
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry point
 // ---------------------------------------------------------------------------
 
@@ -2376,6 +3839,57 @@ fn main() {
             });
             c.quit().expect("QUIT");
             println!("Sent QUIT to @RPC.");
+        }
+        "probe" => {
+            let suite = args.get(2).map(String::as_str).unwrap_or("cmt-gpio");
+            let emu_only = args.iter().any(|a| a == "--emu-only");
+            match suite {
+                "cmt-gpio" => {
+                    let (code, names) = build_probe_cmt_gpio_wdt_scif();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp" => {
+                    let (code, names) = build_probe_dsp_basic();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-explore" => {
+                    let (code, names) = build_probe_dsp_explore();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-enc" => {
+                    let (code, names) = build_probe_dsp_enc();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-disabled" => {
+                    // Test what EXPEVT is raised when executing 0xF800_B005 with SR.DSP = 0!
+                    let mut a = Asm::new();
+                    a.emit(0xF800);
+                    a.emit(0xB005);
+                    a.rts();
+                    a.nop();
+                    let code = a.finish(0);
+                    let names = vec!["DUMMY".to_string()];
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "cache" => {
+                    let (code, names) = build_probe_cache();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "wdt-scif-lcd" => {
+                    let (code, names) = build_probe_wdt_scif_lcd();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                _ => {
+                    eprintln!("Unknown probe suite '{suite}'. Available: cmt-gpio, dsp, dsp-explore, dsp-enc, dsp-disabled, cache, wdt-scif-lcd");
+                    process::exit(1);
+                }
+            }
         }
         other => {
             eprintln!("Unknown command: {other}");

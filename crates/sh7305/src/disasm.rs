@@ -63,6 +63,12 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     0x2 => format!("sts pr, r{n}"),
                     0x3 => format!("stc sgr, r{n}"),
                     0x4 => format!("stc tbr, r{n}"),
+                    0x6 => format!("sts dsr, r{n}"),
+                    0x7 => format!("sts a0, r{n}"),
+                    0x8 => format!("sts x0, r{n}"),
+                    0x9 => format!("sts x1, r{n}"),
+                    0xA => format!("sts y0, r{n}"),
+                    0xB => format!("sts y1, r{n}"),
                     0xF => format!("stc dbr, r{n}"),
                     _ => format!(".word 0x{op:04X}"),
                 },
@@ -130,6 +136,7 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     0x11 => format!("cmp/pz r{n}"),
                     0x12 => format!("sts.l macl, @-r{n}"),
                     0x13 => format!("stc.l gbr, @-r{n}"),
+                    0x14 => format!("setrc r{n}"),
                     0x15 => format!("cmp/pl r{n}"),
                     0x16 => format!("lds.l @r{n}+, macl"),
                     0x17 => format!("ldc.l @r{n}+, gbr"),
@@ -159,7 +166,34 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     0x47 => format!("ldc.l @r{n}+, spc"),
                     0x4A => format!("ldc r{n}, tbr"),
                     0x4E => format!("ldc r{n}, spc"),
+                    0x53 => format!("stc.l mod, @-r{n}"),
+                    0x57 => format!("ldc.l @r{n}+, mod"),
+                    0x5E => format!("ldc r{n}, mod"),
+                    0x62 => format!("sts.l dsr, @-r{n}"),
+                    0x63 => format!("stc.l rs, @-r{n}"),
+                    0x66 => format!("lds.l @r{n}+, dsr"),
+                    0x67 => format!("ldc.l @r{n}+, rs"),
+                    0x6A => format!("lds r{n}, dsr"),
+                    0x6E => format!("ldc r{n}, rs"),
+                    0x72 => format!("sts.l a0, @-r{n}"),
+                    0x73 => format!("stc.l re, @-r{n}"),
+                    0x76 => format!("lds.l @r{n}+, a0"),
+                    0x77 => format!("ldc.l @r{n}+, re"),
+                    0x7A => format!("lds r{n}, a0"),
+                    0x7E => format!("ldc r{n}, re"),
+                    0x82 => format!("sts.l x0, @-r{n}"),
+                    0x86 => format!("lds.l @r{n}+, x0"),
+                    0x8A => format!("lds r{n}, x0"),
+                    0x92 => format!("sts.l x1, @-r{n}"),
+                    0x96 => format!("lds.l @r{n}+, x1"),
+                    0x9A => format!("lds r{n}, x1"),
+                    0xA2 => format!("sts.l y0, @-r{n}"),
+                    0xA6 => format!("lds.l @r{n}+, y0"),
                     0xA9 => format!("movua.l @r{n}, r0"),
+                    0xAA => format!("lds r{n}, y0"),
+                    0xB2 => format!("sts.l y1, @-r{n}"),
+                    0xB6 => format!("lds.l @r{n}+, y1"),
+                    0xBA => format!("lds r{n}, y1"),
                     0xE9 => format!("movua.l @r{n}+, r0"),
                     0xF2 => format!("stc.l dbr, @-r{n}"),
                     0xF6 => format!("ldc.l @r{n}+, dbr"),
@@ -191,6 +225,7 @@ pub fn disassemble(op: u16, pc: u32) -> String {
             0x8 => match n {
                 0x0 => format!("mov.b r0, @({d4},r{m})"),
                 0x1 => format!("mov.w r0, @({},r{m})", d4 * 2),
+                0x2 => format!("setrc #{d8}"),
                 0x4 => format!("mov.b @({d4},r{m}), r0"),
                 0x5 => format!("mov.w @({},r{m}), r0", d4 * 2),
                 0x8 => format!("cmp/eq #{s8}, r0"),
@@ -202,9 +237,17 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     "bf 0x{:08X}",
                     pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
                 ),
+                0xC => format!(
+                    "ldrs 0x{:08X}",
+                    pc.wrapping_add(4).wrapping_add((d8 as u32) * 2)
+                ),
                 0xD => format!(
                     "bt/s 0x{:08X}",
                     pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
+                ),
+                0xE => format!(
+                    "ldre 0x{:08X}",
+                    pc.wrapping_add(4).wrapping_add((d8 as u32) * 2)
                 ),
                 0xF => format!(
                     "bf/s 0x{:08X}",
@@ -251,6 +294,39 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                 format!("mov.l @(0x{target:08X}), r{n}")
             }
             0xE => format!("mov #{s8}, r{n}"),
+            0xF => match (op >> 10) & 3 {
+                0x1 => {
+                    // Single data transfer: MOVS.{W,L}
+                    let as_reg = [4, 5, 2, 3][((op >> 8) & 3) as usize];
+                    let dsp_name = match (op >> 4) & 0xF {
+                        0x4 => "a1g",
+                        0x5 => "a1",
+                        0x6 => "a0g",
+                        0x7 => "a0",
+                        0x8 => "x0",
+                        0x9 => "x1",
+                        0xA => "y0",
+                        0xB => "y1",
+                        0xC => "m0",
+                        0xD => "m1",
+                        _ => "dsp?",
+                    };
+                    let ea = match (op >> 2) & 3 {
+                        0 => format!("@-r{as_reg}"),
+                        1 => format!("@r{as_reg}"),
+                        2 => format!("@r{as_reg}+"),
+                        _ => format!("@r{as_reg}+r8"),
+                    };
+                    let sz = if (op & 2) != 0 { "l" } else { "w" };
+                    if (op & 1) != 0 {
+                        format!("movs.{sz} {dsp_name}, {ea}")
+                    } else {
+                        format!("movs.{sz} {ea}, {dsp_name}")
+                    }
+                }
+                0x0 => format!("movxy 0x{op:04X}"),
+                _ => format!("dsp32 0x{op:04X}"),
+            },
             _ => format!(".word 0x{op:04X}"),
         },
     }
