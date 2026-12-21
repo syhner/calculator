@@ -61,6 +61,7 @@
               pkgs.binaryen
               pkgs.nodejs_22
               pkgs.pkg-config
+              pkgs.libusb1
               cahute
             ];
           };
