@@ -174,6 +174,31 @@ impl Bus {
         Ok(self.translate_with_attrs(vaddr, is_write)?.0)
     }
 
+    /// Non-mutating debug virtual-to-physical translation (`(paddr, cacheable)`).
+    /// Returns `None` if MMU is enabled (`MMUCR.AT = 1`) and `vaddr` is an unmapped P0/P3 page.
+    pub fn peek_translate(&self, vaddr: u32) -> Option<(u32, bool)> {
+        if vaddr >= 0xE000_0000 {
+            return Some((vaddr, false));
+        }
+        if (0x8000_0000..0xA000_0000).contains(&vaddr) {
+            return Some((vaddr & 0x1FFF_FFFF, true));
+        }
+        if (0xA000_0000..0xC000_0000).contains(&vaddr) {
+            return Some((vaddr & 0x1FFF_FFFF, false));
+        }
+        if (self.mmucr & 1) == 0 {
+            return Some((vaddr & 0x1FFF_FFFF, true));
+        }
+        let asid = (self.pteh & 0xFF) as u8;
+        let single_vm = (self.mmucr & (1 << 8)) != 0;
+        for entry in &self.utlb {
+            if entry.matches(vaddr, asid, single_vm) {
+                return Some((entry.translate(vaddr), entry.c));
+            }
+        }
+        None
+    }
+
     /// Updates a 6-bit SH-4A ITLB LRU matrix (`MMUCR[31:26]`) when `way` (0..4) is accessed.
     #[inline]
     pub(super) fn update_itlb_lrui(mut lrui: u32, way: usize) -> u32 {

@@ -118,6 +118,14 @@ impl Cache {
         (0..CACHE_WAYS).find(|&way| (meta[way] & (TAG_MASK | BIT_VALID)) == (tag | BIT_VALID))
     }
 
+    /// Non-mutating debug lookup of a cached byte (reflects dirty copy-back lines without touching LRU).
+    #[inline]
+    pub fn peek_byte(&self, paddr: u32) -> Option<u8> {
+        let (set, tag, off) = Self::split(paddr);
+        let way = self.find_way(set, tag)?;
+        Some(self.sets[set].data[way][off])
+    }
+
     /// Picks an invalid way if available, otherwise selects the LRU victim way.
     fn pick_victim(&self, set: usize) -> usize {
         let s = &self.sets[set];

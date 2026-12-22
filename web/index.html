@@ -43,6 +43,13 @@
               <button id="btn-upload-rom" class="dropdown-item" type="button" role="menuitem">
                 Upload ROM file…
               </button>
+              <div class="dropdown-sep" role="separator"></div>
+              <button id="btn-save-state" class="dropdown-item" type="button" role="menuitem">
+                Save State Now
+              </button>
+              <button id="btn-clear-storage" class="dropdown-item danger" type="button" role="menuitem">
+                Clear Saved Data…
+              </button>
             </div>
             <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
           </div>
@@ -74,38 +81,7 @@
           </div>
         </section>
 
-        <aside class="debugger hidden" id="debugger-panel">
-          <div class="dbg-controls">
-            <button id="dbg-pause" class="btn">Pause</button>
-            <button id="dbg-step1" class="btn">Step 1</button>
-            <button id="dbg-step100" class="btn">Step 100</button>
-            <button id="dbg-save-ram" class="btn">Save State</button>
-            <button id="dbg-clear-storage" class="btn danger">Clear Saved</button>
-          </div>
-
-          <div class="dbg-section">
-            <h3>CPU State</h3>
-            <pre id="dbg-regs" class="mono"></pre>
-          </div>
-
-          <div class="dbg-section">
-            <h3>Disassembly @ PC</h3>
-            <pre id="dbg-disasm" class="mono"></pre>
-          </div>
-
-          <div class="dbg-section">
-            <div class="dbg-row">
-              <h3>Memory</h3>
-              <input id="dbg-mem-addr" type="text" value="88000000" spellcheck="false" />
-            </div>
-            <pre id="dbg-mem" class="mono"></pre>
-          </div>
-
-          <div class="dbg-section">
-            <h3>Unhandled MMIO Log</h3>
-            <pre id="dbg-mmio" class="mono"></pre>
-          </div>
-        </aside>
+        <aside class="debugger hidden" id="debugger-panel" aria-label="SH7305 Debugger"></aside>
       </main>
     </div>
 

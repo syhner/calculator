@@ -57,8 +57,129 @@ impl Emulator {
         self.machine.step_cycles(cycles)
     }
 
+    /// Runs up to `cycles` while honoring active breakpoints, watchpoints, break-on-event
+    /// flags, and trace capture. Returns a non-empty stop reason string if execution paused.
+    pub fn step_cycles_debug(&mut self, cycles: u32) -> String {
+        let (_, reason) = self.machine.run_cycles_debug(cycles);
+        reason.describe()
+    }
+
     pub fn step_instruction(&mut self) -> u32 {
         self.machine.step_instruction()
+    }
+
+    pub fn step_instruction_debug(&mut self) -> String {
+        let (_, reason) = self.machine.step_instruction_debug();
+        reason.describe()
+    }
+
+    pub fn step_over(&mut self, max_cycles: u32) -> String {
+        let (_, reason) = self.machine.step_over(max_cycles);
+        reason.describe()
+    }
+
+    pub fn step_out(&mut self, max_cycles: u32) -> String {
+        let (_, reason) = self.machine.step_out(max_cycles);
+        reason.describe()
+    }
+
+    pub fn run_to(&mut self, addr: u32, max_cycles: u32) -> String {
+        let (_, reason) = self.machine.run_to(addr, max_cycles);
+        reason.describe()
+    }
+
+    pub fn step_frame(&mut self, max_cycles: u32) -> String {
+        let (_, reason) = self.machine.step_frame(max_cycles);
+        reason.describe()
+    }
+
+    pub fn poke_memory(&mut self, addr: u32, value: u8) -> bool {
+        self.machine.bus.poke8(addr, value)
+    }
+
+    pub fn set_register(&mut self, name: &str, value: u32) -> bool {
+        self.machine.set_register(name, value)
+    }
+
+    pub fn toggle_breakpoint(&mut self, addr: u32) -> bool {
+        self.machine.toggle_breakpoint(addr)
+    }
+
+    pub fn add_breakpoint(&mut self, addr: u32) {
+        self.machine.add_breakpoint(addr);
+    }
+
+    pub fn remove_breakpoint(&mut self, addr: u32) {
+        self.machine.remove_breakpoint(addr);
+    }
+
+    pub fn clear_breakpoints(&mut self) {
+        self.machine.clear_breakpoints();
+    }
+
+    pub fn add_watchpoint(&mut self, addr: u32, len: u32, on_read: bool, on_write: bool) {
+        self.machine.add_watchpoint(addr, len, on_read, on_write);
+    }
+
+    pub fn remove_watchpoint(&mut self, index: usize) {
+        self.machine.remove_watchpoint(index);
+    }
+
+    pub fn clear_watchpoints(&mut self) {
+        self.machine.clear_watchpoints();
+    }
+
+    pub fn set_break_flags(
+        &mut self,
+        illegal: bool,
+        exception: bool,
+        interrupt: bool,
+        syscall: bool,
+    ) {
+        self.machine.debug.break_on_illegal = illegal;
+        self.machine.debug.break_on_exception = exception;
+        self.machine.debug.break_on_interrupt = interrupt;
+        self.machine.debug.break_on_syscall = syscall;
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) {
+        self.machine.debug.trace_enabled = enabled;
+    }
+
+    pub fn clear_trace(&mut self) {
+        self.machine.debug.clear_trace();
+    }
+
+    pub fn clear_mmio_log(&mut self) {
+        self.machine.bus.clear_mmio_log();
+    }
+
+    pub fn debug_cpu_json(&self) -> String {
+        self.machine.debug_cpu_json()
+    }
+
+    pub fn debug_disasm_json(&self, center: u32, before: usize, after: usize) -> String {
+        self.machine.debug_disasm_json(center, before, after)
+    }
+
+    pub fn debug_memory_json(&self, addr: u32, len: usize) -> String {
+        self.machine.debug_memory_json(addr, len)
+    }
+
+    pub fn debug_hardware_json(&self) -> String {
+        self.machine.debug_hardware_json()
+    }
+
+    pub fn debug_breaks_json(&self) -> String {
+        self.machine.debug_breaks_json()
+    }
+
+    pub fn debug_trace_json(&self) -> String {
+        self.machine.debug_trace_json()
+    }
+
+    pub fn debug_mmio_json(&self) -> String {
+        self.machine.debug_mmio_json()
     }
 
     pub fn set_key(&mut self, row: u8, col: u8, pressed: bool) {

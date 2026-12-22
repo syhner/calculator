@@ -1,4 +1,379 @@
-//! Lightweight SH-4A instruction disassembler for the debugger UI.
+//! SH-4A & SH4AL-DSP instruction disassembler for the debugger UI.
+
+use crate::bus::Bus;
+
+/// Structured disassembled instruction with raw words, byte length, and annotations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisasmLine {
+    pub addr: u32,
+    pub op1: u16,
+    pub op2: Option<u16>,
+    pub len: u8,
+    pub mapped: bool,
+    pub text: String,
+    pub comment: String,
+    pub has_delay_slot: bool,
+}
+
+/// Returns true if `op` is the first 16-bit halfword of a 32-bit SH4AL-DSP instruction (`0xF800..=0xFFFF`).
+#[inline]
+pub fn is_dsp32(op: u16) -> bool {
+    (op & 0xF800) == 0xF800
+}
+
+/// Returns true if `op` executes the following instruction in a branch delay slot.
+#[inline]
+pub fn is_delayed_branch(op: u16) -> bool {
+    matches!(op, 0x000B | 0x002B) // rts, rte
+        || matches!(op >> 12, 0xA | 0xB) // bra, bsr
+        || matches!(op >> 8, 0x8D | 0x8F) // bt/s, bf/s
+        || ((op & 0xF0FF) == 0x0003 || (op & 0xF0FF) == 0x0023) // bsrf, braf
+        || ((op & 0xF0FF) == 0x400B || (op & 0xF0FF) == 0x402B) // jsr, jmp
+}
+
+/// If `op` is a subroutine call or trap (`bsr`, `bsrf`, `jsr`, `trapa`), returns the byte offset
+/// from `pc` to the instruction executed when the call returns (used by Step Over).
+#[inline]
+pub fn call_return_offset(op: u16) -> Option<u32> {
+    if (op >> 12) == 0xB // bsr
+        || (op & 0xF0FF) == 0x0003 // bsrf
+        || (op & 0xF0FF) == 0x400B // jsr
+    {
+        Some(4)
+    } else if (op >> 8) == 0xC3 {
+        // trapa #imm
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Disassembles one instruction at `pc`, reading 2 or 4 bytes from `bus` and resolving literal pools.
+pub fn disassemble_at_bus(bus: &Bus, pc: u32) -> DisasmLine {
+    let Some(op1) = bus.peek16_checked(pc) else {
+        return DisasmLine {
+            addr: pc,
+            op1: 0,
+            op2: None,
+            len: 2,
+            mapped: false,
+            text: "<unmapped>".into(),
+            comment: String::new(),
+            has_delay_slot: false,
+        };
+    };
+
+    if is_dsp32(op1) {
+        let op2 = bus.peek16_checked(pc.wrapping_add(2));
+        let text = match op2 {
+            Some(w2) => disassemble_dsp32(op1, w2),
+            None => format!("dsp32 0x{op1:04X} <unmapped>"),
+        };
+        return DisasmLine {
+            addr: pc,
+            op1,
+            op2,
+            len: 4,
+            mapped: true,
+            text,
+            comment: String::new(),
+            has_delay_slot: false,
+        };
+    }
+
+    let text = disassemble(op1, pc);
+    let comment = match op1 >> 12 {
+        0xD => {
+            let disp = (op1 & 0xFF) as u32;
+            let lit_addr = (pc.wrapping_add(4) & !3).wrapping_add(disp * 4);
+            match bus.peek32_checked(lit_addr) {
+                Some(0x8001_0070) => "=0x80010070 (syscall)".into(),
+                Some(val) => format!("=0x{val:08X}"),
+                None => "=<unmapped>".into(),
+            }
+        }
+        0x9 => {
+            let disp = (op1 & 0xFF) as u32;
+            let lit_addr = pc.wrapping_add(4).wrapping_add(disp * 2);
+            match bus.peek16_checked(lit_addr) {
+                Some(val) => format!("=0x{val:04X}"),
+                None => "=<unmapped>".into(),
+            }
+        }
+        0xC if ((op1 >> 8) & 0xF) == 0x7 => {
+            let disp = (op1 & 0xFF) as u32;
+            let target = (pc.wrapping_add(4) & !3).wrapping_add(disp * 4);
+            format!("-> 0x{target:08X}")
+        }
+        _ => String::new(),
+    };
+
+    DisasmLine {
+        addr: pc,
+        op1,
+        op2: None,
+        len: 2,
+        mapped: true,
+        text,
+        comment,
+        has_delay_slot: is_delayed_branch(op1),
+    }
+}
+
+fn dsp_reg_name(code: u8) -> &'static str {
+    match code & 0xF {
+        0x5 => "a1",
+        0x7 => "a0",
+        0x8 => "x0",
+        0x9 => "x1",
+        0xA => "y0",
+        0xB => "y1",
+        0xC => "m0",
+        0xD => "a1g",
+        0xE => "m1",
+        0xF => "a0g",
+        _ => "dsp?",
+    }
+}
+
+fn dsp_sx_name(xx: u8) -> &'static str {
+    match xx & 3 {
+        0 => "x0",
+        1 => "x1",
+        2 => "a0",
+        _ => "a1",
+    }
+}
+
+fn dsp_sy_name(yy: u8) -> &'static str {
+    match yy & 3 {
+        0 => "y0",
+        1 => "y1",
+        2 => "m0",
+        _ => "m1",
+    }
+}
+
+fn dsp_se_name(ee: u8) -> &'static str {
+    match ee & 3 {
+        0 => "x0",
+        1 => "x1",
+        2 => "y0",
+        _ => "a1",
+    }
+}
+
+fn dsp_sf_name(ff: u8) -> &'static str {
+    match ff & 3 {
+        0 => "y0",
+        1 => "y1",
+        2 => "x0",
+        _ => "a1",
+    }
+}
+
+fn disassemble_xy(op: u16) -> String {
+    let ix = (op >> 2) & 3;
+    let iy = op & 3;
+    let ax = if (op & (1 << 9)) != 0 { 5 } else { 4 };
+    let ay = if (op & (1 << 8)) != 0 { 7 } else { 6 };
+    let da = (op >> 6) & 3;
+    let x_st = (op & (1 << 5)) != 0;
+    let y_st = (op & (1 << 4)) != 0;
+
+    let x_part = match ix {
+        0 => None,
+        _ => {
+            let ea = match ix {
+                1 => format!("@r{ax}"),
+                2 => format!("@r{ax}+"),
+                _ => format!("@r{ax}+r8"),
+            };
+            if x_st {
+                let src = if (da & 2) != 0 { "a1" } else { "a0" };
+                Some(format!("movx.w {src}, {ea}"))
+            } else {
+                let dst = if (da & 2) != 0 { "x1" } else { "x0" };
+                Some(format!("movx.w {ea}, {dst}"))
+            }
+        }
+    };
+    let y_part = match iy {
+        0 => None,
+        _ => {
+            let ea = match iy {
+                1 => format!("@r{ay}"),
+                2 => format!("@r{ay}+"),
+                _ => format!("@r{ay}+r9"),
+            };
+            if y_st {
+                let src = if (da & 1) != 0 { "a1" } else { "a0" };
+                Some(format!("movy.w {src}, {ea}"))
+            } else {
+                let dst = if (da & 1) != 0 { "y1" } else { "y0" };
+                Some(format!("movy.w {ea}, {dst}"))
+            }
+        }
+    };
+    match (x_part, y_part) {
+        (Some(x), Some(y)) => format!("{x} ; {y}"),
+        (Some(x), None) => x,
+        (None, Some(y)) => y,
+        (None, None) => "nopx ; nopy".into(),
+    }
+}
+
+fn disassemble_dsp_alu(op2: u16) -> String {
+    if op2 == 0x0000 {
+        return "pnop".into();
+    }
+    let top2 = (op2 >> 14) & 3;
+    if top2 == 1 {
+        let sub_op = (op2 >> 12) & 3;
+        let se = dsp_se_name(((op2 >> 10) & 3) as u8);
+        let sf = dsp_sf_name(((op2 >> 8) & 3) as u8);
+        let sx = dsp_sx_name(((op2 >> 6) & 3) as u8);
+        let sy = dsp_sy_name(((op2 >> 4) & 3) as u8);
+        let dg = match (op2 >> 2) & 3 {
+            0 => "m0",
+            1 => "m1",
+            2 => "a0",
+            _ => "a1",
+        };
+        let du = match op2 & 3 {
+            0 => "x0",
+            1 => "y0",
+            2 => "a0",
+            _ => "a1",
+        };
+        return match sub_op {
+            0 => format!("pmuls {se}, {sf}, {dg}"),
+            2 => format!("psub {sx}, {sy}, {du} ; pmuls {se}, {sf}, {dg}"),
+            3 => format!("padd {sx}, {sy}, {du} ; pmuls {se}, {sf}, {dg}"),
+            _ => format!("dsp.alu 0x{op2:04X}"),
+        };
+    }
+    if top2 == 0 {
+        let dz = dsp_reg_name((op2 & 0xF) as u8);
+        let imm = (((op2 >> 4) & 0x7F) as i8) << 1 >> 1;
+        let mnem = if (op2 & 0x1000) != 0 { "psha" } else { "pshl" };
+        return format!("{mnem} #{imm}, {dz}");
+    }
+
+    let op_hi = (op2 >> 10) & 0x0F;
+    let cond = (op2 >> 8) & 3;
+    let cond_pfx = match cond {
+        2 => "dct ",
+        3 => "dcf ",
+        _ => "",
+    };
+    let xx = ((op2 >> 6) & 3) as u8;
+    let yy = ((op2 >> 4) & 3) as u8;
+    let sx = dsp_sx_name(xx);
+    let sy = dsp_sy_name(yy);
+    let dz = dsp_reg_name((op2 & 0xF) as u8);
+
+    if top2 == 2 {
+        return match op_hi {
+            0x0 => format!("{cond_pfx}pshl {sx}, {sy}, {dz}"),
+            0x1 => {
+                if cond == 0 {
+                    format!("pcmp {sx}, {sy}")
+                } else {
+                    format!("{cond_pfx}psub {sy}, {sx}, {dz}")
+                }
+            }
+            0x2 => {
+                if cond == 0 {
+                    format!("pabs {sx}, {dz}")
+                } else {
+                    format!("{cond_pfx}pdec {sx}, {dz}")
+                }
+            }
+            0x3 => format!("{cond_pfx}pclr {dz}"),
+            0x4 => format!("{cond_pfx}psha {sx}, {sy}, {dz}"),
+            0x5 => format!("{cond_pfx}pand {sx}, {sy}, {dz}"),
+            0x6 => {
+                if cond == 0 {
+                    format!("prnd {sx}, {dz}")
+                } else {
+                    format!("{cond_pfx}pinc {sx}, {dz}")
+                }
+            }
+            0x7 => {
+                if yy == 1 {
+                    format!("{cond_pfx}pswap {sx}, {dz}")
+                } else {
+                    format!("{cond_pfx}pdmsb {sx}, {dz}")
+                }
+            }
+            0x8 => {
+                if cond == 0 {
+                    format!("psubc {sx}, {sy}, {dz}")
+                } else {
+                    format!("{cond_pfx}psub {sx}, {sy}, {dz}")
+                }
+            }
+            0x9 => format!("{cond_pfx}pxor {sx}, {sy}, {dz}"),
+            0xA => {
+                if cond == 0 {
+                    format!("pabs {sy}, {dz}")
+                } else {
+                    format!("{cond_pfx}pdec {sy}, {dz}")
+                }
+            }
+            0xC => {
+                if cond == 0 {
+                    format!("paddc {sx}, {sy}, {dz}")
+                } else {
+                    format!("{cond_pfx}padd {sx}, {sy}, {dz}")
+                }
+            }
+            0xD => format!("{cond_pfx}por {sx}, {sy}, {dz}"),
+            0xE => {
+                if cond == 0 {
+                    format!("prnd {sy}, {dz}")
+                } else {
+                    format!("{cond_pfx}pinc {sy}, {dz}")
+                }
+            }
+            0xF => {
+                if xx == 1 {
+                    format!("{cond_pfx}pswap {sy}, {dz}")
+                } else {
+                    format!("{cond_pfx}pdmsb {sy}, {dz}")
+                }
+            }
+            _ => format!("dsp.alu 0x{op2:04X}"),
+        };
+    }
+
+    // top2 == 3
+    if cond == 0 {
+        return format!("dsp.alu 0x{op2:04X}");
+    }
+    match op_hi {
+        0x2 => format!("{cond_pfx}pneg {sx}, {dz}"),
+        0x3 => format!("{cond_pfx}psts mach, {dz}"),
+        0x6 => format!("{cond_pfx}pcopy {sx}, {dz}"),
+        0x7 => format!("{cond_pfx}psts macl, {dz}"),
+        0xA => format!("{cond_pfx}pneg {sy}, {dz}"),
+        0xB => format!("{cond_pfx}plds {dz}, mach"),
+        0xE => format!("{cond_pfx}pcopy {sy}, {dz}"),
+        0xF => format!("{cond_pfx}plds {dz}, macl"),
+        _ => format!("dsp.alu 0x{op2:04X}"),
+    }
+}
+
+/// Disassembles a 32-bit SH4AL-DSP parallel instruction (`op1` in `0xF800..=0xFFFF`, followed by `op2`).
+pub fn disassemble_dsp32(op1: u16, op2: u16) -> String {
+    let alu = disassemble_dsp_alu(op2);
+    if (op1 & 0x000F) == 0 {
+        alu
+    } else {
+        format!("{alu} ; {}", disassemble_xy(op1))
+    }
+}
 
 pub fn disassemble(op: u16, pc: u32) -> String {
     let n = (op >> 8) & 0xF;
@@ -313,19 +688,7 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                 0x1 => {
                     // Single data transfer: MOVS.{W,L}
                     let as_reg = [4, 5, 2, 3][((op >> 8) & 3) as usize];
-                    let dsp_name = match (op >> 4) & 0xF {
-                        0x5 => "a1",
-                        0x7 => "a0",
-                        0x8 => "x0",
-                        0x9 => "x1",
-                        0xA => "y0",
-                        0xB => "y1",
-                        0xC => "m0",
-                        0xD => "a1g",
-                        0xE => "m1",
-                        0xF => "a0g",
-                        _ => "dsp?",
-                    };
+                    let dsp_name = dsp_reg_name(((op >> 4) & 0xF) as u8);
                     let ea = match (op >> 2) & 3 {
                         0 => format!("@-r{as_reg}"),
                         1 => format!("@r{as_reg}"),
@@ -339,50 +702,7 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                         format!("movs.{sz} {ea}, {dsp_name}")
                     }
                 }
-                0x0 => {
-                    let ix = (op >> 2) & 3;
-                    let iy = op & 3;
-                    let ax = if (op & (1 << 9)) != 0 { 5 } else { 4 };
-                    let ay = if (op & (1 << 8)) != 0 { 7 } else { 6 };
-                    let da = (op >> 6) & 3;
-                    let x_st = (op & (1 << 5)) != 0;
-                    let y_st = (op & (1 << 4)) != 0;
-                    let x_part = match ix {
-                        0 => "nopx".to_string(),
-                        _ => {
-                            let ea = match ix {
-                                1 => format!("@r{ax}"),
-                                2 => format!("@r{ax}+"),
-                                _ => format!("@r{ax}+r8"),
-                            };
-                            if x_st {
-                                let src = if (da & 2) != 0 { "a1" } else { "a0" };
-                                format!("movx.w {src}, {ea}")
-                            } else {
-                                let dst = if (da & 2) != 0 { "x1" } else { "x0" };
-                                format!("movx.w {ea}, {dst}")
-                            }
-                        }
-                    };
-                    let y_part = match iy {
-                        0 => "nopy".to_string(),
-                        _ => {
-                            let ea = match iy {
-                                1 => format!("@r{ay}"),
-                                2 => format!("@r{ay}+"),
-                                _ => format!("@r{ay}+r9"),
-                            };
-                            if y_st {
-                                let src = if (da & 1) != 0 { "a1" } else { "a0" };
-                                format!("movy.w {src}, {ea}")
-                            } else {
-                                let dst = if (da & 1) != 0 { "y1" } else { "y0" };
-                                format!("movy.w {ea}, {dst}")
-                            }
-                        }
-                    };
-                    format!("{x_part} ; {y_part}")
-                }
+                0x0 => disassemble_xy(op),
                 _ => format!("dsp32 0x{op:04X}"),
             },
             _ => format!(".word 0x{op:04X}"),

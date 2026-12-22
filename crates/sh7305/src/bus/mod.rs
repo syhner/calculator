@@ -47,6 +47,57 @@ pub const YRAM_SIZE: usize = 8 * 1024;
 pub const ILRAM_SIZE: usize = 16 * 1024;
 pub const RSRAM_SIZE: usize = 16 * 1024;
 
+/// Watchpoint configured by the debugger for data reads and/or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watchpoint {
+    pub addr: u32,
+    pub len: u32,
+    pub on_read: bool,
+    pub on_write: bool,
+}
+
+/// Recorded watchpoint hit produced during a bus read or write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchHit {
+    pub pc: u32,
+    pub addr: u32,
+    pub size: u8,
+    pub is_write: bool,
+    pub value: u32,
+}
+
+/// Structured unhandled MMIO access record for the debugger log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmioLogEntry {
+    pub is_write: bool,
+    pub size: u8,
+    pub addr: u32,
+    pub value: u32,
+    pub pc: u32,
+    pub count: u32,
+}
+
+impl MmioLogEntry {
+    pub fn format_line(&self) -> String {
+        let rw = if self.is_write { 'W' } else { 'R' };
+        let bits = self.size * 8;
+        let val = match self.size {
+            1 => format!("0x{:02X}", self.value & 0xFF),
+            2 => format!("0x{:04X}", self.value & 0xFFFF),
+            _ => format!("0x{:08X}", self.value),
+        };
+        let suffix = if self.count > 1 {
+            format!("  (x{})", self.count)
+        } else {
+            String::new()
+        };
+        format!(
+            "{rw}{bits:<2} 0x{:08X} = {val:<10} @ PC=0x{:08X}{suffix}",
+            self.addr, self.pc
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BusError {
     TlbMiss { addr: u32, is_write: bool },
@@ -153,8 +204,14 @@ pub struct Bus {
 
     // Scratchpad for unimplemented MMIO registers (CPG, BSC, PFC, USB, etc.)
     pub(crate) mmio_fallback: BTreeMap<u32, u32>,
-    // Recent unimplemented MMIO accesses for debugger visibility
-    mmio_log: VecDeque<String>,
+    // Recent unimplemented MMIO accesses for debugger visibility (reads + writes, deduplicated)
+    mmio_log: VecDeque<MmioLogEntry>,
+    /// Current CPU PC updated by `Cpu::step` for debugger diagnostics (MMIO log & watchpoints).
+    pub debug_pc: u32,
+    /// Active data watchpoints (empty during normal execution for zero overhead).
+    pub watchpoints: Vec<Watchpoint>,
+    /// Most recent watchpoint hit latched during a bus access.
+    pub watch_hit: Option<WatchHit>,
     /// Optional detailed bus/MMIO audit (disabled by default for zero overhead).
     pub audit: Option<Box<MmioAudit>>,
 }
@@ -219,7 +276,10 @@ impl Bus {
             flash_state: FlashState::ReadArray,
             flash_dirty_sectors: 0,
             mmio_fallback: BTreeMap::new(),
-            mmio_log: VecDeque::with_capacity(64),
+            mmio_log: VecDeque::with_capacity(128),
+            debug_pc: 0,
+            watchpoints: Vec::new(),
+            watch_hit: None,
             audit: None,
         };
         bus.init_mmio_defaults();
@@ -287,6 +347,7 @@ impl Bus {
         self.flash_state = FlashState::ReadArray;
         self.init_mmio_defaults();
         self.mmio_log.clear();
+        self.watch_hit = None;
     }
 
     pub fn load_rom(&mut self, data: &[u8]) {
@@ -304,14 +365,71 @@ impl Bus {
     }
 
     pub fn mmio_log_lines(&self) -> Vec<String> {
-        self.mmio_log.iter().cloned().collect()
+        self.mmio_log.iter().map(MmioLogEntry::format_line).collect()
     }
 
-    pub(super) fn log_mmio(&mut self, msg: String) {
-        if self.mmio_log.len() >= 64 {
+    pub fn mmio_log_entries(&self) -> &VecDeque<MmioLogEntry> {
+        &self.mmio_log
+    }
+
+    pub fn clear_mmio_log(&mut self) {
+        self.mmio_log.clear();
+    }
+
+    pub(super) fn log_mmio(&mut self, is_write: bool, size: u8, addr: u32, value: u32) {
+        let pc = self.debug_pc;
+        if let Some(last) = self.mmio_log.back_mut()
+            && last.is_write == is_write
+            && last.size == size
+            && last.addr == addr
+            && last.value == value
+            && last.pc == pc
+        {
+            last.count = last.count.saturating_add(1);
+            return;
+        }
+        if self.mmio_log.len() >= 128 {
             self.mmio_log.pop_front();
         }
-        self.mmio_log.push_back(msg);
+        self.mmio_log.push_back(MmioLogEntry {
+            is_write,
+            size,
+            addr,
+            value,
+            pc,
+            count: 1,
+        });
+    }
+
+    #[inline]
+    fn check_watch(&mut self, vaddr: u32, size: u8, is_write: bool, value: u32) {
+        if self.watchpoints.is_empty() {
+            return;
+        }
+        self.check_watch_slow(vaddr, size, is_write, value);
+    }
+
+    #[cold]
+    fn check_watch_slow(&mut self, vaddr: u32, size: u8, is_write: bool, value: u32) {
+        let access_start = vaddr as u64;
+        let access_end = access_start + (size as u64);
+        for wp in &self.watchpoints {
+            if (is_write && !wp.on_write) || (!is_write && !wp.on_read) {
+                continue;
+            }
+            let wp_start = wp.addr as u64;
+            let wp_end = wp_start + (wp.len.max(1) as u64);
+            if access_start < wp_end && wp_start < access_end {
+                self.watch_hit = Some(WatchHit {
+                    pc: self.debug_pc,
+                    addr: vaddr,
+                    size,
+                    is_write,
+                    value,
+                });
+                return;
+            }
+        }
     }
 
     /// Executes SH-4A `PREF @Rn`.
@@ -513,17 +631,20 @@ impl Bus {
 
     pub fn read8(&mut self, vaddr: u32) -> Result<u8, BusError> {
         let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
-        if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
+        let val = if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
             let mut b = [0u8; 1];
             let mut backing = BusBacking {
                 flash: &self.flash,
                 ram: &mut self.ram,
             };
             self.ocache.read_bytes(paddr, &mut b, &mut backing);
-            return Ok(b[0]);
-        }
-        self.add_p2_wait_states(vaddr, false);
-        Ok(self.read8_phys(paddr))
+            b[0]
+        } else {
+            self.add_p2_wait_states(vaddr, false);
+            self.read8_phys(paddr)
+        };
+        self.check_watch(vaddr, 1, false, val as u32);
+        Ok(val)
     }
 
     pub fn read16(&mut self, vaddr: u32) -> Result<u16, BusError> {
@@ -534,17 +655,20 @@ impl Bus {
             });
         }
         let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
-        if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
+        let val = if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
             let mut b = [0u8; 2];
             let mut backing = BusBacking {
                 flash: &self.flash,
                 ram: &mut self.ram,
             };
             self.ocache.read_bytes(paddr, &mut b, &mut backing);
-            return Ok(u16::from_be_bytes(b));
-        }
-        self.add_p2_wait_states(vaddr, false);
-        Ok(self.read16_phys(paddr))
+            u16::from_be_bytes(b)
+        } else {
+            self.add_p2_wait_states(vaddr, false);
+            self.read16_phys(paddr)
+        };
+        self.check_watch(vaddr, 2, false, val as u32);
+        Ok(val)
     }
 
     pub fn read32(&mut self, vaddr: u32) -> Result<u32, BusError> {
@@ -555,17 +679,20 @@ impl Bus {
             });
         }
         let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
-        if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
+        let val = if cacheable && (self.ccr & 1) != 0 && self.is_phys_cacheable(paddr) {
             let mut b = [0u8; 4];
             let mut backing = BusBacking {
                 flash: &self.flash,
                 ram: &mut self.ram,
             };
             self.ocache.read_bytes(paddr, &mut b, &mut backing);
-            return Ok(u32::from_be_bytes(b));
-        }
-        self.add_p2_wait_states(vaddr, true);
-        Ok(self.read32_phys(paddr))
+            u32::from_be_bytes(b)
+        } else {
+            self.add_p2_wait_states(vaddr, true);
+            self.read32_phys(paddr)
+        };
+        self.check_watch(vaddr, 4, false, val);
+        Ok(val)
     }
 
     pub fn write8(&mut self, vaddr: u32, value: u8) -> Result<(), BusError> {
@@ -577,12 +704,14 @@ impl Bus {
                     ram: &mut self.ram,
                 };
                 self.ocache.write_copyback(paddr, &[value], &mut backing);
+                self.check_watch(vaddr, 1, true, value as u32);
                 return Ok(());
             }
             self.ocache.write_through_update(paddr, &[value]);
         }
         self.add_p2_wait_states(vaddr, false);
         self.write8_phys(paddr, value);
+        self.check_watch(vaddr, 1, true, value as u32);
         Ok(())
     }
 
@@ -602,12 +731,14 @@ impl Bus {
                     ram: &mut self.ram,
                 };
                 self.ocache.write_copyback(paddr, &bytes, &mut backing);
+                self.check_watch(vaddr, 2, true, value as u32);
                 return Ok(());
             }
             self.ocache.write_through_update(paddr, &bytes);
         }
         self.add_p2_wait_states(vaddr, false);
         self.write16_phys(paddr, value);
+        self.check_watch(vaddr, 2, true, value as u32);
         Ok(())
     }
 
@@ -627,47 +758,116 @@ impl Bus {
                     ram: &mut self.ram,
                 };
                 self.ocache.write_copyback(paddr, &bytes, &mut backing);
+                self.check_watch(vaddr, 4, true, value);
                 return Ok(());
             }
             self.ocache.write_through_update(paddr, &bytes);
         }
         self.add_p2_wait_states(vaddr, true);
         self.write32_phys(paddr, value);
+        self.check_watch(vaddr, 4, true, value);
         Ok(())
     }
 
-    /// Non-mutating debug read for the inspector UI (reads P1/P2/physical directly).
-    pub fn peek8(&self, vaddr: u32) -> u8 {
-        let paddr = if vaddr >= 0xE000_0000 {
-            vaddr
-        } else {
-            vaddr & 0x1FFF_FFFF
-        };
-        if (paddr as usize) < self.flash.len() {
-            return self.flash[paddr as usize];
+    /// Non-mutating MMU- and O-Cache-aware debug read for the inspector UI.
+    /// Returns `None` if `MMUCR.AT == 1` and `vaddr` is an unmapped P0/P3 page.
+    pub fn peek8_checked(&self, vaddr: u32) -> Option<u8> {
+        let (paddr, cacheable) = self.peek_translate(vaddr)?;
+        if cacheable
+            && (self.ccr & 1) != 0
+            && self.is_phys_cacheable(paddr)
+            && let Some(b) = self.ocache.peek_byte(paddr)
+        {
+            return Some(b);
         }
-        if (0x0800_0000..0x0800_0000 + self.ram.len() as u32).contains(&paddr) {
-            return self.ram[(paddr - 0x0800_0000) as usize];
+        let paddr = Self::normalize_area7(paddr);
+        if (paddr as usize) < self.flash.len() {
+            return Some(self.flash[paddr as usize]);
+        }
+        if (0x0800_0000..0x0810_0000).contains(&paddr) {
+            return Some(self.ram[((paddr - 0x0800_0000) as usize) % self.ram.len()]);
+        }
+        if (0xE000_0000..0xE400_0000).contains(&paddr) {
+            return Some(self.sq[(paddr & 0x3F) as usize]);
         }
         if (0xE500_7000..0xE500_7000 + XRAM_SIZE as u32).contains(&paddr) {
-            return self.xram[(paddr - 0xE500_7000) as usize];
+            return Some(self.xram[(paddr - 0xE500_7000) as usize]);
         }
         if (0xE501_7000..0xE501_7000 + YRAM_SIZE as u32).contains(&paddr) {
-            return self.yram[(paddr - 0xE501_7000) as usize];
+            return Some(self.yram[(paddr - 0xE501_7000) as usize]);
         }
         if (0xE520_0000..0xE520_0000 + ILRAM_SIZE as u32).contains(&paddr) {
-            return self.ilram[(paddr - 0xE520_0000) as usize];
+            return Some(self.ilram[(paddr - 0xE520_0000) as usize]);
         }
         if (0xFD80_0000..0xFD80_0000 + RSRAM_SIZE as u32).contains(&paddr) {
-            return self.rsram[(paddr - 0xFD80_0000) as usize];
+            return Some(self.rsram[(paddr - 0xFD80_0000) as usize]);
         }
-        0
+        if let Some(&word) = self.mmio_fallback.get(&(paddr & !3)) {
+            let shift = (3 - (paddr & 3)) * 8;
+            return Some((word >> shift) as u8);
+        }
+        Some(0)
+    }
+
+    /// Non-mutating debug read (MMU- and O-Cache-aware; returns 0 on unmapped pages).
+    pub fn peek8(&self, vaddr: u32) -> u8 {
+        self.peek8_checked(vaddr).unwrap_or(0)
+    }
+
+    pub fn peek16_checked(&self, vaddr: u32) -> Option<u16> {
+        let hi = self.peek8_checked(vaddr)? as u16;
+        let lo = self.peek8_checked(vaddr.wrapping_add(1))? as u16;
+        Some((hi << 8) | lo)
     }
 
     pub fn peek16(&self, vaddr: u32) -> u16 {
         let hi = self.peek8(vaddr) as u16;
         let lo = self.peek8(vaddr.wrapping_add(1)) as u16;
         (hi << 8) | lo
+    }
+
+    pub fn peek32_checked(&self, vaddr: u32) -> Option<u32> {
+        let b0 = self.peek8_checked(vaddr)?;
+        let b1 = self.peek8_checked(vaddr.wrapping_add(1))?;
+        let b2 = self.peek8_checked(vaddr.wrapping_add(2))?;
+        let b3 = self.peek8_checked(vaddr.wrapping_add(3))?;
+        Some(u32::from_be_bytes([b0, b1, b2, b3]))
+    }
+
+    /// Non-faulting debugger memory write (writes RAM, on-chip RAMs, and Store Queues;
+    /// keeps O-Cache coherent if a line is cached; refuses Flash/MMIO).
+    pub fn poke8(&mut self, vaddr: u32, value: u8) -> bool {
+        let Some((paddr, _)) = self.peek_translate(vaddr) else {
+            return false;
+        };
+        let norm = Self::normalize_area7(paddr);
+        if (0x0800_0000..0x0810_0000).contains(&norm) {
+            self.ocache.write_through_update(paddr, &[value]);
+            let idx = ((norm - 0x0800_0000) as usize) % self.ram.len();
+            self.ram[idx] = value;
+            return true;
+        }
+        if (0xE000_0000..0xE400_0000).contains(&norm) {
+            self.sq[(norm & 0x3F) as usize] = value;
+            return true;
+        }
+        if (0xE500_7000..0xE500_7000 + XRAM_SIZE as u32).contains(&norm) {
+            self.xram[(norm - 0xE500_7000) as usize] = value;
+            return true;
+        }
+        if (0xE501_7000..0xE501_7000 + YRAM_SIZE as u32).contains(&norm) {
+            self.yram[(norm - 0xE501_7000) as usize] = value;
+            return true;
+        }
+        if (0xE520_0000..0xE520_0000 + ILRAM_SIZE as u32).contains(&norm) {
+            self.ilram[(norm - 0xE520_0000) as usize] = value;
+            return true;
+        }
+        if (0xFD80_0000..0xFD80_0000 + RSRAM_SIZE as u32).contains(&norm) {
+            self.rsram[(norm - 0xFD80_0000) as usize] = value;
+            return true;
+        }
+        false
     }
 
     // ---- Physical / P4 dispatch ----

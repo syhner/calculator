@@ -66,6 +66,10 @@ pub struct Cpu {
     pub(crate) branch_pc: u32,
     /// Last unhandled/illegal opcode address for debugger diagnostics.
     pub last_illegal: Option<(u32, u16)>,
+    /// Incremented whenever an exception is raised (allows debugger break-on-exception).
+    pub exception_count: u64,
+    /// Incremented whenever a hardware interrupt is vectored (allows debugger break-on-IRQ).
+    pub interrupt_count: u64,
 }
 
 impl Default for Cpu {
@@ -105,6 +109,8 @@ impl Cpu {
             pending_rte_sr: None,
             branch_pc: 0,
             last_illegal: None,
+            exception_count: 0,
+            interrupt_count: 0,
         }
     }
 
@@ -134,6 +140,11 @@ impl Cpu {
     #[inline]
     pub fn privileged(&self) -> bool {
         (self.sr & SR_MD) != 0
+    }
+
+    #[inline]
+    pub fn delayed_target(&self) -> Option<u32> {
+        self.delayed_target
     }
 
     #[inline]
@@ -177,10 +188,12 @@ impl Cpu {
         self.set_sr(self.sr | SR_MD | SR_RB | SR_BL);
         bus.privileged = self.privileged();
         self.pc = self.vbr.wrapping_add(0x600);
+        self.interrupt_count += 1;
         true
     }
 
     fn raise_exception(&mut self, bus: &mut Bus, expevt: u32, vector_offset: u32, spc: u32) {
+        self.exception_count += 1;
         // Per SH-4A architecture manual: an exception taken while SR.BL == 1 causes a CPU reset.
         if (self.sr & SR_BL) != 0 {
             bus.expevt = 0x000;
@@ -244,6 +257,7 @@ impl Cpu {
         }
 
         let current_pc = self.pc;
+        bus.debug_pc = current_pc;
         let in_delay_slot = self.delayed_target.is_some();
         let rc_clear_armed = self.repeat_rc_clear_pending;
         // Verified live on SH7305 silicon: RTE loads SR = SSR immediately, while its delay slot

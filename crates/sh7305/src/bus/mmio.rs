@@ -89,6 +89,7 @@ impl Bus {
                 if let Some(a) = &mut self.audit {
                     a.record_unhandled(false, 1, addr, v as u32);
                 }
+                self.log_mmio(false, 1, addr, v as u32);
                 v
             }
         }
@@ -149,6 +150,7 @@ impl Bus {
                 if let Some(a) = &mut self.audit {
                     a.record_unhandled(false, 2, addr, v as u32);
                 }
+                self.log_mmio(false, 2, addr, v as u32);
                 v
             }
         }
@@ -179,6 +181,7 @@ impl Bus {
                 if let Some(a) = &mut self.audit {
                     a.record_unhandled(false, 4, addr, v);
                 }
+                self.log_mmio(false, 4, addr, v);
                 v
             }
         }
@@ -536,7 +539,7 @@ impl Bus {
                 if let Some(a) = &mut self.audit {
                     a.record_unhandled(true, 1, addr, value as u32);
                 }
-                self.log_mmio(format!("W8  0x{addr:08X} = 0x{value:02X}"));
+                self.log_mmio(true, 1, addr, value as u32);
             }
         }
     }
@@ -625,7 +628,7 @@ impl Bus {
                 if let Some(a) = &mut self.audit {
                     a.record_unhandled(true, 2, addr, value as u32);
                 }
-                self.log_mmio(format!("W16 0x{addr:08X} = 0x{value:04X}"));
+                self.log_mmio(true, 2, addr, value as u32);
             }
         }
     }
@@ -668,7 +671,7 @@ impl Bus {
                 if let Some(a) = &mut self.audit {
                     a.record_unhandled(true, 4, addr, value);
                 }
-                self.log_mmio(format!("W32 0x{addr:08X} = 0x{value:08X}"));
+                self.log_mmio(true, 4, addr, value);
             }
         }
     }

@@ -7,6 +7,7 @@ pub mod cache;
 pub mod cmt;
 pub mod cpg;
 pub mod cpu;
+pub mod debug;
 pub mod disasm;
 pub mod dsp;
 pub mod etmu;
@@ -24,6 +25,7 @@ pub mod usb;
 
 use bus::Bus;
 use cpu::Cpu;
+use debug::DebugState;
 use etmu::ETMU_INT_EVENTS;
 use lcd::{LCD_HEIGHT, LCD_VISIBLE_COLS};
 use tmu::TMU_INT_EVENTS;
@@ -37,6 +39,7 @@ pub struct Machine {
     pub rom_loaded: bool,
     pub using_test_rom: bool,
     pub(crate) pphi_acc: u64,
+    pub debug: DebugState,
 }
 
 impl Default for Machine {
@@ -53,6 +56,7 @@ impl Machine {
             rom_loaded: false,
             using_test_rom: false,
             pphi_acc: 0,
+            debug: DebugState::default(),
         }
     }
 
@@ -75,6 +79,9 @@ impl Machine {
         self.cpu.reset();
         self.bus.reset_volatile();
         self.pphi_acc = 0;
+        self.debug.temp_breakpoint = None;
+        self.debug.last_stop = debug::StopReason::None;
+        self.debug.clear_trace();
     }
 
     /// Executes one CPU instruction and ticks peripherals.

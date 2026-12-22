@@ -95,6 +95,54 @@ impl Intc {
         )
     }
 
+    /// Returns human-readable SH7305 interrupt source name for an `INTEVT` code.
+    pub fn vector_name(intevt: u32) -> &'static str {
+        match intevt {
+            0x400 => "TMU0",
+            0x420 => "TMU1",
+            0x440 => "TMU2",
+            0x600 => "IRQ0",
+            0x620 => "IRQ1 (AC/ON)",
+            0x640 => "IRQ2",
+            0x660 => "IRQ3",
+            0x800 => "DMAC0",
+            0x820 => "DMAC1",
+            0x840 => "DMAC2",
+            0x860 => "DMAC3",
+            0x900 => "ETMU3",
+            0x9E0 => "ETMU0",
+            0xA20 => "USB",
+            0xA80 => "RTC_ATI",
+            0xAA0 => "RTC_PRI",
+            0xAC0 => "RTC_CUI",
+            0xB80 => "DMAC4",
+            0xBA0 => "DMAC5",
+            0xBC0 => "DADERR",
+            0xBE0 => "KEYSC",
+            0xC00 => "SCIF0",
+            0xC20 => "ETMU1",
+            0xC40 => "ETMU2",
+            0xD00 => "ETMU4",
+            0xFA0 => "ETMU5",
+            _ => "IRQ",
+        }
+    }
+
+    /// Returns all currently pending interrupts as `(intevt, name, priority, masked)`.
+    pub fn inspect_pending(&self) -> Vec<(u32, &'static str, u8, bool)> {
+        self.pending
+            .keys()
+            .map(|&intevt| {
+                (
+                    intevt,
+                    Self::vector_name(intevt),
+                    self.priority_for(intevt),
+                    self.is_masked(intevt),
+                )
+            })
+            .collect()
+    }
+
     /// Signals external IRQ1 (bit 6 = 0x40 in INTREQ00, used by AC/ON wakeup).
     pub fn trigger_irq1(&mut self) {
         self.intreq00 |= 0x40;

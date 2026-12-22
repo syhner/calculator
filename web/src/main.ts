@@ -5,6 +5,7 @@ import initWasm, {
   rom_dumper_stub,
 } from "./wasm/calculator_wasm";
 import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
+import { DebuggerPanel } from "./debugger";
 import { LcdRenderer } from "./lcd";
 import {
   clearAllSaved,
@@ -70,18 +71,11 @@ async function main() {
   const romInput = document.getElementById("rom-input") as HTMLInputElement;
   const romBadge = document.getElementById("rom-badge") as HTMLElement;
   const calcShell = document.getElementById("calc-shell") as HTMLElement;
-  const dbgPanel = document.getElementById("debugger-panel") as HTMLElement;
-  const dbgRegs = document.getElementById("dbg-regs") as HTMLElement;
-  const dbgDisasm = document.getElementById("dbg-disasm") as HTMLElement;
-  const dbgMem = document.getElementById("dbg-mem") as HTMLElement;
-  const dbgMemAddr = document.getElementById("dbg-mem-addr") as HTMLInputElement;
-  const dbgMmio = document.getElementById("dbg-mmio") as HTMLElement;
-  const btnPause = document.getElementById("dbg-pause") as HTMLButtonElement;
+  const dbgPanelEl = document.getElementById("debugger-panel") as HTMLElement;
   const usbModal = document.getElementById("usb-modal") as HTMLDialogElement;
 
   const lcd = new LcdRenderer(canvas);
   let paused = false;
-  let debugVisible = false;
   let lastEffectiveBacklight = false;
   let currentRomName = "rom.bin";
 
@@ -125,6 +119,19 @@ async function main() {
 
   // Bind pointer handlers to the pre-rendered keypad buttons
   const ac = new AbortController();
+  const dbgPanel = new DebuggerPanel(
+    dbgPanelEl,
+    emu,
+    {
+      isPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      refreshLcd: (force) => refreshLcd(force),
+      syncBacklight: (force) => syncBacklight(force),
+    },
+    ac.signal,
+  );
   const keyButtons = new Map<string, HTMLButtonElement>();
   for (const k of ALL_KEYS) {
     const btn = document.querySelector<HTMLButtonElement>(`[data-key-id="${k.id}"]`);
@@ -152,7 +159,13 @@ async function main() {
   const activePcKeys = new Map<string, CalcKey>();
 
   window.addEventListener("keydown", (e) => {
-    if (usbModal.open || document.activeElement instanceof HTMLInputElement) return;
+    if (
+      usbModal.open ||
+      document.activeElement instanceof HTMLInputElement ||
+      document.activeElement instanceof HTMLSelectElement
+    ) {
+      return;
+    }
     const mapped = pcKeyMap.get(e.key);
     if (!mapped) return;
     e.preventDefault();
@@ -187,7 +200,7 @@ async function main() {
       console.warn(err),
     );
     refreshLcd(true);
-    refreshDebugger();
+    dbgPanel.onMachineReset();
   }
 
   async function loadRomFile(file: File) {
@@ -260,7 +273,24 @@ async function main() {
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
     refreshLcd(true);
-    refreshDebugger();
+    dbgPanel.onMachineReset();
+  });
+
+  document.getElementById("btn-save-state")!.addEventListener("click", async () => {
+    setLoadRomMenuOpen(false);
+    await persistMachineIfUserRom(true);
+  });
+
+  document.getElementById("btn-clear-storage")!.addEventListener("click", async () => {
+    setLoadRomMenuOpen(false);
+    if (!window.confirm("Clear saved ROM, flash, and savestate from this browser?")) return;
+    emu.load_test_rom();
+    syncRtcFromHost();
+    romBadge.textContent = "Test ROM";
+    romBadge.classList.remove("user-rom");
+    refreshLcd(true);
+    dbgPanel.onMachineReset();
+    await runExclusiveStorageOp(() => clearAllSaved()).catch((err) => console.warn(err));
   });
 
   document.getElementById("btn-download-rom")!.addEventListener("click", () => {
@@ -538,55 +568,15 @@ async function main() {
     syncRtcFromHost();
     void runExclusiveStorageOp(() => clearSavedState()).catch(() => {});
     refreshLcd(true);
-    refreshDebugger();
+    dbgPanel.onMachineReset();
   });
 
   document.getElementById("btn-debug-toggle")!.addEventListener("click", (e) => {
-    debugVisible = !debugVisible;
-    dbgPanel.classList.toggle("hidden", !debugVisible);
-    (e.currentTarget as HTMLButtonElement).classList.toggle("active", debugVisible);
+    const nextVisible = !dbgPanel.isVisible();
+    dbgPanel.setVisible(nextVisible);
+    (e.currentTarget as HTMLButtonElement).classList.toggle("active", nextVisible);
     fitCalculator();
-    if (debugVisible) refreshDebugger();
   });
-
-  // Debugger actions
-  btnPause.addEventListener("click", () => {
-    paused = !paused;
-    btnPause.textContent = paused ? "Resume" : "Pause";
-    refreshDebugger();
-  });
-
-  document.getElementById("dbg-step1")!.addEventListener("click", () => {
-    paused = true;
-    btnPause.textContent = "Resume";
-    emu.step_instruction();
-    refreshLcd(true);
-    refreshDebugger();
-  });
-
-  document.getElementById("dbg-step100")!.addEventListener("click", () => {
-    paused = true;
-    btnPause.textContent = "Resume";
-    emu.step_cycles(100);
-    refreshLcd(true);
-    refreshDebugger();
-  });
-
-  document.getElementById("dbg-save-ram")!.addEventListener("click", async () => {
-    await persistMachineIfUserRom(true);
-  });
-
-  document.getElementById("dbg-clear-storage")!.addEventListener("click", async () => {
-    emu.load_test_rom();
-    syncRtcFromHost();
-    romBadge.textContent = "Test ROM";
-    romBadge.classList.remove("user-rom");
-    refreshLcd(true);
-    refreshDebugger();
-    await runExclusiveStorageOp(() => clearAllSaved()).catch((err) => console.warn(err));
-  });
-
-  dbgMemAddr.addEventListener("change", () => refreshDebugger());
 
   // Serialize IndexedDB writes and pair savestate + dirty NOR flash (`fls0`) in one transaction.
   let storageEpoch = 0;
@@ -655,10 +645,6 @@ async function main() {
     el.addEventListener("click", () => el.blur());
   }
 
-  function hex32(v: number): string {
-    return (v >>> 0).toString(16).toUpperCase().padStart(8, "0");
-  }
-
   function syncBacklight(forceRender = false) {
     const effective = emu.is_lcd_on() && emu.is_backlight_on();
     if (effective !== lastEffectiveBacklight || forceRender) {
@@ -676,41 +662,6 @@ async function main() {
     lcdBezel.style.setProperty("--lcd-bg", bgCss);
   }
 
-  function refreshDebugger() {
-    if (!debugVisible) return;
-    const regs = emu.registers();
-    const pc = emu.pc();
-    const illegal = emu.last_illegal();
-
-    const lines = [
-      `PC  ${hex32(pc)}   SR  ${hex32(emu.sr())}   CLK ${(emu.cpu_hz() / 1_000_000).toFixed(2)}MHz`,
-      `PR  ${hex32(emu.pr())}   VBR ${hex32(emu.vbr())}   GBR ${hex32(emu.gbr())}   CYC ${Math.floor(emu.cycles())}`,
-    ];
-    if (illegal) lines.push(`ILL ${illegal}`);
-    for (let i = 0; i < 16; i += 4) {
-      lines.push(
-        `R${String(i).padStart(2, "0")} ${hex32(regs[i])}  ` +
-          `R${String(i + 1).padStart(2, "0")} ${hex32(regs[i + 1])}  ` +
-          `R${String(i + 2).padStart(2, "0")} ${hex32(regs[i + 2])}  ` +
-          `R${String(i + 3).padStart(2, "0")} ${hex32(regs[i + 3])}`,
-      );
-    }
-    dbgRegs.textContent = lines.join("\n");
-    dbgDisasm.textContent = emu.disassemble(pc, 10);
-
-    const memAddr = Number.parseInt(dbgMemAddr.value.replace(/^0x/i, ""), 16) || 0x8800_0000;
-    const mem = emu.peek_memory(memAddr >>> 0, 64);
-    const memLines: string[] = [];
-    for (let off = 0; off < mem.length; off += 16) {
-      const chunk = Array.from(mem.slice(off, off + 16))
-        .map((b) => b.toString(16).toUpperCase().padStart(2, "0"))
-        .join(" ");
-      memLines.push(`${hex32((memAddr + off) >>> 0)}: ${chunk}`);
-    }
-    dbgMem.textContent = memLines.join("\n");
-    dbgMmio.textContent = emu.mmio_log() || "(none)";
-  }
-
   let frameCount = 0;
   let lastFrameTime = 0;
   let rafId = 0;
@@ -724,13 +675,16 @@ async function main() {
     if (!paused) {
       const cycles = Math.round((dtMs / 1000) * emu.cpu_hz());
       if (cycles > 0) {
-        emu.step_cycles(cycles);
+        const stopReason = emu.step_cycles_debug(cycles);
+        if (stopReason) {
+          dbgPanel.notifyStop(stopReason);
+        }
       }
       syncBacklight(false);
       refreshLcd(false);
-    }
-    if (debugVisible && frameCount % 6 === 0) {
-      refreshDebugger();
+      if (dbgPanel.isVisible() && frameCount % 6 === 0) {
+        dbgPanel.refresh(false);
+      }
     }
     frameCount++;
     rafId = requestAnimationFrame(frame);
