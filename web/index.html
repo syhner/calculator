@@ -53,6 +53,13 @@
             </div>
             <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
           </div>
+          <button
+            id="btn-files"
+            class="btn"
+            title="Manage Storage Memory (.g1a add-ins & .g1m files)"
+          >
+            Files
+          </button>
           <button id="btn-download-rom" class="btn" title="Download the currently loaded ROM image">
             Download ROM
           </button>
@@ -138,6 +145,56 @@
         </div>
       </div>
     </dialog>
+
+    <dialog id="files-modal" class="modal modal-wide" aria-labelledby="files-modal-title">
+      <div class="modal-header">
+        <h2 id="files-modal-title">Storage Memory (<code>fls0</code>)</h2>
+        <button id="fls-close" class="icon-btn" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="fls-test-rom-warn" class="usb-banner warn hidden">
+          Load a calculator ROM first to install <code>.g1a</code> add-ins and <code>.g1m</code> files.
+        </div>
+
+        <div class="fls-storage-box">
+          <div class="usb-status-row">
+            <span id="fls-storage-stats" class="fls-stats"></span>
+            <button id="fls-optimize" class="btn sm hidden" type="button" title="Compact Storage Memory and reclaim deleted space">
+              Optimize
+            </button>
+          </div>
+          <div class="fls-bar" aria-label="Storage Memory usage">
+            <div id="fls-bar-used" class="fls-bar-used"></div>
+            <div id="fls-bar-reclaim" class="fls-bar-reclaim"></div>
+          </div>
+        </div>
+
+        <div id="fls-dropzone" class="fls-dropzone" role="button" tabindex="0">
+          <span>Drop <code>.g1a</code> add-ins or <code>.g1m</code> files here, or click to browse</span>
+          <input
+            id="fls-file-input"
+            type="file"
+            accept=".g1a,.g2a,.g1m,.g2m,.g1r,.g2r,.g1e,.g2e,.bin"
+            multiple
+            hidden
+          />
+        </div>
+
+        <div id="fls-status" class="usb-banner hidden"></div>
+        <div id="fls-file-list" class="fls-file-list"></div>
+      </div>
+
+      <div class="modal-footer">
+        <span class="fls-footer-hint">Tip: drop <code>.g1a</code> or <code>.g1m</code> onto the calculator to install &amp; run</span>
+        <div class="modal-footer-actions">
+          <button id="fls-install-btn" class="btn primary" type="button">Install File…</button>
+          <button id="fls-done" class="btn" type="button">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

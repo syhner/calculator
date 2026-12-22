@@ -1033,3 +1033,204 @@ fn audit_mmio_unhandled() {
         );
     }
 }
+
+fn build_smoke_g1a(internal_name: &[u8], sentinel: u32) -> Vec<u8> {
+    use sh7305::asm::Asm;
+    let mut a = Asm::new();
+    // Write sentinel to XRAM 0xE500_7000
+    a.mov_l_lit(1, 0xE500_7000);
+    a.mov_l_lit(2, sentinel);
+    a.mov_l_store(2, 1);
+    // Loop calling Casio OS syscall 0x090F (GetKey(&key)) so MENU exits cleanly
+    a.add_imm(15, -8);
+    a.label("lp");
+    a.mov_reg(15, 4);
+    a.mov_l_lit(0, 0x090F);
+    a.mov_l_lit(1, 0x8001_0070);
+    a.jsr(1);
+    a.nop();
+    a.bra("lp");
+    a.nop();
+    let mut code = a.finish(0x0030_0200);
+    // Ensure >= 0x110 bytes of code so header checksum range 0x300..0x310 exists
+    if code.len() < 0x120 {
+        code.resize(0x120, 0x00);
+    }
+    let total = (0x200 + code.len()) as u32;
+    let mut g1a = vec![0u8; total as usize];
+    let mut hdr = [0xFFu8; 32];
+    hdr[0..8].copy_from_slice(b"USBPower");
+    hdr[8..14].copy_from_slice(&[0xF3, 0x00, 0x10, 0x00, 0x10, 0x00]);
+    hdr[0x0E] = total.wrapping_add(0x41) as u8;
+    hdr[0x0F] = 0x01;
+    hdr[0x10..0x14].copy_from_slice(&total.to_be_bytes());
+    hdr[0x14] = total.wrapping_add(0xB8) as u8;
+    for i in 0..32 {
+        g1a[i] = hdr[i] ^ 0xFF;
+    }
+    g1a[0x20..0x20 + internal_name.len().min(11)]
+        .copy_from_slice(&internal_name[..internal_name.len().min(11)]);
+    g1a[0x2B] = 0x01;
+    g1a[0x30..0x3A].copy_from_slice(b"01.00.0000");
+    g1a[0x3C..0x4A].copy_from_slice(b"2026.1222.0000");
+    // Simple bordered icon
+    for row in 0..18 {
+        let bits: u32 = if row == 0 || row == 17 {
+            0xFFFF_FFFC
+        } else {
+            0x8000_0004
+        };
+        let off = 0x4C + row * 4;
+        g1a[off..off + 4].copy_from_slice(&bits.to_be_bytes());
+    }
+    g1a[0x1F0..0x1F4].copy_from_slice(&total.to_be_bytes());
+    g1a[0x200..].copy_from_slice(&code);
+    let sum: u16 = (0x300..0x310).step_by(2).fold(0u16, |acc, off| {
+        acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
+    });
+    let ck = (!sum).to_be_bytes();
+    g1a[0x16] = ck[0];
+    g1a[0x17] = ck[1];
+    g1a
+}
+
+fn build_basic_g1m(prog_name: &str, prog_body: &[u8]) -> Vec<u8> {
+    // Casio BASIC PROGRAM payload: 10-byte header (4B password/flags + 6B metadata) + body + NUL
+    let mut payload = Vec::with_capacity(10 + prog_body.len() + 2);
+    payload.extend_from_slice(&[0x00; 10]);
+    payload.extend_from_slice(prog_body);
+    payload.push(0x00);
+    while payload.len() % 4 != 0 {
+        payload.push(0x00);
+    }
+
+    let total = (0x20 + 0x2C + payload.len()) as u32;
+    let mut buf = vec![0u8; total as usize];
+    let mut hdr = [0xFFu8; 32];
+    hdr[0..8].copy_from_slice(b"USBPower");
+    hdr[8..14].copy_from_slice(&[0x62, 0x00, 0x10, 0x00, 0x10, 0x00]);
+    hdr[0x0E] = total.wrapping_add(0x41) as u8;
+    hdr[0x0F] = 0x01;
+    hdr[0x10..0x14].copy_from_slice(&total.to_be_bytes());
+    hdr[0x14] = total.wrapping_add(0xB8) as u8;
+    hdr[0x1E..0x20].copy_from_slice(&1u16.to_be_bytes());
+    for i in 0..32 {
+        buf[i] = hdr[i] ^ 0xFF;
+    }
+
+    let oh = &mut buf[0x20..0x4C];
+    oh[0..7].copy_from_slice(b"PROGRAM");
+    oh[19] = 0x01;
+    oh[20..26].copy_from_slice(b"system");
+    let nb = prog_name.as_bytes();
+    oh[28..28 + nb.len().min(8)].copy_from_slice(&nb[..nb.len().min(8)]);
+    oh[36] = 0x01;
+    oh[37..41].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf[0x4C..].copy_from_slice(&payload);
+    buf
+}
+
+#[test]
+fn real_rom_fls0_install_run_g1a_and_optimize() {
+    let Some(mut rom) = load_real_rom() else {
+        return;
+    };
+    // Test 1: Install onto a freshly erased fls0 -> becomes first add-in (Main Menu shortcut H)
+    rom[0x27_0000..0x40_0000].fill(0xFF);
+    let mut m = Machine::new();
+    m.load_rom(&rom);
+
+    let g1a = build_smoke_g1a(b"@EMUTEST", 0x55AA_CAFE);
+    let res = m.fls0_write_file("EMUTEST.g1a", &g1a).unwrap();
+    assert_eq!(res.filename, "EMUTEST.g1a");
+
+    m.reset();
+    assert!(m.boot_to_idle(240), "ROM did not boot after fls0 install");
+    run_frames(&mut m, 10);
+
+    // Launch H (first add-in slot after SYSTEM = G)
+    tap_key(&mut m, KEY_H, 25);
+    assert_healthy(&m, "running freshly installed EMUTEST.g1a");
+    let marker = u32::from_be_bytes([m.bus.xram[0], m.bus.xram[1], m.bus.xram[2], m.bus.xram[3]]);
+    assert_eq!(
+        marker,
+        0x55AA_CAFE,
+        "installed .g1a did not execute!\n{}",
+        render_ascii(&m)
+    );
+
+    // Return to Main Menu and run Casio OS's own MEMORY -> F5 Optimization
+    tap_key(&mut m, KEY_MENU, 15);
+    tap_key(&mut m, KEY_F, 15);
+    tap_key(&mut m, KEY_F5, 15);
+    tap_key(&mut m, KEY_F1, 180);
+    assert_healthy(&m, "MEMORY Optimize after fls0 write");
+    assert!(
+        m.cpu.sleeping,
+        "MEMORY Optimize did not finish cleanly\n{}",
+        render_ascii(&m)
+    );
+    // Verify our file is still readable by fls0 parser after Casio OS optimized flash!
+    let readback = m.fls0_read_file("EMUTEST.g1a").unwrap();
+    assert_eq!(readback, g1a);
+
+    // Test 2: Install on top of the stock populated ROM (deleting the corrupted all-0xFF ROMDUMP.g1a
+    // artifact from the early ROM dump, keeping GEOMETRY, PHYSIUM, PROB, BACKUP.g2m)
+    // and launch via Machine::launch_fls0_addin() directly!
+    let mut m2 = Machine::new();
+    m2.load_rom(&load_real_rom().unwrap());
+    m2.fls0_delete_file("ROMDUMP.g1a").unwrap();
+    let g_pop = build_smoke_g1a(b"@POPTEST", 0xCAFE_1234);
+    m2.fls0_write_file("POPTEST.g1a", &g_pop).unwrap();
+    m2.launch_fls0_addin("POPTEST.g1a").unwrap();
+    assert_healthy(&m2, "launch_fls0_addin on populated ROM");
+    let pop_marker = u32::from_be_bytes([
+        m2.bus.xram[0],
+        m2.bus.xram[1],
+        m2.bus.xram[2],
+        m2.bus.xram[3],
+    ]);
+    assert_eq!(
+        pop_marker,
+        0xCAFE_1234,
+        "launch_fls0_addin failed on populated ROM!\n{}",
+        render_ascii(&m2)
+    );
+}
+
+#[test]
+fn real_rom_fls0_install_and_copy_g1m_to_main_memory() {
+    let Some(rom) = load_real_rom() else {
+        return;
+    };
+    // Test directly on the populated ROM (mixed .g1a, .g2m, and new .g1m files!)
+    let mut m = Machine::new();
+    m.load_rom(&rom);
+
+    // Install a valid .g1m containing a BASIC program "AAA0" (sorts first in PRGM) computing 40+2
+    // In Casio BASIC tokenization, '+' is 0x89.
+    let g1m = build_basic_g1m("AAA0", b"40\x892");
+    let res = m.fls0_write_file("M_TEST.g1m", &g1m).unwrap();
+    assert_eq!(res.filename, "M_TEST.g1m");
+
+    // One-click import from Storage Memory -> Main Memory and open PRGM!
+    m.import_fls0_g1m("M_TEST.g1m", true).unwrap();
+    assert_healthy(&m, "PRGM after import_fls0_g1m on populated ROM");
+
+    // Execute first program (AAA0 -> F1 EXE) and verify it prints 42 (not Syntax ERROR)!
+    tap_key(&mut m, KEY_F1, 20);
+    assert_healthy(&m, "Running AAA0 BASIC program");
+    let fb = framebuffer(&m);
+    // "42" renders in top-right (rows 0..7, cols 112..128) with zero error dialog box in middle rows
+    let top_right_lit: u32 = (0..7)
+        .map(|y| fb[y * 16 + 14].count_ones() + fb[y * 16 + 15].count_ones())
+        .sum();
+    let mid_lit: u32 = (16..48)
+        .flat_map(|y| (0..16).map(move |x| fb[y * 16 + x].count_ones()))
+        .sum();
+    assert!(
+        top_right_lit >= 15 && mid_lit == 0,
+        "Expected clean '42' result on LCD (top_right={top_right_lit}, mid={mid_lit}):\n{}",
+        render_ascii(&m)
+    );
+}

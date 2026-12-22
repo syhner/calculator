@@ -6,6 +6,7 @@ import initWasm, {
 } from "./wasm/calculator_wasm";
 import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
 import { DebuggerPanel } from "./debugger";
+import { FilesModal, isRomFile } from "./files";
 import { LcdRenderer } from "./lcd";
 import {
   clearAllSaved,
@@ -73,6 +74,19 @@ async function main() {
   const calcShell = document.getElementById("calc-shell") as HTMLElement;
   const dbgPanelEl = document.getElementById("debugger-panel") as HTMLElement;
   const usbModal = document.getElementById("usb-modal") as HTMLDialogElement;
+  const filesModalEl = document.getElementById("files-modal") as HTMLDialogElement;
+  const toastEl = document.getElementById("toast") as HTMLElement;
+
+  let toastTimer = 0;
+  function showToast(message: string, variant: "ok" | "error" = "ok") {
+    toastEl.textContent = message;
+    toastEl.classList.remove("hidden", "ok", "error");
+    toastEl.classList.add(variant);
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toastEl.classList.add("hidden");
+    }, 4500);
+  }
 
   const lcd = new LcdRenderer(canvas);
   let paused = false;
@@ -132,6 +146,22 @@ async function main() {
     },
     ac.signal,
   );
+  const filesModal = new FilesModal(
+    filesModalEl,
+    emu,
+    {
+      syncRtc: syncRtcFromHost,
+      refreshLcd: (force) => refreshLcd(force),
+      syncBacklight: (force) => syncBacklight(force),
+      unpause: () => {
+        paused = false;
+      },
+      onMachineReset: () => dbgPanel.onMachineReset(),
+      persistFlash: () => persistMachineIfUserRom(true),
+      showToast,
+    },
+    ac.signal,
+  );
   const keyButtons = new Map<string, HTMLButtonElement>();
   for (const k of ALL_KEYS) {
     const btn = document.querySelector<HTMLButtonElement>(`[data-key-id="${k.id}"]`);
@@ -161,6 +191,7 @@ async function main() {
   window.addEventListener("keydown", (e) => {
     if (
       usbModal.open ||
+      filesModalEl.open ||
       document.activeElement instanceof HTMLInputElement ||
       document.activeElement instanceof HTMLSelectElement
     ) {
@@ -224,8 +255,18 @@ async function main() {
   calcShell.addEventListener("drop", (e) => {
     e.preventDefault();
     calcShell.classList.remove("drop-target");
-    const file = e.dataTransfer?.files?.[0];
-    if (file) void loadRomFile(file);
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length === 0) return;
+    if (files.length === 1 && isRomFile(files[0])) {
+      void loadRomFile(files[0]);
+    } else {
+      void filesModal.installFiles(files, true);
+    }
+  });
+
+  document.getElementById("btn-files")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    filesModal.open();
   });
 
   // Topbar actions: Load ROM dropdown (Upload file / Test ROM) & Download ROM

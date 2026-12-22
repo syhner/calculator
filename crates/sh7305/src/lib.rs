@@ -11,6 +11,7 @@ pub mod debug;
 pub mod disasm;
 pub mod dsp;
 pub mod etmu;
+pub mod fls0;
 pub mod gpio;
 pub mod intc;
 pub mod keysc;
@@ -266,6 +267,225 @@ impl Machine {
     /// Returns and clears the bitmask of 64 KiB flash sectors modified since last check.
     pub fn take_flash_dirty(&mut self) -> u64 {
         self.bus.take_flash_dirty()
+    }
+
+    /// Lists all active files and storage stats in `fls0` Storage Memory.
+    pub fn fls0_list(&self) -> fls0::Fls0Listing {
+        fls0::list_files(&self.bus.flash)
+    }
+
+    /// Lists all active files and storage stats in `fls0` as JSON.
+    pub fn fls0_list_json(&self) -> String {
+        fls0::listing_to_json(&self.fls0_list())
+    }
+
+    /// Reads an active file from `fls0` Storage Memory.
+    pub fn fls0_read_file(&self, name: &str) -> Result<Vec<u8>, String> {
+        fls0::read_file(&self.bus.flash, name)
+    }
+
+    /// Installs or replaces a file (`.g1a`, `.g1m`, `.g2m`, etc.) in `fls0` Storage Memory.
+    pub fn fls0_write_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+    ) -> Result<fls0::InstallResult, String> {
+        let res = fls0::write_file(
+            &mut self.bus.flash,
+            &mut self.bus.flash_dirty_sectors,
+            name,
+            data,
+        )?;
+        self.bus.icache.invalidate_all();
+        self.bus.ocache.invalidate_all();
+        Ok(res)
+    }
+
+    /// Deletes an active file from `fls0` Storage Memory.
+    pub fn fls0_delete_file(&mut self, name: &str) -> Result<bool, String> {
+        let deleted =
+            fls0::delete_file(&mut self.bus.flash, &mut self.bus.flash_dirty_sectors, name)?;
+        if deleted {
+            self.bus.icache.invalidate_all();
+            self.bus.ocache.invalidate_all();
+        }
+        Ok(deleted)
+    }
+
+    /// Compacts `fls0` Storage Memory, reclaiming space from deleted files.
+    pub fn fls0_optimize(&mut self) -> Result<(), String> {
+        fls0::optimize(&mut self.bus.flash, &mut self.bus.flash_dirty_sectors)?;
+        self.bus.icache.invalidate_all();
+        self.bus.ocache.invalidate_all();
+        Ok(())
+    }
+
+    /// Fast-forwards emulation up to `max_frames` (at 60 Hz) until Casio OS reaches idle SLEEP
+    /// with a lit LCD (e.g., Main Menu after reset). Returns true if idle was reached.
+    pub fn boot_to_idle(&mut self, max_frames: u32) -> bool {
+        let mut fb = [0u8; LCD_HEIGHT * LCD_VISIBLE_COLS];
+        for _ in 0..max_frames {
+            let cyc = self.cpu_hz() / 60;
+            self.step_cycles(cyc);
+            if self.cpu.sleeping && self.bus.lcd.is_on() {
+                self.copy_framebuffer(&mut fb);
+                let lit: u32 = fb.iter().map(|b| b.count_ones()).sum();
+                if lit > 200 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn run_frames_internal(&mut self, frames: usize) {
+        for _ in 0..frames {
+            let cyc = self.cpu_hz() / 60;
+            self.step_cycles(cyc);
+        }
+    }
+
+    fn tap_key_internal(&mut self, key: (u8, u8), settle_frames: usize) {
+        self.set_key(key.0, key.1, true);
+        self.run_frames_internal(3);
+        self.set_key(key.0, key.1, false);
+        self.run_frames_internal(settle_frames);
+    }
+
+    /// Reboots Casio OS to Main Menu and launches an installed root `.g1a` add-in by filename.
+    ///
+    /// Casio fx-9860GII OS assigns Main Menu shortcut keys `H..=Z` to root `.g1a` files
+    /// in their `fls0` directory order.
+    pub fn launch_fls0_addin(&mut self, name: &str) -> Result<(), String> {
+        if self.using_test_rom {
+            return Err("Load a calculator ROM before running .g1a add-ins.".to_string());
+        }
+        let listing = self.fls0_list();
+        let target = name.trim();
+        let root_addins: Vec<&fls0::Fls0FileEntry> = listing
+            .files
+            .iter()
+            .filter(|f| f.folder.is_none() && f.addin.is_some())
+            .collect();
+        let idx = root_addins
+            .iter()
+            .position(|f| f.name.eq_ignore_ascii_case(target))
+            .ok_or_else(|| {
+                format!("Valid .g1a add-in '{target}' not found in Storage Memory root.")
+            })?;
+
+        // Casio fx-9860GII Main Menu has 16 built-in icons (4 rows × 4 cols: 1..9, A..G).
+        // Add-ins 0..=4 map directly to non-digit shortcut keys H..=L; add-ins >= 5 use grid navigation.
+        const DIRECT_SHORTCUTS: [(u8, u8); 5] = [
+            (5, 5), // H (F<->D)
+            (5, 4), // I (()
+            (5, 3), // J ())
+            (5, 2), // K (,)
+            (5, 1), // L (->)
+        ];
+        const KEY_DOWN: (u8, u8) = (7, 2);
+        const KEY_RIGHT: (u8, u8) = (7, 1);
+        const KEY_EXE: (u8, u8) = (1, 2);
+
+        self.reset();
+        if !self.boot_to_idle(240) {
+            return Err("Calculator ROM did not reach Main Menu after reset.".to_string());
+        }
+        self.run_frames_internal(10);
+        if let Some(&shortcut) = DIRECT_SHORTCUTS.get(idx) {
+            self.tap_key_internal(shortcut, 25);
+        } else {
+            let row = 4 + (idx / 4);
+            let col = idx % 4;
+            for _ in 0..row {
+                self.tap_key_internal(KEY_DOWN, 5);
+            }
+            for _ in 0..col {
+                self.tap_key_internal(KEY_RIGHT, 5);
+            }
+            self.tap_key_internal(KEY_EXE, 25);
+        }
+        Ok(())
+    }
+
+    /// Imports a root `.g1m`/`.g2m` file from `fls0` into Casio OS Main Memory via
+    /// `MEMORY (F) -> F2 (Storage Mem) -> F1 (SEL) -> F2 (COPY)`.
+    ///
+    /// If `open_prgm` is true and the file contains at least one `PROGRAM` item, navigates
+    /// directly to `PRGM (B)` afterward so the user can immediately run it.
+    pub fn import_fls0_g1m(&mut self, name: &str, open_prgm: bool) -> Result<(), String> {
+        if self.using_test_rom {
+            return Err("Load a calculator ROM before importing .g1m files.".to_string());
+        }
+        let listing = self.fls0_list();
+        let target = name.trim();
+        let entry = listing
+            .files
+            .iter()
+            .find(|f| f.folder.is_none() && f.name.eq_ignore_ascii_case(target))
+            .ok_or_else(|| format!("File '{target}' not found in Storage Memory root."))?;
+        let has_program = entry
+            .g1m_items
+            .iter()
+            .any(|it| it.object_type.eq_ignore_ascii_case("PROGRAM"));
+
+        // Casio OS Storage Memory lists root folders first (alphabetically), then root files (alphabetically, ASCII case-insensitive).
+        let mut folders = listing.root_folders.clone();
+        folders.sort_by_key(|a| a.to_ascii_uppercase());
+        folders.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+        let mut root_files: Vec<&str> = listing
+            .files
+            .iter()
+            .filter(|f| f.folder.is_none())
+            .map(|f| f.name.as_str())
+            .collect();
+        root_files.sort_by_key(|a| a.to_ascii_uppercase());
+
+        let file_row = root_files
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(target))
+            .ok_or_else(|| format!("File '{target}' not found in root Storage Memory."))?;
+        let total_downs = folders.len() + file_row;
+
+        const KEY_MENU: (u8, u8) = (8, 3);
+        const KEY_F: (u8, u8) = (6, 1); // MEMORY
+        const KEY_B: (u8, u8) = (6, 5); // PRGM
+        const KEY_F1: (u8, u8) = (9, 6);
+        const KEY_F2: (u8, u8) = (9, 5);
+        const KEY_DOWN: (u8, u8) = (7, 2);
+        const KEY_EXIT: (u8, u8) = (7, 3);
+
+        self.reset();
+        if !self.boot_to_idle(240) {
+            return Err("Calculator ROM did not reach Main Menu after reset.".to_string());
+        }
+        self.run_frames_internal(10);
+
+        // Open MEMORY (F) -> F2 (Storage Mem)
+        self.tap_key_internal(KEY_F, 15);
+        self.tap_key_internal(KEY_F2, 15);
+
+        // Move highlight to target row
+        for _ in 0..total_downs {
+            self.tap_key_internal(KEY_DOWN, 5);
+        }
+        // F1 (SEL) -> F2 (COPY)
+        self.tap_key_internal(KEY_F1, 10);
+        self.tap_key_internal(KEY_F2, 20);
+        // If Casio OS prompts "Overwrite? F1:Yes F6:No" (for each existing item), press F1 a few times safely
+        // (on the "Complete! Press:[EXIT]" dialog, F1 is ignored while EXIT dismisses it).
+        let overwrite_presses = entry.g1m_items.len().clamp(1, 16);
+        for _ in 0..overwrite_presses {
+            self.tap_key_internal(KEY_F1, 10);
+        }
+        self.tap_key_internal(KEY_EXIT, 12);
+        self.tap_key_internal(KEY_MENU, 15);
+
+        if open_prgm && has_program {
+            self.tap_key_internal(KEY_B, 15);
+        }
+        Ok(())
     }
 }
 

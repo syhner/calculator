@@ -291,6 +291,51 @@ impl Emulator {
         self.machine.take_flash_dirty() != 0
     }
 
+    pub fn fls0_list_json(&self) -> String {
+        self.machine.fls0_list_json()
+    }
+
+    pub fn fls0_write_file(&mut self, name: &str, data: &[u8]) -> Result<String, JsValue> {
+        self.machine
+            .fls0_write_file(name, data)
+            .map(|r| sh7305::fls0::install_result_to_json(&r))
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn fls0_read_file(&self, name: &str) -> Result<Vec<u8>, JsValue> {
+        self.machine
+            .fls0_read_file(name)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn fls0_delete_file(&mut self, name: &str) -> Result<bool, JsValue> {
+        self.machine
+            .fls0_delete_file(name)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn fls0_optimize(&mut self) -> Result<(), JsValue> {
+        self.machine
+            .fls0_optimize()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn boot_to_idle(&mut self, max_frames: u32) -> bool {
+        self.machine.boot_to_idle(max_frames)
+    }
+
+    pub fn launch_fls0_addin(&mut self, name: &str) -> Result<(), JsValue> {
+        self.machine
+            .launch_fls0_addin(name)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn import_fls0_g1m(&mut self, name: &str, open_prgm: bool) -> Result<(), JsValue> {
+        self.machine
+            .import_fls0_g1m(name, open_prgm)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     pub fn export_state(&self) -> Vec<u8> {
         self.machine.export_state()
     }
