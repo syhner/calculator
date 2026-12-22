@@ -7,8 +7,8 @@ import {
   loadSavedRam,
   loadSavedRom,
   loadSavedState,
-  saveRom,
-  saveState,
+  replaceRom,
+  saveSnapshot,
 } from "./storage";
 
 // Cap per-frame delta so backgrounded tabs don't cause giant catch-up bursts
@@ -139,8 +139,9 @@ async function main() {
     syncRtcFromHost();
     romBadge.textContent = file.name;
     romBadge.classList.add("user-rom");
-    await clearSavedState().catch(() => {});
-    await saveRom(file.name, bytes).catch((err) => console.warn(err));
+    await runExclusiveStorageOp(() => replaceRom(file.name, bytes)).catch((err) =>
+      console.warn(err),
+    );
     refreshLcd(true);
     refreshDebugger();
   }
@@ -182,7 +183,7 @@ async function main() {
   document.getElementById("btn-reset")!.addEventListener("click", () => {
     emu.reset();
     syncRtcFromHost();
-    void clearSavedState().catch(() => {});
+    void runExclusiveStorageOp(() => clearSavedState()).catch(() => {});
     refreshLcd(true);
     refreshDebugger();
   });
@@ -222,31 +223,78 @@ async function main() {
   });
 
   document.getElementById("dbg-clear-storage")!.addEventListener("click", async () => {
-    await clearAllSaved();
     emu.load_test_rom();
     syncRtcFromHost();
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
     refreshLcd(true);
     refreshDebugger();
+    await runExclusiveStorageOp(() => clearAllSaved()).catch((err) => console.warn(err));
   });
 
   dbgMemAddr.addEventListener("change", () => refreshDebugger());
 
-  // Persist full savestate + dirty NOR flash (fls0) when backgrounding/closing and periodically
-  const persistMachineIfUserRom = async (forceFlash = false) => {
-    if (emu.is_using_test_rom()) return;
-    await saveState(emu.export_state()).catch(() => {});
-    if (forceFlash || emu.take_flash_dirty()) {
-      await saveRom(currentRomName, emu.export_flash()).catch(() => {});
+  // Serialize IndexedDB writes and pair savestate + dirty NOR flash (`fls0`) in one transaction.
+  let storageEpoch = 0;
+  let flashDirty = false;
+  let storageTail: Promise<void> = Promise.resolve();
+  let storageInFlight = false;
+  let persistPending = false;
+
+  const finishStorageTask = (done: Promise<void>) => {
+    if (storageTail !== done) return;
+    storageInFlight = false;
+    if (persistPending) {
+      persistPending = false;
+      void persistMachineIfUserRom(false);
     }
+  };
+
+  const runExclusiveStorageOp = (op: () => Promise<void>): Promise<void> => {
+    storageEpoch++;
+    flashDirty = false;
+    persistPending = false;
+    storageInFlight = true;
+    const run = storageTail.then(op, op);
+    const done = run.finally(() => finishStorageTask(done));
+    storageTail = done;
+    return run;
+  };
+
+  const persistMachineIfUserRom = (forceFlash = false): Promise<void> => {
+    if (emu.is_using_test_rom()) return Promise.resolve();
+    if (forceFlash || emu.take_flash_dirty()) {
+      flashDirty = true;
+    }
+    if (storageInFlight) {
+      persistPending = true;
+      return storageTail;
+    }
+
+    const epoch = storageEpoch;
+    const includeFlash = flashDirty;
+    const stateBytes = emu.export_state();
+    const romSnapshot = includeFlash
+      ? { name: currentRomName, bytes: emu.export_flash() }
+      : undefined;
+    flashDirty = false;
+    storageInFlight = true;
+
+    const run = saveSnapshot(stateBytes, romSnapshot).catch(() => {
+      if (includeFlash && epoch === storageEpoch) {
+        flashDirty = true;
+      }
+    });
+    const done = run.finally(() => finishStorageTask(done));
+    storageTail = done;
+    return run;
   };
   window.addEventListener("pagehide", () => void persistMachineIfUserRom(false));
   window.addEventListener("beforeunload", () => void persistMachineIfUserRom(false));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") void persistMachineIfUserRom(false);
   });
-  window.setInterval(() => void persistMachineIfUserRom(false), 10_000);
+  const persistIntervalId = window.setInterval(() => void persistMachineIfUserRom(false), 10_000);
 
   // Prevent toolbar buttons from retaining focus and intercepting keyboard shortcuts
   for (const el of document.querySelectorAll<HTMLButtonElement>(".topbar button")) {
@@ -345,6 +393,7 @@ async function main() {
   const hot = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;
   hot?.dispose(() => {
     cancelAnimationFrame(rafId);
+    clearInterval(persistIntervalId);
     ac.abort();
   });
 

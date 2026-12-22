@@ -7,8 +7,11 @@ const DB_NAME = "sh7305-calculator";
 const DB_VERSION = 1;
 const STORE = "state";
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -16,18 +19,33 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
-async function putBlob(key: string, value: unknown): Promise<void> {
+async function runWriteTx(mutate: (store: IDBObjectStore) => void): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
-    tx.objectStore(STORE).put(value, key);
+    mutate(tx.objectStore(STORE));
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -46,24 +64,31 @@ export interface StoredRom {
   bytes: Uint8Array;
 }
 
-export async function saveRom(name: string, bytes: Uint8Array): Promise<void> {
-  await putBlob("rom", { name, bytes } satisfies StoredRom);
+/** Atomically replaces the stored ROM and clears any stale savestate/RAM snapshot. */
+export async function replaceRom(name: string, bytes: Uint8Array): Promise<void> {
+  await runWriteTx((store) => {
+    store.delete("state");
+    store.delete("ram");
+    store.put({ name, bytes } satisfies StoredRom, "rom");
+  });
+}
+
+/** Atomically persists a savestate and, when dirty, the matching NOR flash image. */
+export async function saveSnapshot(state: Uint8Array, rom?: StoredRom): Promise<void> {
+  await runWriteTx((store) => {
+    store.put(state, "state");
+    if (rom) {
+      store.put(rom, "rom");
+    }
+  });
 }
 
 export async function loadSavedRom(): Promise<StoredRom | null> {
   return getBlob<StoredRom>("rom");
 }
 
-export async function saveRam(bytes: Uint8Array): Promise<void> {
-  await putBlob("ram", bytes);
-}
-
 export async function loadSavedRam(): Promise<Uint8Array | null> {
   return getBlob<Uint8Array>("ram");
-}
-
-export async function saveState(bytes: Uint8Array): Promise<void> {
-  await putBlob("state", bytes);
 }
 
 export async function loadSavedState(): Promise<Uint8Array | null> {
@@ -71,22 +96,14 @@ export async function loadSavedState(): Promise<Uint8Array | null> {
 }
 
 export async function clearSavedState(): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, "readwrite");
-    tx.objectStore(STORE).delete("state");
-    tx.objectStore(STORE).delete("ram");
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+  await runWriteTx((store) => {
+    store.delete("state");
+    store.delete("ram");
   });
 }
 
 export async function clearAllSaved(): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, "readwrite");
-    tx.objectStore(STORE).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+  await runWriteTx((store) => {
+    store.clear();
   });
 }
