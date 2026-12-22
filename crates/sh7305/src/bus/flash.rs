@@ -3,7 +3,7 @@
 use super::Bus;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum FlashState {
+pub(crate) enum FlashState {
     ReadArray,
     Unlock1,
     Unlock2,

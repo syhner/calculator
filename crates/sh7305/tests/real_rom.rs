@@ -605,6 +605,370 @@ fn real_rom_savestate_instant_resume() {
     );
 }
 
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, max_exclusive: usize) -> usize {
+        (self.next_u64() as usize) % max_exclusive
+    }
+}
+
+/// All 52 physical keypad matrix coordinates matching `web/src/keypad.ts`.
+const ALL_PHYSICAL_KEYS: &[(u8, u8)] = &[
+    // F1..F6
+    (9, 6),
+    (9, 5),
+    (9, 4),
+    (9, 3),
+    (9, 2),
+    (9, 1),
+    // SHIFT, OPTN, VARS, MENU, UP, LEFT
+    (8, 6),
+    (8, 5),
+    (8, 4),
+    (8, 3),
+    (8, 1),
+    (8, 2),
+    // ALPHA, x^2, ^, EXIT, DOWN, RIGHT
+    (7, 6),
+    (7, 5),
+    (7, 4),
+    (7, 3),
+    (7, 2),
+    (7, 1),
+    // XTT, log, ln, sin, cos, tan
+    (6, 6),
+    (6, 5),
+    (6, 4),
+    (6, 3),
+    (6, 2),
+    (6, 1),
+    // a b/c, F<->D, (, ), ,, ->
+    (5, 6),
+    (5, 5),
+    (5, 4),
+    (5, 3),
+    (5, 2),
+    (5, 1),
+    // 7, 8, 9, DEL, AC/ON
+    (4, 6),
+    (4, 5),
+    (4, 4),
+    (4, 3),
+    (0, 0),
+    // 4, 5, 6, *, /
+    (3, 6),
+    (3, 5),
+    (3, 4),
+    (3, 3),
+    (3, 2),
+    // 1, 2, 3, +, -
+    (2, 6),
+    (2, 5),
+    (2, 4),
+    (2, 3),
+    (2, 2),
+    // 0, ., EXP, (-), EXE
+    (1, 6),
+    (1, 5),
+    (1, 4),
+    (1, 3),
+    (1, 2),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum ChaosAction {
+    PressKey((u8, u8)),
+    ReleaseKey((u8, u8)),
+    ClearKeys,
+    /// Clean single-key tap (press -> short hold -> release) so Casio OS actually enters apps/add-ins.
+    TapKey {
+        key: (u8, u8),
+        hold_cycles: u32,
+        settle_cycles: u32,
+    },
+    /// Power off (SHIFT + AC/ON) or wake (AC/ON).
+    PowerToggle {
+        wake_only: bool,
+    },
+    RtcJump {
+        year: u16,
+        month: u8,
+        day: u8,
+        weekday: u8,
+        hour: u8,
+        min: u8,
+        sec: u8,
+    },
+    StepCycles(u32),
+    StepInstructions(u8),
+}
+
+fn next_chaos_action(rng: &mut Xorshift64, held: &mut Vec<(u8, u8)>, cpu_hz: u32) -> ChaosAction {
+    let ms_cycles = |ms: u64| ((ms * cpu_hz as u64) / 1000).max(1) as u32;
+    match rng.range(100) {
+        0..=29 => {
+            held.clear();
+            let key = ALL_PHYSICAL_KEYS[rng.range(ALL_PHYSICAL_KEYS.len())];
+            // Mix realistic frame-length holds with short sub-frame holds
+            let hold_cycles = ms_cycles((rng.range(45) + 15) as u64);
+            let settle_cycles = match rng.range(4) {
+                0 => (rng.range(2048) + 1) as u32, // Stop mid-handler (active CPU, not sleeping!)
+                _ => ms_cycles((rng.range(120) + 16) as u64),
+            };
+            ChaosAction::TapKey {
+                key,
+                hold_cycles,
+                settle_cycles,
+            }
+        }
+        30..=44 => {
+            let key = ALL_PHYSICAL_KEYS[rng.range(ALL_PHYSICAL_KEYS.len())];
+            if !held.contains(&key) {
+                held.push(key);
+            }
+            ChaosAction::PressKey(key)
+        }
+        45..=57 if !held.is_empty() => {
+            let idx = rng.range(held.len());
+            let key = held.swap_remove(idx);
+            ChaosAction::ReleaseKey(key)
+        }
+        58..=63 => {
+            held.clear();
+            ChaosAction::ClearKeys
+        }
+        64..=66 => {
+            held.clear();
+            ChaosAction::PowerToggle {
+                wake_only: rng.range(2) == 0,
+            }
+        }
+        67..=69 => {
+            // Exercise leap day, year boundary, midnight, and arbitrary dates
+            const DATES: &[(u16, u8, u8, u8, u8, u8, u8)] = &[
+                (2024, 2, 28, 3, 23, 59, 58),
+                (2024, 2, 29, 4, 23, 59, 59),
+                (2026, 12, 31, 4, 23, 59, 58),
+                (2026, 1, 1, 4, 0, 0, 0),
+                (2030, 6, 15, 6, 12, 34, 56),
+            ];
+            let (year, month, day, weekday, hour, min, sec) = DATES[rng.range(DATES.len())];
+            ChaosAction::RtcJump {
+                year,
+                month,
+                day,
+                weekday,
+                hour,
+                min,
+                sec,
+            }
+        }
+        70..=77 => {
+            // Debugger-style single-instruction stepping (1..=16 instructions)
+            ChaosAction::StepInstructions((rng.range(16) + 1) as u8)
+        }
+        78..=87 => {
+            // Tiny sub-frame chunk (1..=4096 cycles) crossing CHUNK=128 boundaries
+            ChaosAction::StepCycles((rng.range(4096) + 1) as u32)
+        }
+        88..=96 => {
+            // Jittery rAF frame budget (~4 ms .. 25 ms)
+            ChaosAction::StepCycles(ms_cycles((rng.range(22) + 4) as u64))
+        }
+        _ => {
+            // Backgrounded-tab 50 ms catch-up burst
+            ChaosAction::StepCycles(ms_cycles(50))
+        }
+    }
+}
+
+fn apply_chaos_action(m: &mut Machine, action: ChaosAction) {
+    match action {
+        ChaosAction::PressKey((r, c)) => m.set_key(r, c, true),
+        ChaosAction::ReleaseKey((r, c)) => m.set_key(r, c, false),
+        ChaosAction::ClearKeys => m.clear_keys(),
+        ChaosAction::TapKey {
+            key: (r, c),
+            hold_cycles,
+            settle_cycles,
+        } => {
+            m.clear_keys();
+            m.set_key(r, c, true);
+            m.step_cycles(hold_cycles);
+            m.set_key(r, c, false);
+            m.step_cycles(settle_cycles);
+        }
+        ChaosAction::PowerToggle { wake_only } => {
+            m.clear_keys();
+            if wake_only {
+                tap_key(m, KEY_AC, 20);
+            } else {
+                tap_key(m, KEY_SHIFT, 4);
+                tap_key(m, KEY_AC, 20);
+            }
+        }
+        ChaosAction::RtcJump {
+            year,
+            month,
+            day,
+            weekday,
+            hour,
+            min,
+            sec,
+        } => m.set_rtc_datetime(year, month, day, weekday, hour, min, sec),
+        ChaosAction::StepCycles(c) => {
+            m.step_cycles(c);
+        }
+        ChaosAction::StepInstructions(n) => {
+            for _ in 0..n {
+                m.step_instruction();
+            }
+        }
+    }
+}
+
+fn assert_machines_equivalent(a: &Machine, b: &Machine, context: &str) {
+    assert_eq!(a.cpu.pc, b.cpu.pc, "[{context}] PC diverged");
+    assert_eq!(a.cpu.sr, b.cpu.sr, "[{context}] SR diverged");
+    assert_eq!(a.cpu.r, b.cpu.r, "[{context}] GPRs diverged");
+    assert_eq!(a.cpu.cycles, b.cpu.cycles, "[{context}] cycles diverged");
+    assert_eq!(
+        a.cpu.sleeping, b.cpu.sleeping,
+        "[{context}] sleeping diverged"
+    );
+    assert_eq!(a.cpu.halted, b.cpu.halted, "[{context}] halted diverged");
+    assert_eq!(a.cpu_hz(), b.cpu_hz(), "[{context}] cpu_hz diverged");
+    assert_eq!(
+        a.is_backlight_on(),
+        b.is_backlight_on(),
+        "[{context}] backlight diverged"
+    );
+    assert_eq!(a.bus.expevt, b.bus.expevt, "[{context}] expevt diverged");
+    assert_eq!(
+        framebuffer(a),
+        framebuffer(b),
+        "[{context}] framebuffer diverged"
+    );
+}
+
+fn flush_caches_for_savestate_baseline(m: &mut Machine) {
+    // Mirrors export_state/import_state's documented contract: dirty O-cache lines are
+    // written back to RAM and both caches start cold after restore.
+    let ram = &mut m.bus.ram;
+    m.bus.ocache.writeback_all(|line_paddr, line| {
+        if (0x0800_0000..0x0810_0000).contains(&line_paddr) {
+            let off = ((line_paddr - 0x0800_0000) as usize) % ram.len();
+            if off + line.len() <= ram.len() {
+                ram[off..off + line.len()].copy_from_slice(line);
+            }
+        }
+    });
+    m.bus.ocache.invalidate_all();
+    m.bus.icache.invalidate_all();
+}
+
+#[test]
+fn real_rom_seeded_chaos_simulation() {
+    let Some(rom) = load_real_rom() else {
+        return;
+    };
+
+    let seeds: Vec<u64> = match std::env::var("SH7305_CHAOS_SEED") {
+        Ok(val) => vec![val.parse().expect("SH7305_CHAOS_SEED must be a u64")],
+        Err(_) => vec![0xCAFE_BABE_0001, 0xDEAD_BEEF_0002, 0x1234_5678_0003],
+    };
+    let steps: usize = std::env::var("SH7305_CHAOS_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(180);
+
+    for seed in seeds {
+        let mut rng = Xorshift64::new(seed);
+        let mut m = boot_to_main_menu(&rom);
+        let mut held: Vec<(u8, u8)> = Vec::new();
+        // `(baseline_with_flushed_caches, restored_from_savestate, remaining_steps)`
+        let mut twin: Option<(Machine, Machine, usize)> = None;
+        let mut seen_fbs = std::collections::HashSet::new();
+        seen_fbs.insert(framebuffer(&m));
+        let mut active_snapshots = 0usize;
+
+        for step in 0..steps {
+            let ctx = format!("chaos seed=0x{seed:016X} step={step}");
+
+            // Snapshot into a twin both on a periodic schedule AND opportunistically while the CPU is actively executing
+            let should_snapshot = twin.is_none()
+                && step > 0
+                && (step % 50 == 0
+                    || (!m.cpu.sleeping && active_snapshots < 6 && rng.range(5) == 0));
+            if should_snapshot {
+                if !m.cpu.sleeping {
+                    active_snapshots += 1;
+                }
+                // Release held keys before snapshot (import_state intentionally clears live keys)
+                m.clear_keys();
+                held.clear();
+                let blob = m.export_state();
+                let mut baseline = m.clone();
+                flush_caches_for_savestate_baseline(&mut baseline);
+                let mut restored = Machine::new();
+                restored.load_rom(m.export_flash());
+                restored
+                    .import_state(&blob)
+                    .unwrap_or_else(|e| panic!("[{ctx}] import_state failed: {e}"));
+                assert_machines_equivalent(
+                    &baseline,
+                    &restored,
+                    &format!("{ctx} immediate restore"),
+                );
+                twin = Some((baseline, restored, 15));
+            }
+
+            let action = next_chaos_action(&mut rng, &mut held, m.cpu_hz());
+            apply_chaos_action(&mut m, action);
+            assert_healthy(&m, &format!("{ctx} action={action:?}"));
+            seen_fbs.insert(framebuffer(&m));
+
+            if let Some((mut base, mut rest, remaining)) = twin.take() {
+                apply_chaos_action(&mut base, action);
+                apply_chaos_action(&mut rest, action);
+                assert_healthy(&rest, &format!("{ctx} twin action={action:?}"));
+                assert_machines_equivalent(&base, &rest, &format!("{ctx} twin action={action:?}"));
+                if remaining > 1 {
+                    twin = Some((base, rest, remaining - 1));
+                }
+            }
+        }
+
+        assert!(
+            seen_fbs.len() >= 3,
+            "chaos seed=0x{seed:016X} only visited {} distinct screens; expected broader OS exploration",
+            seen_fbs.len()
+        );
+
+        // Verify cold reboot from the current NOR flash image still boots cleanly
+        let flash_after = m.export_flash().to_vec();
+        let _rebooted = boot_to_main_menu(&flash_after);
+    }
+}
+
 #[test]
 #[ignore]
 fn inspect_menu_shortcuts() {

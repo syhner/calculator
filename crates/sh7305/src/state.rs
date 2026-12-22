@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::Machine;
-use crate::bus::TlbEntry;
+use crate::bus::{FlashState, TlbEntry};
 use crate::cpg::MAX_CPU_HZ;
 use crate::cpu::{SR_RF_MASK, SR_VALID_MASK};
 use crate::dsp::Dsp;
@@ -16,8 +16,10 @@ use crate::intc::{IMR_VALID_MASK, INTMSK00_VALID_MASK};
 use crate::lcd::{LCD_HEIGHT, LCD_RAM_COLS};
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const MAX_WDT_ACC: u64 = MAX_CPU_HZ * 8192;
+const MAX_KEYSC_MANUAL_SCAN_REM: u32 = 512;
+const MAX_FLASH_WRITE_BUFFER: usize = 32;
 
 fn validate_header(r: &mut Reader<'_>) -> Result<(), &'static str> {
     if r.take(8)? != MAGIC {
@@ -132,6 +134,111 @@ fn validate_bcd_carry(carry: i32) -> Result<(), &'static str> {
         return Err("invalid bcd carry");
     }
     Ok(())
+}
+
+fn write_flash_state(w: &mut Writer, state: &FlashState) {
+    let write_entries = |w: &mut Writer, entries: &[(u32, u16, usize)]| {
+        w.u8(entries.len() as u8);
+        for &(addr, val, width) in entries {
+            w.u32(addr);
+            w.u16(val);
+            w.u8(width as u8);
+        }
+    };
+    match state {
+        FlashState::ReadArray => w.u8(0),
+        FlashState::Unlock1 => w.u8(1),
+        FlashState::Unlock2 => w.u8(2),
+        FlashState::Autoselect => w.u8(3),
+        FlashState::CfiQuery => w.u8(4),
+        FlashState::Program => w.u8(5),
+        FlashState::ProgramError { status } => {
+            w.u8(6);
+            w.u16(*status);
+        }
+        FlashState::UnlockBypass => w.u8(7),
+        FlashState::UnlockBypassProgram => w.u8(8),
+        FlashState::UnlockBypassErase => w.u8(9),
+        FlashState::UnlockBypassReset => w.u8(10),
+        FlashState::WriteBufferCount { bypass } => {
+            w.u8(11);
+            w.bool(*bypass);
+        }
+        FlashState::WriteBufferData {
+            bypass,
+            remaining,
+            entries,
+        } => {
+            w.u8(12);
+            w.bool(*bypass);
+            w.u8(*remaining as u8);
+            write_entries(w, entries);
+        }
+        FlashState::WriteBufferConfirm { bypass, entries } => {
+            w.u8(13);
+            w.bool(*bypass);
+            write_entries(w, entries);
+        }
+        FlashState::EraseSetup => w.u8(14),
+        FlashState::EraseUnlock1 => w.u8(15),
+        FlashState::EraseUnlock2 => w.u8(16),
+    }
+}
+
+fn read_flash_state(r: &mut Reader<'_>) -> Result<FlashState, &'static str> {
+    let read_entries = |r: &mut Reader<'_>| -> Result<Vec<(u32, u16, usize)>, &'static str> {
+        let len = r.u8()? as usize;
+        if len > MAX_FLASH_WRITE_BUFFER {
+            return Err("invalid flash write buffer length");
+        }
+        let mut entries = Vec::with_capacity(len);
+        for _ in 0..len {
+            let addr = r.u32()?;
+            let val = r.u16()?;
+            let width = r.u8()? as usize;
+            if width != 1 && width != 2 {
+                return Err("invalid flash write width");
+            }
+            entries.push((addr, val, width));
+        }
+        Ok(entries)
+    };
+    match r.u8()? {
+        0 => Ok(FlashState::ReadArray),
+        1 => Ok(FlashState::Unlock1),
+        2 => Ok(FlashState::Unlock2),
+        3 => Ok(FlashState::Autoselect),
+        4 => Ok(FlashState::CfiQuery),
+        5 => Ok(FlashState::Program),
+        6 => Ok(FlashState::ProgramError { status: r.u16()? }),
+        7 => Ok(FlashState::UnlockBypass),
+        8 => Ok(FlashState::UnlockBypassProgram),
+        9 => Ok(FlashState::UnlockBypassErase),
+        10 => Ok(FlashState::UnlockBypassReset),
+        11 => Ok(FlashState::WriteBufferCount { bypass: r.bool()? }),
+        12 => {
+            let bypass = r.bool()?;
+            let remaining = r.u8()? as usize;
+            let entries = read_entries(r)?;
+            if remaining == 0 || remaining + entries.len() > MAX_FLASH_WRITE_BUFFER {
+                return Err("invalid flash write buffer remaining");
+            }
+            Ok(FlashState::WriteBufferData {
+                bypass,
+                remaining,
+                entries,
+            })
+        }
+        13 => {
+            let bypass = r.bool()?;
+            let entries = read_entries(r)?;
+            Ok(FlashState::WriteBufferConfirm { bypass, entries })
+        }
+        14 => Ok(FlashState::EraseSetup),
+        15 => Ok(FlashState::EraseUnlock1),
+        16 => Ok(FlashState::EraseUnlock2),
+        _ => Err("invalid flash state tag"),
+    }
 }
 
 struct Writer(Vec<u8>);
@@ -365,10 +472,11 @@ impl Machine {
         w.u8(0); // reserved
         w.u8(self.bus.lcd.contrast);
 
-        // KEYSC (save control regs only; release live pressed keys on restore)
+        // KEYSC (save control regs + pending forced scan timer; release live pressed keys on restore)
         for &r in &self.bus.keysc.regs {
             w.u16(r);
         }
+        w.u32(self.bus.keysc.manual_scan_rem);
 
         // TMU
         w.u8(self.bus.tmu.tstr);
@@ -483,7 +591,7 @@ impl Machine {
         }
         w.bool(self.bus.usb.vbus_connected);
 
-        // PMU, SDHI, and DMAC TE-read tracking
+        // PMU, SDHI, DMAC TE-read tracking, and NOR flash command FSM
         w.u16(self.bus.pmu_ctrl0);
         w.u16(self.bus.pmu_ctrl4);
         w.u8(self.bus.pmu_ctrl6);
@@ -492,6 +600,7 @@ impl Machine {
             w.u16(reg);
         }
         w.u8(self.bus.dmac_te_read);
+        write_flash_state(&mut w, &self.bus.flash_state);
 
         w.0
     }
@@ -680,10 +789,14 @@ impl Machine {
         next.bus.keysc.data.fill(0);
         next.bus.keysc.irq_pending = false;
         next.bus.keysc.scan_acc = 0;
-        next.bus.keysc.manual_scan_rem = 0;
         for reg in &mut next.bus.keysc.regs {
             *reg = r.u16()?;
         }
+        let manual_scan_rem = r.u32()?;
+        if manual_scan_rem > MAX_KEYSC_MANUAL_SCAN_REM {
+            return Err("invalid keysc manual scan timer");
+        }
+        next.bus.keysc.manual_scan_rem = manual_scan_rem;
         next.bus.keysc.update_irq();
 
         // TMU
@@ -871,7 +984,7 @@ impl Machine {
         }
         next.bus.usb.vbus_connected = r.bool()?;
 
-        // PMU, SDHI, and DMAC TE-read tracking
+        // PMU, SDHI, DMAC TE-read tracking, and NOR flash command FSM
         next.bus.pmu_ctrl0 = r.u16()?;
         next.bus.pmu_ctrl4 = r.u16()?;
         next.bus.pmu_ctrl6 = r.u8()?;
@@ -880,6 +993,7 @@ impl Machine {
             *reg = r.u16()?;
         }
         next.bus.dmac_te_read = r.u8()?;
+        next.bus.flash_state = read_flash_state(&mut r)?;
         if r.pos != data.len() {
             return Err("trailing savestate bytes");
         }
@@ -960,6 +1074,32 @@ mod tests {
         assert_eq!(m2.bus.pmu_mode, 0x05);
         assert_eq!(m2.bus.sdhi_regs[0x10], 0x031D);
         assert_eq!(m2.bus.dmac_te_read, 0x15);
+    }
+
+    #[test]
+    fn savestate_v6_preserves_mid_flash_command_and_keysc_manual_scan() {
+        let mut m1 = Machine::new();
+        m1.load_test_rom();
+        // Start a NOR flash program unlock sequence (Unlock1) and a forced KEYSC scan
+        m1.bus.write16(0xA000_0AAA, 0x00AA).unwrap();
+        m1.bus.write16(0xA44B_000C, 0x8000).unwrap(); // KIUCNTREG.EN
+        m1.bus.write16(0xA44B_0010, 0x0800).unwrap(); // KIUMODEREG forced scan
+
+        let blob = m1.export_state();
+
+        let mut m2 = Machine::new();
+        m2.load_test_rom();
+        m2.import_state(&blob).unwrap();
+
+        // Complete the NOR flash program sequence on restored machine and verify it commits
+        m2.bus.write16(0xA000_0554, 0x0055).unwrap();
+        m2.bus.write16(0xA000_0AAA, 0x00A0).unwrap();
+        m2.bus.write16(0xA028_0000, 0x1234).unwrap();
+        assert_eq!(m2.bus.read16(0xA028_0000).unwrap(), 0x1234);
+
+        // Forced KEYSC scan must complete after stepping 512 cycles (setting KIUINTREG bit 1)
+        m2.bus.keysc.tick(512, 29_491_200);
+        assert_eq!(m2.bus.read16(0xA44B_0014).unwrap() & 0x0002, 0x0002);
     }
 
     #[test]

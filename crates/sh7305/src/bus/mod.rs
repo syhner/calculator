@@ -21,7 +21,7 @@ use crate::scif::Scif;
 use crate::tmu::Tmu;
 use crate::usb::Usb;
 
-use flash::FlashState;
+pub(crate) use flash::FlashState;
 pub use mmu::TlbEntry;
 
 struct BusBacking<'a> {
@@ -147,7 +147,7 @@ pub struct Bus {
     pub wait_cycles: u32,
 
     // NOR flash command state machine (AMD/Spansion S29GL032N)
-    flash_state: FlashState,
+    pub(crate) flash_state: FlashState,
     /// Bitmask of 64 KiB flash sectors modified since last `load_rom` / `take_flash_dirty`.
     pub flash_dirty_sectors: u64,
 
