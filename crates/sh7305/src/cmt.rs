@@ -99,20 +99,25 @@ impl Cmt {
             let next = cur + (ticks as u64);
             if cur <= target && next >= target {
                 ch.cmcsr |= 0x8000; // CMF
-                if !free_running {
+                if !free_running || target == 0 {
                     ch.cmcnt = 0;
                 } else {
-                    let period = target + 1;
-                    ch.cmcnt = if period == 0 {
-                        0
+                    ch.cmcnt = ((next - target) % target) as u32;
+                }
+            } else if next > 0xFFFF_FFFF {
+                ch.cmcsr |= 0x4000; // OVF
+                let wrapped = next - 0x1_0000_0000;
+                if wrapped >= target {
+                    ch.cmcsr |= 0x8000; // CMF
+                    if !free_running || target == 0 {
+                        ch.cmcnt = 0;
                     } else {
-                        ((next - target) % period) as u32
-                    };
+                        ch.cmcnt = ((wrapped - target) % target) as u32;
+                    }
+                } else {
+                    ch.cmcnt = wrapped as u32;
                 }
             } else {
-                if next > 0xFFFF_FFFF {
-                    ch.cmcsr |= 0x4000; // OVF
-                }
                 ch.cmcnt = next as u32;
             }
         }

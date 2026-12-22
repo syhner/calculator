@@ -6,3 +6,7 @@ license.workspace = true
 description = "Clean-room SH-4A (SH7305) hardware emulator core for monochrome graphing calculators"
 
 [dependencies]
+
+[dev-dependencies]
+proptest = "1"
+proptest-state-machine = "0.9"

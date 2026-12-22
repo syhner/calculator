@@ -557,6 +557,7 @@ impl Machine {
         for reg in &mut next.bus.keysc.regs {
             *reg = r.u16()?;
         }
+        next.bus.keysc.update_irq();
 
         // TMU
         next.bus.tmu.tstr = r.u8()?;

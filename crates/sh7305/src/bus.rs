@@ -114,12 +114,16 @@ enum FlashState {
     UnlockBypassProgram,
     UnlockBypassErase,
     UnlockBypassReset,
-    WriteBufferCount,
+    WriteBufferCount {
+        bypass: bool,
+    },
     WriteBufferData {
+        bypass: bool,
         remaining: usize,
         entries: Vec<(u32, u16, usize)>,
     },
     WriteBufferConfirm {
+        bypass: bool,
         entries: Vec<(u32, u16, usize)>,
     },
     EraseSetup,
@@ -538,35 +542,43 @@ impl Bus {
         }
     }
 
-    /// `OCBI @Rn`: invalidate O-Cache line without write-back.
+    /// `OCBI @Rn`: invalidate O-Cache line without write-back (no-op on uncacheable P2/P4/C=0 addresses; verified on SH7305 silicon).
     pub fn ocbi(&mut self, vaddr: u32) -> Result<(), BusError> {
-        let paddr = self.translate(vaddr, false)?;
-        self.ocache.invalidate_line(paddr);
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable {
+            self.ocache.invalidate_line(paddr);
+        }
         Ok(())
     }
 
-    /// `OCBP @Rn`: write back dirty O-Cache line and invalidate.
+    /// `OCBP @Rn`: write back dirty O-Cache line and invalidate (no-op on uncacheable P2/P4/C=0 addresses; verified on SH7305 silicon).
     pub fn ocbp(&mut self, vaddr: u32) -> Result<(), BusError> {
-        let paddr = self.translate(vaddr, false)?;
-        let ram = &mut self.ram;
-        self.ocache
-            .purge_line(paddr, |base, line| Self::flush_cache_line(ram, base, line));
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable {
+            let ram = &mut self.ram;
+            self.ocache
+                .purge_line(paddr, |base, line| Self::flush_cache_line(ram, base, line));
+        }
         Ok(())
     }
 
-    /// `OCBWB @Rn`: write back dirty O-Cache line, keeping it valid.
+    /// `OCBWB @Rn`: write back dirty O-Cache line, keeping it valid (no-op on uncacheable P2/P4/C=0 addresses; verified on SH7305 silicon).
     pub fn ocbwb(&mut self, vaddr: u32) -> Result<(), BusError> {
-        let paddr = self.translate(vaddr, false)?;
-        let ram = &mut self.ram;
-        self.ocache
-            .writeback_line(paddr, |base, line| Self::flush_cache_line(ram, base, line));
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable {
+            let ram = &mut self.ram;
+            self.ocache
+                .writeback_line(paddr, |base, line| Self::flush_cache_line(ram, base, line));
+        }
         Ok(())
     }
 
-    /// `ICBI @Rn`: invalidate matching I-Cache line.
+    /// `ICBI @Rn`: invalidate matching I-Cache line (no-op on uncacheable P2/P4/C=0 addresses).
     pub fn icbi(&mut self, vaddr: u32) -> Result<(), BusError> {
-        let paddr = self.translate(vaddr, false)?;
-        self.icache.invalidate_line(paddr);
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        if cacheable {
+            self.icache.invalidate_line(paddr);
+        }
         Ok(())
     }
 
@@ -626,30 +638,19 @@ impl Bus {
                 is_write: false,
             });
         }
+        // User mode (SR.MD == 0) cannot execute from P1..P4 (0x8000_0000..0xFFFF_FFFF)
+        if !self.privileged && vaddr >= 0x8000_0000 {
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: false,
+            });
+        }
         // Fast path for P1/P2/P4 or MMU disabled
         let (paddr, cacheable) = if (0x8000_0000..0xA000_0000).contains(&vaddr) {
-            if !self.privileged {
-                return Err(BusError::AddressError {
-                    addr: vaddr,
-                    is_write: false,
-                });
-            }
             (vaddr & 0x1FFF_FFFF, true)
         } else if (0xA000_0000..0xC000_0000).contains(&vaddr) {
-            if !self.privileged {
-                return Err(BusError::AddressError {
-                    addr: vaddr,
-                    is_write: false,
-                });
-            }
             (vaddr & 0x1FFF_FFFF, false)
         } else if vaddr >= 0xE000_0000 {
-            if !self.privileged {
-                return Err(BusError::AddressError {
-                    addr: vaddr,
-                    is_write: false,
-                });
-            }
             (vaddr, false)
         } else if (self.mmucr & 1) == 0 {
             (vaddr & 0x1FFF_FFFF, true)
@@ -955,11 +956,17 @@ impl Bus {
                 return 0;
             }
             let w = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
-            return if (addr & 2) == 0 {
+            let v = if (addr & 2) == 0 {
                 (w >> 16) as u16
             } else {
                 w as u16
             };
+            // Verified live on SH7305 silicon: DMAOR.AE (bit 2) can only be cleared
+            // by writing 0 AFTER reading AE == 1 (tracked in dmac_te_read bit 6).
+            if addr == 0xFE00_8060 && (v & 0x0004) != 0 {
+                self.dmac_te_read |= 0x40;
+            }
+            return v;
         }
         if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
             || (0xFEC1_5000..0xFEC1_6000).contains(&addr)
@@ -1168,14 +1175,25 @@ impl Bus {
                 return;
             }
             let aligned = addr & !3;
+            let mut val = value;
+            if addr == 0xFE00_8060 {
+                let prev = (self.mmio_fallback.get(&aligned).copied().unwrap_or(0) >> 16) as u16;
+                if (prev & 0x0004) != 0 && (val & 0x0004) == 0 {
+                    if (self.dmac_te_read & 0x40) != 0 {
+                        self.dmac_te_read &= !0x40;
+                    } else {
+                        val |= 0x0004;
+                    }
+                }
+            }
             let entry = self.mmio_fallback.entry(aligned).or_insert(0);
             if (addr & 2) == 0 {
-                *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+                *entry = (*entry & 0x0000_FFFF) | ((val as u32) << 16);
             } else {
-                *entry = (*entry & 0xFFFF_0000) | (value as u32);
+                *entry = (*entry & 0xFFFF_0000) | (val as u32);
             }
             // Enabling DMAOR.DME (0xFE00_8060 bit 0) runs any already-armed DMAC channels
-            if addr == 0xFE00_8060 && (value & 0x0007) == 0x0001 {
+            if addr == 0xFE00_8060 && (val & 0x0007) == 0x0001 {
                 for chcr_off in [0x2Cu32, 0x3C, 0x4C, 0x5C, 0x7C, 0x8C] {
                     let chcr_addr = 0xFE00_8000 + chcr_off;
                     if let Some(&chcr) = self.mmio_fallback.get(&chcr_addr)
@@ -1654,6 +1672,14 @@ impl Bus {
         };
         let sm = (value >> 12) & 3; // 1=inc, 2=dec, 0=fixed
         let dm = (value >> 14) & 3; // 1=inc, 2=dec, 0=fixed
+        // Verified live on SH7305 silicon (`probe silicon-mbt` + `fuzz dmac`):
+        // - TS=4 (32B burst): decrement mode (SM/DM == 2) leaves SAR/DAR fixed (no AE).
+        // - TS=3 (16B burst): decrement mode steps by -4 per beat; any beat with misaligned
+        //   SAR/DAR (bits 3..0 != 0) latches DMAOR.AE (bit 2) and skips that beat's transfer.
+        let eff_sm = if ts == 4 && sm == 2 { 0 } else { sm };
+        let eff_dm = if ts == 4 && dm == 2 { 0 } else { dm };
+        let sm_dec_step = if ts == 3 { 4 } else { unit };
+        let dm_dec_step = if ts == 3 { 4 } else { unit };
 
         let total_transfers = count.min(0x40000);
         if let Some(a) = &mut self.audit
@@ -1674,34 +1700,39 @@ impl Bus {
             } else {
                 dar & 0x1FFF_FFFF
             };
-            match unit {
-                1 => {
-                    let b = self.read8_phys(src_p);
-                    self.write8_phys(dst_p, b);
-                }
-                2 => {
-                    let w = self.read16_phys(src_p);
-                    self.write16_phys(dst_p, w);
-                }
-                4 => {
-                    let l = self.read32_phys(src_p);
-                    self.write32_phys(dst_p, l);
-                }
-                _ => {
-                    for k in (0..unit).step_by(4) {
-                        let l = self.read32_phys(src_p.wrapping_add(k));
-                        self.write32_phys(dst_p.wrapping_add(k), l);
+            if ts == 3 && ((src_p & 0xF) != 0 || (dst_p & 0xF) != 0) {
+                let dmaor_entry = self.mmio_fallback.entry(0xFE00_8060).or_insert(0);
+                *dmaor_entry |= 0x0004 << 16;
+            } else {
+                match unit {
+                    1 => {
+                        let b = self.read8_phys(src_p);
+                        self.write8_phys(dst_p, b);
+                    }
+                    2 => {
+                        let w = self.read16_phys(src_p);
+                        self.write16_phys(dst_p, w);
+                    }
+                    4 => {
+                        let l = self.read32_phys(src_p);
+                        self.write32_phys(dst_p, l);
+                    }
+                    _ => {
+                        for k in (0..unit).step_by(4) {
+                            let l = self.read32_phys(src_p.wrapping_add(k));
+                            self.write32_phys(dst_p.wrapping_add(k), l);
+                        }
                     }
                 }
             }
-            match sm {
+            match eff_sm {
                 1 => sar = sar.wrapping_add(unit),
-                2 => sar = sar.wrapping_sub(unit),
+                2 => sar = sar.wrapping_sub(sm_dec_step),
                 _ => {}
             }
-            match dm {
+            match eff_dm {
                 1 => dar = dar.wrapping_add(unit),
-                2 => dar = dar.wrapping_sub(unit),
+                2 => dar = dar.wrapping_sub(dm_dec_step),
                 _ => {}
             }
         }
@@ -1977,7 +2008,7 @@ impl Bus {
     }
 
     fn flash_autoselect16(&self, addr: u32) -> u16 {
-        match addr & 0xFF {
+        match addr & 0xFE {
             0x00 => 0x0001, // Spansion/AMD manufacturer ID
             0x02 => 0x227E, // S29GL032N / 4 MiB device ID
             0x04 => 0x0000, // Sector protect status: unprotected
@@ -2072,28 +2103,34 @@ impl Bus {
                 };
                 return;
             }
-            FlashState::WriteBufferCount => {
+            FlashState::WriteBufferCount { bypass } => {
                 let remaining = ((value & 0x1F) as usize) + 1;
                 self.flash_state = FlashState::WriteBufferData {
+                    bypass,
                     remaining,
                     entries: Vec::with_capacity(remaining),
                 };
                 return;
             }
             FlashState::WriteBufferData {
+                bypass,
                 mut remaining,
                 mut entries,
             } => {
                 entries.push((addr, value, width));
                 remaining -= 1;
                 self.flash_state = if remaining == 0 {
-                    FlashState::WriteBufferConfirm { entries }
+                    FlashState::WriteBufferConfirm { bypass, entries }
                 } else {
-                    FlashState::WriteBufferData { remaining, entries }
+                    FlashState::WriteBufferData {
+                        bypass,
+                        remaining,
+                        entries,
+                    }
                 };
                 return;
             }
-            FlashState::WriteBufferConfirm { entries } => {
+            FlashState::WriteBufferConfirm { bypass, entries } => {
                 let mut err_status = None;
                 if cmd == 0x29 {
                     for (a, v, w) in entries {
@@ -2104,6 +2141,7 @@ impl Bus {
                 }
                 self.flash_state = match err_status {
                     Some(status) => FlashState::ProgramError { status },
+                    None if bypass => FlashState::UnlockBypass,
                     None => FlashState::ReadArray,
                 };
                 return;
@@ -2141,7 +2179,7 @@ impl Bus {
             }
             FlashState::Unlock2 => {
                 if cmd == 0x25 {
-                    self.flash_state = FlashState::WriteBufferCount;
+                    self.flash_state = FlashState::WriteBufferCount { bypass: false };
                 } else if word_addr == 0x555 {
                     match cmd {
                         0x90 => self.flash_state = FlashState::Autoselect,
@@ -2158,7 +2196,7 @@ impl Bus {
                 0xA0 => self.flash_state = FlashState::UnlockBypassProgram,
                 0x80 => self.flash_state = FlashState::UnlockBypassErase,
                 0x90 => self.flash_state = FlashState::UnlockBypassReset,
-                0x25 => self.flash_state = FlashState::WriteBufferCount,
+                0x25 => self.flash_state = FlashState::WriteBufferCount { bypass: true },
                 _ => {}
             },
             FlashState::UnlockBypassErase => {
@@ -2202,7 +2240,7 @@ impl Bus {
             }
             FlashState::Program
             | FlashState::UnlockBypassProgram
-            | FlashState::WriteBufferCount
+            | FlashState::WriteBufferCount { .. }
             | FlashState::WriteBufferData { .. }
             | FlashState::WriteBufferConfirm { .. } => unreachable!(),
         }

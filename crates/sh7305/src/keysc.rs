@@ -126,7 +126,7 @@ impl Keysc {
         }
     }
 
-    fn update_irq(&mut self) {
+    pub(crate) fn update_irq(&mut self) {
         let enable = (self.regs[4] >> 8) & 0x00FF;
         let flags = self.regs[4] & 0x00FF;
         self.irq_pending = (flags & enable) != 0;
