@@ -226,10 +226,11 @@ impl Bus {
     pub(super) fn read_itlb_data_array(&self, addr: u32) -> u32 {
         let idx = ((addr >> 8) & 0x03) as usize;
         let e = &self.itlb[idx];
+        // Verified live on SH7305 silicon: ITLB only stores 1-bit PR (bit 6 = user exec); bit 5 always reads 0.
         (e.ppn & 0x1FFF_FC00)
             | (if e.valid { 1 << 8 } else { 0 })
             | (((e.size as u32 >> 1) & 1) << 7)
-            | (((e.pr as u32) & 3) << 5)
+            | (((e.pr as u32) & 2) << 5)
             | (((e.size as u32) & 1) << 4)
             | (if e.c { 1 << 3 } else { 0 })
             | (if e.shared { 1 << 1 } else { 0 })
@@ -260,7 +261,7 @@ impl Bus {
         let sz = ((((value >> 7) & 1) << 1) | ((value >> 4) & 1)) as u8;
         self.itlb[idx].ppn = value & 0x1FFF_FC00;
         self.itlb[idx].valid = (value & (1 << 8)) != 0;
-        self.itlb[idx].pr = ((value >> 5) & 3) as u8;
+        self.itlb[idx].pr = ((value >> 5) & 2) as u8;
         self.itlb[idx].c = (value & (1 << 3)) != 0;
         self.itlb[idx].shared = (value & (1 << 1)) != 0;
         self.itlb[idx].size = sz;
@@ -492,6 +493,8 @@ mod tests {
         assert_eq!(bus.fetch16(0x0100_0000).unwrap(), 0xE000);
         // Fetch page 4 -> must evict page 1 (way 1), preserving pages 0, 2, 3
         assert_eq!(bus.fetch16(0x0100_4000).unwrap(), 0xE004);
+        // Verified live on SH7305 silicon: ITLB data array 0xF300 exposes only 1-bit PR (bit 6); bit 5 reads 0
+        assert_eq!(bus.read32(0xF300_0000).unwrap() & 0x3FF, 0x0152);
         let itlb_vpns: Vec<u32> = bus.itlb.iter().map(|e| e.vpn).collect();
         assert!(itlb_vpns.contains(&0x0100_0000));
         assert!(!itlb_vpns.contains(&0x0100_1000));
