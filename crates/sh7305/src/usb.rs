@@ -42,7 +42,7 @@ const INTSTS0_W0C_MASK: u16 = 0xF800; // VBINT, RESM, SOFR, DVST, CTRT
 #[derive(Clone)]
 pub struct Usb {
     /// 16-bit register backing store for offsets `0x00..0xFE` (`index = offset >> 1`).
-    regs: [u16; 128],
+    pub(crate) regs: [u16; 128],
     /// Live USB VBUS sense state (false = cable unplugged, true = host VBUS present).
     pub vbus_connected: bool,
 }

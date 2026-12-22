@@ -2457,4 +2457,145 @@ mod tests {
         assert_eq!(bus.read16(0xA44C_0004).unwrap(), 0xC000);
         assert_eq!(bus.read8(0xA44C_0006).unwrap(), 0x20);
     }
+
+    #[test]
+    fn ocache_p1_write_through_vs_p0_copyback_and_cache_arrays() {
+        let mut bus = Bus::new();
+        // Enable O-Cache (OCE bit 0) and I-Cache (ICE bit 8) in copy-back default mode (CCR.WT=0)
+        bus.write32(0xFF00_001C, 0x0101).unwrap();
+
+        // P1 write-through (silicon-verified on SH7305): writes update both O-Cache and backing RAM
+        bus.write32(0x8800_0100, 0x1122_3344).unwrap();
+        assert_eq!(bus.read32(0xA800_0100).unwrap(), 0x1122_3344); // P2 backing RAM updated immediately
+        assert_eq!(bus.read32(0x8800_0100).unwrap(), 0x1122_3344); // fills O-Cache line
+        bus.write32(0x8800_0100, 0x5566_7788).unwrap();
+        assert_eq!(bus.read32(0xA800_0100).unwrap(), 0x5566_7788); // still write-through on hit
+        assert_eq!(bus.read32(0x8800_0100).unwrap(), 0x5566_7788);
+
+        // P0 copy-back (MMU enabled, C=1, WT=0): stays dirty in O-Cache until OCBWB/OCBP
+        bus.pteh = 0x0000_0000;
+        bus.ptel = 0x0800_0000 | 0x017E; // V=1, PR=3, SZ=4K, C=1, D=1, SH=1, WT=0 (copy-back)
+        bus.ldtlb();
+        bus.mmucr |= 1;
+        bus.write32(0x0000_0200, 0xDEAD_BEEF).unwrap();
+        assert_eq!(bus.read32(0xA800_0200).unwrap(), 0x0000_0000); // backing RAM not updated yet
+        assert_eq!(bus.read32(0x0000_0200).unwrap(), 0xDEAD_BEEF);
+
+        // OCBWB flushes dirty line to backing RAM while keeping it cached
+        bus.ocbwb(0x0000_0200).unwrap();
+        assert_eq!(bus.read32(0xA800_0200).unwrap(), 0xDEAD_BEEF);
+
+        // Modify again in copy-back cache, then OCBI discards dirty data
+        bus.write32(0x0000_0200, 0xBAD0_C0DE).unwrap();
+        bus.ocbi(0x0000_0200).unwrap();
+        assert_eq!(bus.read32(0x0000_0200).unwrap(), 0xDEAD_BEEF);
+
+        // Associative purge via O-Cache address array (0xF400_xxxx | bit 3 = associative)
+        bus.write32(0x0000_0200, 0xCAFE_BABE).unwrap();
+        let set_addr = 0xF400_0000 | (0x0800_0200 & 0x1FE0) | 0x08;
+        bus.write32(set_addr, 0x0800_0200 & 0x1FFF_E000).unwrap(); // V=0, D=0 -> writeback & invalidate
+        assert_eq!(bus.read32(0xA800_0200).unwrap(), 0xCAFE_BABE);
+
+        // I-Cache caches instructions until ICBI invalidates the line
+        bus.write16(0xA800_0300, 0x0009).unwrap(); // NOP
+        assert_eq!(bus.fetch16(0x8800_0300).unwrap(), 0x0009);
+        bus.write16(0xA800_0300, 0xE07F).unwrap(); // overwrite backing RAM behind I-Cache
+        assert_eq!(bus.fetch16(0x8800_0300).unwrap(), 0x0009); // stale I-Cache hit
+        bus.icbi(0x8800_0300).unwrap();
+        assert_eq!(bus.fetch16(0x8800_0300).unwrap(), 0xE07F); // refetched after ICBI
+    }
+
+    #[test]
+    fn itlb_refill_lrui_invalidation_and_mmu_fault_codes() {
+        let mut bus = Bus::new();
+        // Populate 5 UTLB pages (0x0100_0000..0x0100_4000 -> phys 0x0800_1000..0x0800_5000)
+        for i in 0u32..5 {
+            bus.mmucr = (i << 10) | 1;
+            bus.pteh = 0x0100_0000 + i * 0x1000;
+            bus.ptel = (0x0800_1000 + i * 0x1000) | 0x0176; // V=1, PR=3, SZ=4K, D=1, SH=1
+            bus.ldtlb();
+            bus.write16(0xA800_1000 + i * 0x1000, 0xE000 | (i as u16))
+                .unwrap();
+        }
+        // Fetch pages 0, 1, 2, 3 -> fills all 4 ITLB ways in LRU order
+        for i in 0u32..4 {
+            assert_eq!(
+                bus.fetch16(0x0100_0000 + i * 0x1000).unwrap(),
+                0xE000 | (i as u16)
+            );
+        }
+        // Touch page 0 again so page 1 becomes the LRU victim
+        assert_eq!(bus.fetch16(0x0100_0000).unwrap(), 0xE000);
+        // Fetch page 4 -> must evict page 1 (way 1), preserving pages 0, 2, 3
+        assert_eq!(bus.fetch16(0x0100_4000).unwrap(), 0xE004);
+        let itlb_vpns: Vec<u32> = bus.itlb.iter().map(|e| e.vpn).collect();
+        assert!(itlb_vpns.contains(&0x0100_0000));
+        assert!(!itlb_vpns.contains(&0x0100_1000));
+        assert!(itlb_vpns.contains(&0x0100_4000));
+
+        // Associative ITLB invalidation via 0xF200_0080 clears matching entry
+        bus.write32(0xF200_0080, 0x0100_4000).unwrap(); // V=0
+        assert!(!bus.itlb.iter().any(|e| e.valid && e.vpn == 0x0100_4000));
+
+        // Unmapped address -> TlbMiss
+        assert_eq!(
+            bus.read32(0x0300_0000),
+            Err(BusError::TlbMiss {
+                addr: 0x0300_0000,
+                is_write: false
+            })
+        );
+
+        // Clean page (D=0, PR=3) -> write triggers InitialPageWrite
+        bus.mmucr = (10 << 10) | 1;
+        bus.pteh = 0x0200_0000;
+        bus.ptel = 0x0800_6000 | 0x0172; // V=1, PR=3, SZ=4K, D=0, SH=1
+        bus.ldtlb();
+        assert_eq!(
+            bus.write32(0x0200_0000, 0x1234),
+            Err(BusError::InitialPageWrite { addr: 0x0200_0000 })
+        );
+
+        // Privileged-only page (PR=1) accessed in user mode -> TlbProtection
+        bus.mmucr = (11 << 10) | 1;
+        bus.pteh = 0x0200_1000;
+        bus.ptel = 0x0800_7000 | 0x0136; // V=1, PR=1 (priv RW), SZ=4K, D=1, SH=1
+        bus.ldtlb();
+        bus.privileged = false;
+        assert_eq!(
+            bus.read32(0x0200_1000),
+            Err(BusError::TlbProtection {
+                addr: 0x0200_1000,
+                is_write: false
+            })
+        );
+    }
+
+    #[test]
+    fn dmac_dme_gating_and_rwdt_raz_wi() {
+        let mut bus = Bus::new();
+        bus.write32(0xA800_0100, 0x1357_2468).unwrap();
+
+        // Arm channel 0 while DMAOR.DME == 0 -> transfer must NOT run yet
+        bus.write16(0xFE00_8060, 0x0000).unwrap(); // DME = 0
+        bus.write32(0xFE00_8020, 0x0800_0100).unwrap();
+        bus.write32(0xFE00_8024, 0x0800_0200).unwrap();
+        bus.write32(0xFE00_8028, 1).unwrap();
+        bus.write32(0xFE00_802C, 0x0000_5411).unwrap(); // DE = 1
+        assert_eq!(bus.read32(0xA800_0200).unwrap(), 0);
+        assert_eq!(bus.read32(0xFE00_802C).unwrap() & 2, 0); // TE still 0
+
+        // Setting DMAOR.DME = 1 immediately fires the armed channel
+        bus.write16(0xFE00_8060, 0x0001).unwrap();
+        assert_eq!(bus.read32(0xA800_0200).unwrap(), 0x1357_2468);
+        assert_eq!(bus.read32(0xFE00_802C).unwrap() & 2, 2); // TE now 1
+
+        // RWDT (0xA452_0000 / 0xA452_0004) is RAZ/WI on SH7305 silicon
+        bus.write16(0xA452_0000, 0x5A55).unwrap();
+        bus.write16(0xA452_0004, 0xA580).unwrap();
+        assert_eq!(bus.read8(0xA452_0000).unwrap(), 0);
+        assert_eq!(bus.read16(0xA452_0000).unwrap(), 0);
+        assert_eq!(bus.read8(0xA452_0004).unwrap(), 0);
+        assert_eq!(bus.read16(0xA452_0004).unwrap(), 0);
+    }
 }

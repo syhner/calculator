@@ -1853,4 +1853,140 @@ mod tests {
         cpu.step(&mut bus); // User `mov #0x2A, r0`
         assert_eq!(cpu.r[0], 0x2A);
     }
+
+    #[test]
+    fn sleep_wakes_and_vectors_on_irq_even_when_sr_bl_is_set() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        cpu.vbr = 0xA000_1000;
+        // Set SR.MD=1, SR.BL=1, IMASK=0
+        cpu.set_sr(SR_MD | SR_BL);
+        // Raise an unmasked level-5 interrupt (TMU0 = 0x400) while NOT sleeping -> deferred because SR.BL=1
+        bus.intc.write16(0xA408_0000, 0x5000); // IPRA priority 5 for TMU0
+        bus.intc.write8(0xA408_00D0, 1 << 4); // IMCR4: unmask TMU0
+        bus.intc.raise(0x400);
+        assert!(!cpu.check_interrupt(&mut bus));
+        assert_eq!(cpu.pc, RESET_PC);
+
+        // Execute SLEEP (0x001B) with SR.BL=1 -> CPU enters sleep, then interrupt wakes & vectors
+        load_ops(&mut bus, &[0x001B, 0x0009]);
+        cpu.step(&mut bus);
+        assert!(cpu.sleeping);
+        assert!(cpu.check_interrupt(&mut bus));
+        assert!(!cpu.sleeping);
+        assert_eq!(cpu.pc, 0xA000_1600); // VBR + 0x600
+        assert_eq!(cpu.spc, RESET_PC + 2);
+        assert_eq!(bus.intevt, 0x400);
+    }
+
+    #[test]
+    fn sr_mask_strips_fd_and_tbr_ops_trap_as_illegal() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        cpu.vbr = 0xA000_2000;
+        cpu.set_sr(SR_MD); // privileged, BL=0
+
+        // LDC R0, SR (0x400E) must keep SH4AL-DSP RC/DSP/DMY/DMX bits and strip FPU FD (bit 15)
+        load_ops(&mut bus, &[0x400E, 0x0002, 0x004A]); // ldc r0,sr; stc sr,r0; sts tbr,r0
+        cpu.r[0] = SR_MD | SR_FD | SR_DSP | (1 << 11) | (1 << 10) | (0x123 << 16);
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.sr & SR_FD, 0);
+        assert_eq!(cpu.sr & SR_DSP, SR_DSP);
+        assert_eq!((cpu.sr & SR_RC_MASK) >> 16, 0x123);
+        assert_eq!(cpu.r[0], cpu.sr);
+
+        // STS TBR, R0 (0x004A) is SH-2A only -> traps EXPEVT=0x180 on SH7305
+        cpu.step(&mut bus);
+        assert_eq!(bus.expevt, 0x180);
+        assert_eq!(cpu.pc, 0xA000_2100);
+
+        // LDS R0, TBR (0x404A) also traps EXPEVT=0x180
+        cpu.pc = RESET_PC;
+        cpu.set_sr(SR_MD);
+        bus.expevt = 0;
+        load_ops(&mut bus, &[0x404A]);
+        cpu.step(&mut bus);
+        assert_eq!(bus.expevt, 0x180);
+        assert_eq!(cpu.pc, 0xA000_2100);
+    }
+
+    #[test]
+    fn dsp_instructions_trap_when_sr_dsp_is_zero_and_run_parallel_when_enabled() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        cpu.vbr = 0xA000_2000;
+
+        // With SR.DSP == 0, MOVS.W X0, @R4 (0xF485) traps EXPEVT=0x180
+        cpu.set_sr(SR_MD);
+        load_ops(&mut bus, &[0xF485]);
+        cpu.step(&mut bus);
+        assert_eq!(bus.expevt, 0x180);
+        assert_eq!(cpu.pc, 0xA000_2100);
+
+        // With SR.DSP == 1, 32-bit parallel MOVX.W @R4+,X0 + MOVY.W @R6+,Y0 + PADD X0,Y0,A0
+        // reads OLD X0/Y0 for PADD while loading NEW X0/Y0 from XRAM/YRAM
+        cpu.pc = RESET_PC;
+        cpu.set_sr(SR_MD | SR_DSP);
+        bus.expevt = 0;
+        bus.write16(0xE500_7000, 0x1111).unwrap();
+        bus.write16(0xE501_7000, 0x2222).unwrap();
+        cpu.r[4] = 0xE500_7000;
+        cpu.r[6] = 0xE501_7000;
+        cpu.dsp.x0 = 0x0003_0000;
+        cpu.dsp.y0 = 0x0004_0000;
+        // 0xF80A (MOVX.W @R4+, X0; MOVY.W @R6+, Y0; 32-bit prefix) + 0xB107 (PADD X0, Y0, A0)
+        load_ops(&mut bus, &[0xF80A, 0xB107]);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, RESET_PC + 4);
+        assert_eq!(cpu.dsp.a0_lo(), 0x0007_0000); // sum of OLD X0 + Y0
+        assert_eq!(cpu.dsp.x0, 0x1111_0000); // loaded from XRAM
+        assert_eq!(cpu.dsp.y0, 0x2222_0000); // loaded from YRAM
+        assert_eq!(cpu.r[4], 0xE500_7002);
+        assert_eq!(cpu.r[6], 0xE501_7002);
+    }
+
+    #[test]
+    fn repeat_loop_executes_count_and_respects_two_insn_arming_delay() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        cpu.set_sr(SR_MD | SR_DSP);
+
+        // Properly armed loop: RE is 3 instructions after SETRC
+        // 0x00: LDRS @(2*2, PC) -> 0x08 (0x8C02)
+        // 0x02: LDRE @(2*2, PC) -> 0x0A (0x8E02)
+        // 0x04: SETRC #4                 (0x8204) -> repeat_arm_delay: 3 -> 2
+        // 0x06: NOP                      (0x0009) -> repeat_arm_delay: 2 -> 1
+        // 0x08: ADD #1, R0               (0x7001) -> repeat_arm_delay: 1 -> 0 (RS)
+        // 0x0A: ADD #10, R1              (0x710A) -> repeat_arm_delay == 0, PC == RE -> loops!
+        // 0x0C: NOP                      (0x0009)
+        load_ops(
+            &mut bus,
+            &[0x8C02, 0x8E02, 0x8204, 0x0009, 0x7001, 0x710A, 0x0009],
+        );
+        for _ in 0..12 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.r[0], 4);
+        assert_eq!(cpu.r[1], 40);
+        assert_eq!(cpu.pc, RESET_PC + 0x0C);
+        assert_eq!(cpu.sr & (SR_RC_MASK | SR_RF_MASK), 0);
+
+        // Silicon arming-delay edge case: RE only 2 instructions after SETRC does NOT fire
+        cpu.reset();
+        cpu.set_sr(SR_MD | SR_DSP);
+        // 0x00: LDRS @(1*2, PC) -> 0x06 (0x8C01)
+        // 0x02: LDRE @(1*2, PC) -> 0x08 (0x8E01)
+        // 0x04: SETRC #3                 (0x8203) -> delay 3 -> 2
+        // 0x06: ADD #1, R0               (0x7001) -> delay 2 -> 1 (RS)
+        // 0x08: ADD #1, R1               (0x7101) -> delay 1 -> 0 (RE, NOT armed yet -> falls through!)
+        // 0x0A: NOP                      (0x0009)
+        load_ops(&mut bus, &[0x8C01, 0x8E01, 0x8203, 0x7001, 0x7101, 0x0009]);
+        for _ in 0..5 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.r[0], 1);
+        assert_eq!(cpu.r[1], 1);
+        assert_eq!(cpu.pc, RESET_PC + 0x0A);
+    }
 }

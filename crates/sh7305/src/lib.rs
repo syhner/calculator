@@ -251,3 +251,30 @@ impl Machine {
         self.bus.take_flash_dirty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmt_clock_is_gated_by_mstpcr0_bit_14() {
+        let mut m = Machine::new();
+        m.load_test_rom();
+
+        // Configure CMT5 (CKS=5 -> Pphi/32) and start it
+        m.bus.write16(0xA44A_0060, 0x0005).unwrap();
+        m.bus.write32(0xA44A_0064, 0).unwrap();
+        m.bus.write32(0xA44A_0068, 10_000).unwrap();
+        m.bus.write16(0xA44A_0000, 0x0020).unwrap();
+
+        // Gate CMT clock OFF via MSTPCR0 bit 14 -> counter must stay at 0
+        m.bus.write32(0xA415_0030, 1 << 14).unwrap();
+        m.step_cycles(4096);
+        assert_eq!(m.bus.read32(0xA44A_0064).unwrap(), 0);
+
+        // Un-gate MSTPCR0 bit 14 -> counter advances normally
+        m.bus.write32(0xA415_0030, 0).unwrap();
+        m.step_cycles(4096);
+        assert!(m.bus.read32(0xA44A_0064).unwrap() > 0);
+    }
+}

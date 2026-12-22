@@ -1,16 +1,16 @@
 //! Versioned binary savestate serialization for instant browser resume.
 //!
-//! Captures full volatile machine state (CPU, RAM/on-chip RAMs, MMU/UTLB,
-//! CCN registers, LCD VRAM/registers, KEYSC config, TMU, ETMU, INTC, RTC,
-//! BCD unit, and MMIO fallback state). NOR Flash is persisted separately so
-//! savestates stay compact (~580 KiB).
+//! Captures full volatile machine state (CPU/DSP, RAM/on-chip RAMs, MMU/UTLB/ITLB,
+//! CCN registers, LCD VRAM/registers, KEYSC config, TMU, ETMU, CMT, INTC, RTC,
+//! BCD unit, CPG/WDT, GPIO, SCIF0, USB, PMU, SDHI, DMAC, and MMIO fallback state).
+//! NOR Flash is persisted separately so savestates stay compact (~580 KiB).
 
 use std::collections::BTreeMap;
 
 use crate::Machine;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 struct Writer(Vec<u8>);
 
@@ -126,10 +126,21 @@ impl Machine {
         w.bool(self.cpu.halted);
         w.u64(self.cpu.cycles);
         w.bool(self.cpu.ll_active);
+        w.u8(self.cpu.repeat_arm_delay);
         match self.cpu.delayed_target {
             Some(t) => {
                 w.bool(true);
                 w.u32(t);
+            }
+            None => {
+                w.bool(false);
+                w.u32(0);
+            }
+        }
+        match self.cpu.pending_rte_sr {
+            Some(sr) => {
+                w.bool(true);
+                w.u32(sr);
             }
             None => {
                 w.bool(false);
@@ -344,6 +355,22 @@ impl Machine {
             w.u8(b);
         }
 
+        // USB 2.0 Function Controller
+        for &reg in &self.bus.usb.regs {
+            w.u16(reg);
+        }
+        w.bool(self.bus.usb.vbus_connected);
+
+        // PMU, SDHI, and DMAC TE-read tracking
+        w.u16(self.bus.pmu_ctrl0);
+        w.u16(self.bus.pmu_ctrl4);
+        w.u8(self.bus.pmu_ctrl6);
+        w.u8(self.bus.pmu_mode);
+        for &reg in &self.bus.sdhi_regs {
+            w.u16(reg);
+        }
+        w.u8(self.bus.dmac_te_read);
+
         w.0
     }
 
@@ -396,9 +423,13 @@ impl Machine {
         next.cpu.halted = r.bool()?;
         next.cpu.cycles = r.u64()?;
         next.cpu.ll_active = r.bool()?;
+        next.cpu.repeat_arm_delay = r.u8()?;
         let has_delay = r.bool()?;
         let delay_val = r.u32()?;
         next.cpu.delayed_target = if has_delay { Some(delay_val) } else { None };
+        let has_rte_sr = r.bool()?;
+        let rte_sr_val = r.u32()?;
+        next.cpu.pending_rte_sr = if has_rte_sr { Some(rte_sr_val) } else { None };
         next.cpu.branch_pc = r.u32()?;
         next.cpu.last_illegal = None;
 
@@ -666,6 +697,22 @@ impl Machine {
             next.bus.scif.rx_fifo.push_back(r.u8()?);
         }
 
+        // USB 2.0 Function Controller
+        for reg in &mut next.bus.usb.regs {
+            *reg = r.u16()?;
+        }
+        next.bus.usb.vbus_connected = r.bool()?;
+
+        // PMU, SDHI, and DMAC TE-read tracking
+        next.bus.pmu_ctrl0 = r.u16()?;
+        next.bus.pmu_ctrl4 = r.u16()?;
+        next.bus.pmu_ctrl6 = r.u8()?;
+        next.bus.pmu_mode = r.u8()?;
+        for reg in &mut next.bus.sdhi_regs {
+            *reg = r.u16()?;
+        }
+        next.bus.dmac_te_read = r.u8()?;
+
         // Invalidate caches so restored RAM is coherent
         next.bus.ocache.invalidate_all();
         next.bus.icache.invalidate_all();
@@ -703,5 +750,41 @@ mod tests {
         assert_eq!(m2.bus.ram[0x1234], 0x7A);
         assert_eq!((m2.bus.rtc.year, m2.bus.rtc.month, m2.bus.rtc.day), (2026, 12, 21));
         assert!(m2.import_state(b"bad").is_err());
+    }
+
+    #[test]
+    fn savestate_v5_roundtrip_preserves_usb_pmu_sdhi_dmac_and_cpu_slot_state() {
+        let mut m1 = Machine::new();
+        m1.load_test_rom();
+        m1.cpu.repeat_arm_delay = 2;
+        m1.cpu.pending_rte_sr = Some(0x0000_00F0);
+        m1.bus.usb.write16(0x00, 0x0411);
+        m1.bus.usb.write16(0x30, 0x8000);
+        m1.bus.usb.set_vbus(true);
+        m1.bus.pmu_ctrl0 = 0x1234;
+        m1.bus.pmu_ctrl4 = 0xC000;
+        m1.bus.pmu_ctrl6 = 0x20;
+        m1.bus.pmu_mode = 0x05;
+        m1.bus.sdhi_regs[0x10] = 0x031D;
+        m1.bus.dmac_te_read = 0x15;
+
+        let blob = m1.export_state();
+
+        let mut m2 = Machine::new();
+        m2.load_test_rom();
+        m2.import_state(&blob).unwrap();
+
+        assert_eq!(m2.cpu.repeat_arm_delay, 2);
+        assert_eq!(m2.cpu.pending_rte_sr, Some(0x0000_00F0));
+        assert!(m2.bus.usb.vbus_connected);
+        assert_eq!(m2.bus.usb.read16(0x00), 0x0411);
+        assert_eq!(m2.bus.usb.read16(0x30), 0x8000);
+        assert!(m2.bus.usb.is_irq_pending());
+        assert_eq!(m2.bus.pmu_ctrl0, 0x1234);
+        assert_eq!(m2.bus.pmu_ctrl4, 0xC000);
+        assert_eq!(m2.bus.pmu_ctrl6, 0x20);
+        assert_eq!(m2.bus.pmu_mode, 0x05);
+        assert_eq!(m2.bus.sdhi_regs[0x10], 0x031D);
+        assert_eq!(m2.bus.dmac_te_read, 0x15);
     }
 }

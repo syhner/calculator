@@ -211,5 +211,14 @@ mod tests {
         // Writable mask check (0x03B7)
         cmt.write16(0xA44A_0060, 0x3FFF);
         assert_eq!(cmt.read16(0xA44A_0060), 0x03B7);
+
+        // Verified on SH7305 silicon: CKS=7 is unclocked (counter does not advance)
+        cmt.write16(0xA44A_0060, 0x0007);
+        cmt.write32(0xA44A_0064, 0);
+        cmt.write32(0xA44A_0068, 10);
+        cmt.write16(0xA44A_0000, 0x0020);
+        cmt.tick(100_000);
+        assert_eq!(cmt.read32(0xA44A_0064), 0);
+        assert_eq!(cmt.read16(0xA44A_0060) & 0x8000, 0);
     }
 }

@@ -926,4 +926,124 @@ mod tests {
         assert_eq!(dsp.x0, 0xFFFF_0000);
         assert_eq!(dsp.dsr & 0xF1, DSR_N | DSR_DC);
     }
+
+    #[test]
+    fn dsp_movs_and_xy_modulo_transfers() {
+        let mut bus = Bus::new();
+        let mut dsp = Dsp::default();
+        let mut r = [0u32; 16];
+
+        // MOVS.L X0, @R4+ (0xF48B) then MOVS.L @R4+, A0 (0xF47A)
+        dsp.x0 = 0x89AB_CDEF;
+        r[4] = 0xA800_0100;
+        dsp.exec_movs(0xF48B, &mut r, &mut bus).unwrap();
+        assert_eq!(r[4], 0xA800_0104);
+        assert_eq!(bus.read32(0xA800_0100).unwrap(), 0x89AB_CDEF);
+
+        r[4] = 0xA800_0100;
+        dsp.exec_movs(0xF47A, &mut r, &mut bus).unwrap();
+        assert_eq!(dsp.a0_lo(), 0x89AB_CDEF);
+        assert_eq!(dsp.a0g(), 0xFF); // auto sign-extended into guard bits
+
+        // MOVS.W @-R5, A0G (0xF5F0) and MOVS.W A0G, @R5+R8 (0xF5FD)
+        bus.write16(0xA800_0200, 0x00FE).unwrap();
+        r[5] = 0xA800_0202;
+        r[8] = 6;
+        dsp.exec_movs(0xF5F0, &mut r, &mut bus).unwrap();
+        assert_eq!(r[5], 0xA800_0200);
+        assert_eq!(dsp.a0g(), 0xFE);
+        dsp.exec_movs(0xF5FD, &mut r, &mut bus).unwrap();
+        assert_eq!(r[5], 0xA800_0206);
+        assert_eq!(bus.read16(0xA800_0200).unwrap(), 0xFFFE); // sign-extended 8->16
+
+        // Unused ds code (0) is a NOP that does not modify address register
+        let prev_r4 = r[4];
+        dsp.exec_movs(0xF408, &mut r, &mut bus).unwrap();
+        assert_eq!(r[4], prev_r4);
+
+        // MOVX.W / MOVY.W with modulo addressing (SR.DMX | SR.DMY)
+        bus.write16(0xE500_7000, 0x1010).unwrap();
+        bus.write16(0xE500_7002, 0x2020).unwrap();
+        bus.write16(0xE501_7000, 0x3030).unwrap();
+        bus.write16(0xE501_7002, 0x4040).unwrap();
+        r[4] = 0xE500_7000;
+        r[6] = 0xE501_7000;
+        let mod_reg = (0x7002u32 << 16) | 0x7000u32; // end=0x7002, start=0x7000
+        let sr_mod = SR_DMX | SR_DMY;
+        // Step 1: loads 0x7000 -> advances to 0x7002
+        dsp.exec_xy_transfer(0xF00A, &mut r, sr_mod, mod_reg, &mut bus)
+            .unwrap();
+        assert_eq!((dsp.x0, dsp.y0), (0x1010_0000, 0x3030_0000));
+        assert_eq!((r[4], r[6]), (0xE500_7002, 0xE501_7002));
+        // Step 2: loads 0x7002 (== mod_end) -> wraps back to 0x7000
+        dsp.exec_xy_transfer(0xF00A, &mut r, sr_mod, mod_reg, &mut bus)
+            .unwrap();
+        assert_eq!((dsp.x0, dsp.y0), (0x2020_0000, 0x4040_0000));
+        assert_eq!((r[4], r[6]), (0xE500_7000, 0xE501_7000));
+
+        // Out-of-range X/Y bus reads return 0 without faulting
+        r[4] = 0xA800_0000;
+        r[6] = 0xA800_0000;
+        dsp.exec_xy_transfer(0xF005, &mut r, 0, 0, &mut bus).unwrap();
+        assert_eq!((dsp.x0, dsp.y0), (0, 0));
+    }
+
+    #[test]
+    fn dsp_conditional_dct_dcf_undocumented_psha_and_pmuls_edge_cases() {
+        let mut dsp = Dsp {
+            x0: 0x0005_0000,
+            y0: 0x0002_0000,
+            dsr: DSR_GT, // DC = 0
+            ..Default::default()
+        };
+
+        // DCT PADD X0, Y0, A0 (0xB207): DC=0 -> skipped
+        dsp.exec_alu(0xB207, 0);
+        assert_eq!(dsp.a0_lo(), 0);
+        assert_eq!(dsp.dsr, DSR_GT);
+
+        // DCF PADD X0, Y0, A0 (0xB307): DC=0 -> executes, MUST NOT modify DSR
+        dsp.dsr = DSR_Z; // DC=0, Z=1
+        dsp.exec_alu(0xB307, 0);
+        assert_eq!(dsp.a0_lo(), 0x0007_0000);
+        assert_eq!(dsp.dsr, DSR_Z); // DSR preserved on conditional execution
+
+        // PMULS -32768 * -32768 wraps to 0x8000_0000 when SR.S=0, saturates to 0x7FFF_FFFF when SR.S=1
+        dsp.x0 = 0x8000_0000;
+        dsp.y0 = 0x8000_0000;
+        dsp.exec_alu(0x4000, 0);
+        assert_eq!(dsp.m0, 0x8000_0000);
+        dsp.exec_alu(0x4000, SR_S);
+        assert_eq!(dsp.m0, 0x7FFF_FFFF);
+
+        // Parallel PADD+PMULS (0x7002: M0 = X0*Y0, A0 = X0+Y0; reads all sources before writing)
+        // Here du=0 (X0) and dg=M0: X0=0x2000_0000, Y0=0x1000_0000 -> M0=0x0400_0000, X0=0x3000_0000
+        dsp.x0 = 0x2000_0000;
+        dsp.y0 = 0x1000_0000;
+        dsp.exec_alu(0x7000, 0);
+        assert_eq!(dsp.m0, 0x0400_0000);
+        assert_eq!(dsp.x0, 0x3000_0000);
+
+        // Undocumented PSHA Sy[22:21]==0b10 (0x44 -> left shift by 4, suppresses V and SR.S saturation)
+        dsp.x0 = 0x4000_0000;
+        dsp.y0 = 0x0044_0000; // sy7 = 0x44 (0b100_0100)
+        dsp.dsr = 0;
+        dsp.exec_alu(0x9107, SR_S); // PSHA X0, Y0, A0 with SR.S=1
+        assert_eq!(dsp.a0_lo(), 0x0000_0000);
+        assert_eq!(dsp.a0g(), 0x04); // NOT saturated to 0x7FFF_FFFF!
+        assert_eq!(dsp.dsr & DSR_V, 0); // V suppressed
+
+        // Logic ops (POR) zero-extend into guard bits even when bit 31 is set
+        dsp.a0 = -1;
+        dsp.x0 = 0x8000_1234;
+        dsp.y0 = 0x0001_5678;
+        dsp.exec_alu(0xB507, 0); // POR X0, Y0, A0
+        assert_eq!(dsp.a0_lo(), 0x8001_0000);
+        assert_eq!(dsp.a0g(), 0x00); // zero-extended, not 0xFF
+
+        // PDMSB counts redundant sign bits (0x4000_0000 -> 0 redundant sign bits -> 0)
+        dsp.x0 = 0x0800_0000; // 3 redundant sign bits below bit 31
+        dsp.exec_alu(0x9D07, 0); // PDMSB X0, A0
+        assert_eq!(dsp.a0_lo(), 3 << 16);
+    }
 }
