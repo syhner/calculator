@@ -749,7 +749,10 @@ mod tests {
         assert_eq!(m2.cpu.pc, m1.cpu.pc);
         assert_eq!(m2.cpu.r, m1.cpu.r);
         assert_eq!(m2.bus.ram[0x1234], 0x7A);
-        assert_eq!((m2.bus.rtc.year, m2.bus.rtc.month, m2.bus.rtc.day), (2026, 12, 21));
+        assert_eq!(
+            (m2.bus.rtc.year, m2.bus.rtc.month, m2.bus.rtc.day),
+            (2026, 12, 21)
+        );
         assert!(m2.import_state(b"bad").is_err());
     }
 

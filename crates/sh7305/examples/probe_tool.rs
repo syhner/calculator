@@ -1147,7 +1147,7 @@ fn build_probe_g1a() -> (Vec<u8>, Vec<String>) {
     // Save MSTPCR0 (0xA415_0030) and ungate TMU (bit 21) + CMT (bit 14) for clean measurement.
     a.mov_l_lit(4, 0xA415_0030);
     a.mov_l_load(4, 13); // r13 = saved MSTPCR0
-    a.mov_l_lit(0, !( (1u32 << 21) | (1u32 << 14) ));
+    a.mov_l_lit(0, !((1u32 << 21) | (1u32 << 14)));
     a.and_reg(13, 0);
     a.mov_l_store(0, 4);
 
@@ -3280,11 +3280,9 @@ fn build_probe_g1a() -> (Vec<u8>, Vec<String>) {
 
     // G1A header checksum at 0x16..0x18 (inverted): 16-bit big-endian sum of 8 words at 0x300..0x310
     if g1a.len() >= 0x310 {
-        let sum: u16 = (0x300..0x310)
-            .step_by(2)
-            .fold(0u16, |acc, off| {
-                acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
-            });
+        let sum: u16 = (0x300..0x310).step_by(2).fold(0u16, |acc, off| {
+            acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
+        });
         let raw_cksum = (!sum).to_be_bytes();
         g1a[0x16] = raw_cksum[0];
         g1a[0x17] = raw_cksum[1];
@@ -3305,10 +3303,7 @@ fn parse_probe_bin(data: &[u8]) -> Result<Vec<u32>, String> {
         .map(|&c| u32::from_be_bytes(c))
         .collect();
     if words[0] != PROBE_MAGIC_HI || words[1] != PROBE_MAGIC_LO {
-        return Err(format!(
-            "bad magic: 0x{:08X} 0x{:08X}",
-            words[0], words[1]
-        ));
+        return Err(format!("bad magic: 0x{:08X} 0x{:08X}", words[0], words[1]));
     }
     if words[2] != PROBE_VERSION {
         return Err(format!("unsupported version {}", words[2]));
@@ -3421,7 +3416,15 @@ fn run_in_emulator(rom_path: &str, g1a_path: &str, out_path: &str) {
     if banner_byte != 0xFF {
         eprintln!(
             "DIAG: EXPEVT=0x{:X} INTEVT=0x{:X} TEA=0x{:08X} SPC=0x{:08X} PC=0x{:08X} PR=0x{:08X} R12=0x{:08X} R14=0x{:08X} R15=0x{:08X}",
-            m.bus.expevt, m.bus.intevt, m.bus.tea, m.cpu.spc, m.cpu.pc, m.cpu.pr, m.cpu.r[12], m.cpu.r[14], m.cpu.r[15]
+            m.bus.expevt,
+            m.bus.intevt,
+            m.bus.tea,
+            m.cpu.spc,
+            m.cpu.pc,
+            m.cpu.pr,
+            m.cpu.r[12],
+            m.cpu.r[14],
+            m.cpu.r[15]
         );
         for y in 0..64 {
             let mut row = String::with_capacity(128);
@@ -3477,11 +3480,16 @@ fn diff_probes(real_path: &str, emu_path: &str, names: &[String]) {
             } else {
                 String::new()
             };
-            println!("DIFF [{i:03}] {name:<32} REAL=0x{r:08X} ({r:>10})  EMU=0x{e:08X} ({e:>10}){extra}");
+            println!(
+                "DIFF [{i:03}] {name:<32} REAL=0x{r:08X} ({r:>10})  EMU=0x{e:08X} ({e:>10}){extra}"
+            );
         }
     }
     println!("{:-<90}", "");
-    println!("Summary: {} matched, {diffs} differed (out of {n})", n - diffs);
+    println!(
+        "Summary: {} matched, {diffs} differed (out of {n})",
+        n - diffs
+    );
 }
 
 fn main() {
@@ -3498,9 +3506,15 @@ fn main() {
             );
         }
         Some("run") => {
-            let rom = args.get(2).expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
-            let g1a_path = args.get(3).expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
-            let out = args.get(4).expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
+            let rom = args
+                .get(2)
+                .expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
+            let g1a_path = args
+                .get(3)
+                .expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
+            let out = args
+                .get(4)
+                .expect("usage: run <rom.bin> <probe.g1a> <out.bin>");
             run_in_emulator(rom, g1a_path, out);
         }
         Some("dump") => {

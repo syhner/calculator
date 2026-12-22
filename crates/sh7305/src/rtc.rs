@@ -295,7 +295,13 @@ fn days_in_month(year: u16, month: u8) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 30,
     }
 }
@@ -317,7 +323,10 @@ mod tests {
         let mut rtc = Rtc::new();
         rtc.set_datetime(2024, 2, 28, 3, 23, 59, 59);
         rtc.tick(58_982_400, 58_982_400); // +1s -> Feb 29 (leap year)
-        assert_eq!((rtc.year, rtc.month, rtc.day, rtc.hour, rtc.min, rtc.sec), (2024, 2, 29, 0, 0, 0));
+        assert_eq!(
+            (rtc.year, rtc.month, rtc.day, rtc.hour, rtc.min, rtc.sec),
+            (2024, 2, 29, 0, 0, 0)
+        );
 
         rtc.set_datetime(2025, 12, 31, 3, 23, 59, 59);
         rtc.tick(58_982_400, 58_982_400); // +1s -> 2026-01-01

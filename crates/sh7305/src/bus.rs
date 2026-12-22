@@ -146,7 +146,10 @@ pub struct MmioAudit {
 
 impl MmioAudit {
     fn record_unhandled(&mut self, is_write: bool, width: u8, addr: u32, value: u32) {
-        let e = self.unhandled.entry((is_write, width, addr)).or_insert((0, 0));
+        let e = self
+            .unhandled
+            .entry((is_write, width, addr))
+            .or_insert((0, 0));
         e.0 += 1;
         e.1 = value;
         if is_write && (0xA415_0000..0xA415_0100).contains(&addr) && self.cpg_writes.len() < 512 {
@@ -427,7 +430,11 @@ impl Bus {
     }
 
     /// Translates virtual address to `(physical_address, cacheable, copy_back)`.
-    fn translate_with_attrs(&mut self, vaddr: u32, is_write: bool) -> Result<(u32, bool, bool), BusError> {
+    fn translate_with_attrs(
+        &mut self,
+        vaddr: u32,
+        is_write: bool,
+    ) -> Result<(u32, bool, bool), BusError> {
         // Store Queue window (0xE000_0000..0xE3FF_FFFF) is accessible in user mode when MMUCR.SQMD == 0
         if (0xE000_0000..0xE400_0000).contains(&vaddr) {
             if !self.privileged && (self.mmucr & (1 << 9)) != 0 {
@@ -510,7 +517,12 @@ impl Bus {
     }
 
     #[inline]
-    fn fill_cache_line(flash: &[u8], ram: &[u8], line_paddr: u32, dst: &mut [u8; CACHE_LINE_BYTES]) {
+    fn fill_cache_line(
+        flash: &[u8],
+        ram: &[u8],
+        line_paddr: u32,
+        dst: &mut [u8; CACHE_LINE_BYTES],
+    ) {
         if (0x0800_0000..0x0810_0000).contains(&line_paddr) {
             let off = ((line_paddr - 0x0800_0000) as usize) % ram.len();
             if off + CACHE_LINE_BYTES <= ram.len() {
@@ -1040,9 +1052,7 @@ impl Bus {
         if (0xF200_0000..0xF300_0000).contains(&addr) {
             let idx = ((addr >> 8) & 0x03) as usize;
             let e = &self.itlb[idx];
-            return (e.vpn & 0xFFFF_FC00)
-                | (if e.valid { 1 << 8 } else { 0 })
-                | (e.asid as u32);
+            return (e.vpn & 0xFFFF_FC00) | (if e.valid { 1 << 8 } else { 0 }) | (e.asid as u32);
         }
         if (0xF300_0000..0xF400_0000).contains(&addr) {
             let idx = ((addr >> 8) & 0x03) as usize;
@@ -1244,8 +1254,7 @@ impl Bus {
             }
             return;
         }
-        if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
-            || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
+        if (0xFEC1_0000..0xFEC1_0100).contains(&addr) || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
         {
             self.mmio_fallback.insert(addr, value);
             return;
@@ -1294,8 +1303,9 @@ impl Bus {
         // Memory-mapped Operand Cache arrays (0xF400 addr, 0xF500 data)
         if (0xF400_0000..0xF500_0000).contains(&addr) {
             let ram = &mut self.ram;
-            self.ocache
-                .write_addr_array(addr, value, |base, line| Self::flush_cache_line(ram, base, line));
+            self.ocache.write_addr_array(addr, value, |base, line| {
+                Self::flush_cache_line(ram, base, line)
+            });
             return;
         }
         if (0xF500_0000..0xF600_0000).contains(&addr) {
@@ -1468,7 +1478,11 @@ impl Bus {
             0xA4CF_0000..=0xA4CF_00FF => {
                 if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
                     let w = self.sdhi_regs[((addr - 0xA4CF_0000) >> 1) as usize & 0x7F];
-                    if (addr & 1) == 0 { (w >> 8) as u8 } else { w as u8 }
+                    if (addr & 1) == 0 {
+                        (w >> 8) as u8
+                    } else {
+                        w as u8
+                    }
                 } else {
                     0
                 }
@@ -1825,7 +1839,8 @@ impl Bus {
                 if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
                     let idx = ((addr - 0xA4CF_0000) >> 1) as usize & 0x7F;
                     if (addr & 1) == 0 {
-                        self.sdhi_regs[idx] = (self.sdhi_regs[idx] & 0x00FF) | ((value as u16) << 8);
+                        self.sdhi_regs[idx] =
+                            (self.sdhi_regs[idx] & 0x00FF) | ((value as u16) << 8);
                     } else {
                         self.sdhi_regs[idx] = (self.sdhi_regs[idx] & 0xFF00) | (value as u16);
                     }
@@ -1907,7 +1922,7 @@ impl Bus {
                     if off == 0xE0 && (value & 1) == 0 {
                         // SDHI SOFT_RST asserted (active-low)
                         self.sdhi_regs.fill(0);
-        self.dmac_te_read = 0;
+                        self.dmac_te_read = 0;
                     } else {
                         self.sdhi_regs[(off >> 1) as usize] = value;
                     }

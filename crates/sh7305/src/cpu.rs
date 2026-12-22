@@ -290,7 +290,8 @@ impl Cpu {
             self.branch_pc = current_pc;
             self.delayed_target = Some(target);
             self.pc = fallthrough_pc;
-        } else if self.repeat_arm_delay == 0 && (self.sr & SR_RF_MASK) != 0 && current_pc == self.re {
+        } else if self.repeat_arm_delay == 0 && (self.sr & SR_RF_MASK) != 0 && current_pc == self.re
+        {
             // SH4AL-DSP zero-overhead repeat loop end check
             let rc = (self.sr & SR_RC_MASK) >> 16;
             if rc > 1 {
@@ -349,7 +350,16 @@ impl Cpu {
         let s8 = (op as i8) as i32 as u32;
 
         match op >> 12 {
-            0x0 => self.exec_0(op, pc, n, m, in_delay_slot, bus, jump_immediate, new_delayed)?,
+            0x0 => self.exec_0(
+                op,
+                pc,
+                n,
+                m,
+                in_delay_slot,
+                bus,
+                jump_immediate,
+                new_delayed,
+            )?,
             // 1nmd: MOV.L Rm, @(disp*4, Rn)
             0x1 => {
                 let addr = self.r[n].wrapping_add(d4 * 4);
@@ -357,7 +367,16 @@ impl Cpu {
             }
             0x2 => self.exec_2(op, pc, n, m, in_delay_slot, bus, jump_immediate)?,
             0x3 => self.exec_3(op, pc, n, m, in_delay_slot, bus, jump_immediate),
-            0x4 => self.exec_4(op, pc, n, m, in_delay_slot, bus, jump_immediate, new_delayed)?,
+            0x4 => self.exec_4(
+                op,
+                pc,
+                n,
+                m,
+                in_delay_slot,
+                bus,
+                jump_immediate,
+                new_delayed,
+            )?,
             // 5nmd: MOV.L @(disp*4, Rm), Rn
             0x5 => {
                 let addr = self.r[m].wrapping_add(d4 * 4);
@@ -455,10 +474,26 @@ impl Cpu {
                     let da = (op >> 6) & 3;
                     let x_load = ix != 0 && (op & (1 << 5)) == 0;
                     let y_load = iy != 0 && (op & (1 << 4)) == 0;
-                    let new_x0 = if x_load && (da & 2) == 0 { self.dsp.x0 } else { alu_dsp.x0 };
-                    let new_x1 = if x_load && (da & 2) != 0 { self.dsp.x1 } else { alu_dsp.x1 };
-                    let new_y0 = if y_load && (da & 1) == 0 { self.dsp.y0 } else { alu_dsp.y0 };
-                    let new_y1 = if y_load && (da & 1) != 0 { self.dsp.y1 } else { alu_dsp.y1 };
+                    let new_x0 = if x_load && (da & 2) == 0 {
+                        self.dsp.x0
+                    } else {
+                        alu_dsp.x0
+                    };
+                    let new_x1 = if x_load && (da & 2) != 0 {
+                        self.dsp.x1
+                    } else {
+                        alu_dsp.x1
+                    };
+                    let new_y0 = if y_load && (da & 1) == 0 {
+                        self.dsp.y0
+                    } else {
+                        alu_dsp.y0
+                    };
+                    let new_y1 = if y_load && (da & 1) != 0 {
+                        self.dsp.y1
+                    } else {
+                        alu_dsp.y1
+                    };
                     self.dsp = alu_dsp;
                     self.dsp.x0 = new_x0;
                     self.dsp.x1 = new_x1;
@@ -1619,13 +1654,7 @@ impl Cpu {
         *jump_immediate = Some(self.pc);
     }
 
-    fn slot_illegal(
-        &mut self,
-        pc: u32,
-        op: u16,
-        bus: &mut Bus,
-        jump_immediate: &mut Option<u32>,
-    ) {
+    fn slot_illegal(&mut self, pc: u32, op: u16, bus: &mut Bus, jump_immediate: &mut Option<u32>) {
         self.last_illegal = Some((pc, op));
         self.raise_exception(bus, 0x1A0, 0x100, self.branch_pc);
         *jump_immediate = Some(self.pc);

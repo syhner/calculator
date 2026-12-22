@@ -1418,11 +1418,9 @@ fn build_rpc_g1a() -> Vec<u8> {
 
     // G1A header checksum at 0x16..0x18 (inverted 16-bit BE sum of 0x300..0x310)
     if g1a.len() >= 0x310 {
-        let sum: u16 = (0x300..0x310)
-            .step_by(2)
-            .fold(0u16, |acc, off| {
-                acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
-            });
+        let sum: u16 = (0x300..0x310).step_by(2).fold(0u16, |acc, off| {
+            acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
+        });
         let raw_cksum = (!sum).to_be_bytes();
         g1a[0x16] = raw_cksum[0];
         g1a[0x17] = raw_cksum[1];
@@ -1527,16 +1525,8 @@ struct LibusbApi {
     close: unsafe extern "C" fn(*mut c_void),
     claim_interface: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     release_interface: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    control_transfer: unsafe extern "C" fn(
-        *mut c_void,
-        u8,
-        u8,
-        u16,
-        u16,
-        *mut c_uchar,
-        u16,
-        c_uint,
-    ) -> c_int,
+    control_transfer:
+        unsafe extern "C" fn(*mut c_void, u8, u8, u16, u16, *mut c_uchar, u16, c_uint) -> c_int,
     bulk_transfer: unsafe extern "C" fn(
         *mut c_void,
         c_uchar,
@@ -1589,7 +1579,10 @@ impl LibusbApi {
             }
         }
         if handle.is_null() {
-            return Err("Could not load libusb-1.0 (run inside `nix develop` or set LIBUSB_PATH)".to_string());
+            return Err(
+                "Could not load libusb-1.0 (run inside `nix develop` or set LIBUSB_PATH)"
+                    .to_string(),
+            );
         }
 
         macro_rules! sym {
@@ -1699,7 +1692,10 @@ impl UsbRpcClient {
         let n = unsafe { (api.get_device_list)(ctx, &mut list) };
         if n < 0 {
             unsafe { (api.exit)(ctx) };
-            return Err(format!("libusb_get_device_list failed: {}", api.err_str(n as c_int)));
+            return Err(format!(
+                "libusb_get_device_list failed: {}",
+                api.err_str(n as c_int)
+            ));
         }
 
         let mut found: Option<(*mut c_void, c_int, u8, u8)> = None;
@@ -1750,7 +1746,10 @@ impl UsbRpcClient {
                         (api.free_device_list)(list, 1);
                         (api.exit)(ctx);
                     }
-                    return Err(format!("libusb_open(07cf:6101) failed: {}", api.err_str(orc)));
+                    return Err(format!(
+                        "libusb_open(07cf:6101) failed: {}",
+                        api.err_str(orc)
+                    ));
                 }
                 found = Some((h, iface_num, ep_in, ep_out));
                 break;
@@ -1772,7 +1771,10 @@ impl UsbRpcClient {
                 (api.close)(dev_handle);
                 (api.exit)(ctx);
             }
-            return Err(format!("libusb_claim_interface failed: {}", api.err_str(crc)));
+            return Err(format!(
+                "libusb_claim_interface failed: {}",
+                api.err_str(crc)
+            ));
         }
 
         // Casio CESG502 vendor-specific interface request 0x01 (same handshake as cahute)
@@ -1834,7 +1836,8 @@ impl UsbRpcClient {
     }
 
     fn read_exact(&mut self, out: &mut [u8], timeout_ms: u32) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
         let mut filled = 0;
         while filled < out.len() {
             if self.rx_pos < self.rx_buf.len() {
@@ -1853,7 +1856,10 @@ impl UsbRpcClient {
                     out.len()
                 ));
             }
-            let rem_ms = deadline.duration_since(now).as_millis().clamp(1, u32::MAX as u128) as u32;
+            let rem_ms = deadline
+                .duration_since(now)
+                .as_millis()
+                .clamp(1, u32::MAX as u128) as u32;
             let mut tmp = [0u8; 512];
             let mut transferred: c_int = 0;
             let rc = unsafe {
@@ -1922,7 +1928,11 @@ impl UsbRpcClient {
     fn info(&mut self) -> Result<[u32; 6], String> {
         let r = self.call(CMD_INFO, &[], 5000)?;
         if r.status != STATUS_OK || r.payload.len() != 24 {
-            return Err(format!("INFO failed: status={} len={}", r.status, r.payload.len()));
+            return Err(format!(
+                "INFO failed: status={} len={}",
+                r.status,
+                r.payload.len()
+            ));
         }
         let mut out = [0u32; 6];
         for (i, chunk) in r.payload.as_chunks::<4>().0.iter().enumerate() {
@@ -2124,7 +2134,11 @@ fn run_emu_test(rom_path: &str) {
         let pc = m.cpu.pc;
         match pc {
             0x8004_6208 => {
-                assert_eq!(m.cpu.r[4] & 0xF0, 0x20, "Comm_Open must be called with USB flag 0x20");
+                assert_eq!(
+                    m.cpu.r[4] & 0xF0,
+                    0x20,
+                    "Comm_Open must be called with USB flag 0x20"
+                );
                 usb_opened = true;
                 m.cpu.r[0] = 0;
                 m.cpu.pc = m.cpu.pr;
@@ -2152,7 +2166,10 @@ fn run_emu_test(rom_path: &str) {
             0x8004_65BC => {
                 let dst = m.cpu.r[4];
                 let n = (m.cpu.r[5] & 0xFFFF) as usize;
-                assert!(rx_cursor + n <= host_to_calc.len(), "short virtual USB stream");
+                assert!(
+                    rx_cursor + n <= host_to_calc.len(),
+                    "short virtual USB stream"
+                );
                 for i in 0..n {
                     m.bus
                         .write8(dst + i as u32, host_to_calc[rx_cursor + i])
@@ -2188,7 +2205,10 @@ fn run_emu_test(rom_path: &str) {
     // Parse and verify all 8 responses!
     let mut off = 0usize;
     let mut next_resp = || -> RpcResponse {
-        assert!(off + 16 <= calc_to_host.len(), "truncated response at {off}");
+        assert!(
+            off + 16 <= calc_to_host.len(),
+            "truncated response at {off}"
+        );
         assert_eq!(&calc_to_host[off..off + 4], &RESP_MAGIC);
         let status = calc_to_host[off + 4];
         let cmd = calc_to_host[off + 5];
@@ -2215,27 +2235,54 @@ fn run_emu_test(rom_path: &str) {
     };
 
     let r1 = next_resp();
-    assert_eq!((r1.status, r1.cmd, r1.ret_val), (STATUS_OK, CMD_PING, u32::from_be_bytes(*b"PONG")));
+    assert_eq!(
+        (r1.status, r1.cmd, r1.ret_val),
+        (STATUS_OK, CMD_PING, u32::from_be_bytes(*b"PONG"))
+    );
     let r2 = next_resp();
-    assert_eq!((r2.status, r2.cmd, r2.payload.len()), (STATUS_OK, CMD_INFO, 24));
+    assert_eq!(
+        (r2.status, r2.cmd, r2.payload.len()),
+        (STATUS_OK, CMD_INFO, 24)
+    );
     let code_buf = u32::from_be_bytes([r2.payload[4], r2.payload[5], r2.payload[6], r2.payload[7]]);
     let r3 = next_resp();
     assert_eq!((r3.status, r3.cmd), (STATUS_OK, CMD_READ_MEM));
-    assert_eq!(u32::from_be_bytes(r3.payload.as_slice().try_into().unwrap()), 0x1030_0B00);
+    assert_eq!(
+        u32::from_be_bytes(r3.payload.as_slice().try_into().unwrap()),
+        0x1030_0B00
+    );
     let r4 = next_resp();
     assert_eq!((r4.status, r4.cmd), (STATUS_OK, CMD_WRITE_MEM));
     let r5 = next_resp();
-    assert_eq!(u32::from_be_bytes(r5.payload.as_slice().try_into().unwrap()), 0xDEAD_BEEF);
+    assert_eq!(
+        u32::from_be_bytes(r5.payload.as_slice().try_into().unwrap()),
+        0xDEAD_BEEF
+    );
     let r6 = next_resp();
-    assert_eq!((r6.status, r6.cmd, r6.ret_val), (STATUS_OK, CMD_EXEC, 0xCAFE_BABE));
-    assert_eq!(u32::from_be_bytes(r6.payload[0..4].try_into().unwrap()), 0x1234_5678);
-    assert_eq!(u32::from_be_bytes(r6.payload[4..8].try_into().unwrap()), 0x0000_1008);
+    assert_eq!(
+        (r6.status, r6.cmd, r6.ret_val),
+        (STATUS_OK, CMD_EXEC, 0xCAFE_BABE)
+    );
+    assert_eq!(
+        u32::from_be_bytes(r6.payload[0..4].try_into().unwrap()),
+        0x1234_5678
+    );
+    assert_eq!(
+        u32::from_be_bytes(r6.payload[4..8].try_into().unwrap()),
+        0x0000_1008
+    );
     let r7 = next_resp();
-    assert_eq!((r7.status, r7.cmd, r7.ret_val), (STATUS_EXEC_EXCEPTION, CMD_EXEC, 0x180));
+    assert_eq!(
+        (r7.status, r7.cmd, r7.ret_val),
+        (STATUS_EXEC_EXCEPTION, CMD_EXEC, 0x180)
+    );
     let fault_spc = u32::from_be_bytes(r7.payload[8..12].try_into().unwrap());
     assert_eq!(fault_spc, code_buf + 8);
     let r8 = next_resp();
-    assert_eq!((r8.status, r8.cmd, r8.ret_val), (STATUS_OK, CMD_PING, u32::from_be_bytes(*b"PONG")));
+    assert_eq!(
+        (r8.status, r8.cmd, r8.ret_val),
+        (STATUS_OK, CMD_PING, u32::from_be_bytes(*b"PONG"))
+    );
     let r9 = next_resp();
     assert_eq!((r9.status, r9.cmd), (STATUS_OK, CMD_QUIT));
     assert_eq!(off, calc_to_host.len());
@@ -2271,7 +2318,9 @@ fn run_live_probe(
     let ret_sentinel: u32 = 0x8800_0000;
 
     for (i, &b) in code.iter().enumerate() {
-        m.bus.write8(code_base + i as u32, b).expect("write emu code");
+        m.bus
+            .write8(code_base + i as u32, b)
+            .expect("write emu code");
     }
     // Match Casio OS boot-written 0xA44C latches so non-destructive MMIO reads compare cleanly
     let _ = m.bus.write16(0xA44C_0004, 0xC000);
@@ -2317,7 +2366,10 @@ fn run_live_probe(
     if emu_only {
         println!("=== Probe '{suite_name}' (EMU ONLY, fault={emu_fault:X?}) ===");
         for (i, name) in names.iter().enumerate() {
-            println!("  [{i:02}] {name:<32} EMU=0x{:08X} ({})", emu_vals[i], emu_vals[i]);
+            println!(
+                "  [{i:02}] {name:<32} EMU=0x{:08X} ({})",
+                emu_vals[i], emu_vals[i]
+            );
         }
         return (emu_vals, None);
     }
@@ -2342,7 +2394,11 @@ fn run_live_probe(
         );
         return (emu_vals, None);
     }
-    assert_eq!(resp.status, STATUS_OK, "unexpected RPC status {}", resp.status);
+    assert_eq!(
+        resp.status, STATUS_OK,
+        "unexpected RPC status {}",
+        resp.status
+    );
 
     let mut real_vals = vec![0u32; names.len()];
     for (i, chunk) in resp.payload.as_chunks::<4>().0.iter().enumerate() {
@@ -2351,7 +2407,10 @@ fn run_live_probe(
         }
     }
 
-    println!("=== Live Silicon vs Emulator: '{suite_name}' ({} fields) ===", names.len());
+    println!(
+        "=== Live Silicon vs Emulator: '{suite_name}' ({} fields) ===",
+        names.len()
+    );
     let mut matched = 0usize;
     let mut differed = 0usize;
     for (i, name) in names.iter().enumerate() {
@@ -2362,7 +2421,9 @@ fn run_live_probe(
             println!("  OK   [{i:02}] {name:<32} 0x{r:08X}");
         } else {
             differed += 1;
-            println!("  DIFF [{i:02}] {name:<32} REAL=0x{r:08X} ({r:>10})  EMU=0x{e:08X} ({e:>10})");
+            println!(
+                "  DIFF [{i:02}] {name:<32} REAL=0x{r:08X} ({r:>10})  EMU=0x{e:08X} ({e:>10})"
+            );
         }
     }
     println!("Summary: {matched} matched, {differed} differed\n");
@@ -2907,8 +2968,8 @@ fn build_probe_dsp_enc() -> (Vec<u8>, Vec<String>) {
     a.emit(0x8C02); // RS -> +8 (nop)
     a.emit(0x8E01); // RE -> +8 (nop)
     a.emit(0x8201); // setrc #1
-    a.stc_sr(0);    // +6 (BEFORE loop body!)
-    a.nop();        // +8 (loop body!)
+    a.stc_sr(0); // +6 (BEFORE loop body!)
+    a.nop(); // +8 (loop body!)
     a.mov_l_lit(1, 0x0000_000C);
     a.and_reg(1, 0);
     emit_probe_rec(&mut a, &mut names, "SR_RF_1INSN", 0);
@@ -3089,28 +3150,28 @@ fn build_probe_cache() -> (Vec<u8>, Vec<String>) {
     a.synco();
     a.mov_l_lit(0, 0x1122_3344);
     a.mov_l_store(0, 9); // P2 backing = 0x11223344
-    a.mov_l_load(8, 0);  // P1 read -> fill line
+    a.mov_l_load(8, 0); // P1 read -> fill line
     emit_probe_rec(&mut a, &mut names, "P1_INIT_READ", 0);
     a.mov_l_lit(0, 0xAABB_CCDD);
     a.mov_l_store(0, 8); // P1 write (should stay dirty in O-Cache if copy-back!)
-    a.mov_l_load(9, 0);  // P2 read before flush
+    a.mov_l_load(9, 0); // P2 read before flush
     emit_probe_rec(&mut a, &mut names, "P2_BEFORE_OCBWB", 0);
-    a.mov_l_load(8, 0);  // P1 read after write
+    a.mov_l_load(8, 0); // P1 read after write
     emit_probe_rec(&mut a, &mut names, "P1_AFTER_WRITE", 0);
-    a.emit(0x08B3);      // ocbwb @r8
+    a.emit(0x08B3); // ocbwb @r8
     a.synco();
-    a.mov_l_load(9, 0);  // P2 read after OCBWB
+    a.mov_l_load(9, 0); // P2 read after OCBWB
     emit_probe_rec(&mut a, &mut names, "P2_AFTER_OCBWB", 0);
     a.maybe_flush_lits();
 
     // 3. OCBI discards dirty data
     a.mov_l_lit(0, 0xDEAD_BEEF);
     a.mov_l_store(0, 8); // P1 write dirty
-    a.mov_l_load(9, 0);  // P2 still 0xAABBCCDD
+    a.mov_l_load(9, 0); // P2 still 0xAABBCCDD
     emit_probe_rec(&mut a, &mut names, "P2_BEFORE_OCBI", 0);
-    a.emit(0x0893);      // ocbi @r8
+    a.emit(0x0893); // ocbi @r8
     a.synco();
-    a.mov_l_load(8, 0);  // P1 reload from backing -> 0xAABBCCDD
+    a.mov_l_load(8, 0); // P1 reload from backing -> 0xAABBCCDD
     emit_probe_rec(&mut a, &mut names, "P1_AFTER_OCBI", 0);
 
     // 4. OCBP writes back + invalidates
@@ -3219,7 +3280,7 @@ fn build_probe_cache() -> (Vec<u8>, Vec<String>) {
     // Now ZERO OS/RPC lines are dirty in O-Cache! Make ONLY our scratch line r8 dirty:
     a.mov_l_lit(0, 0x1357_2468);
     a.mov_l_store(0, 9); // P2 backing = 0x13572468
-    a.mov_l_load(8, 0);  // P1 load into cache
+    a.mov_l_load(8, 0); // P1 load into cache
     a.mov_l_lit(0, 0x2468_ACE0);
     a.mov_l_store(0, 8); // P1 write dirty = 0x2468ACE0
     a.mov_l_load(9, 10); // r10 = P2_BEFORE_07B8
@@ -3256,7 +3317,7 @@ fn build_probe_cache() -> (Vec<u8>, Vec<String>) {
     a.synco();
     a.mov_l_lit(0, 0x1111_2222);
     a.mov_l_store(0, 9); // P2 write 0x11112222
-    a.mov_l_load(8, 0);  // P1 read -> allocates O-Cache line (V=1, U=0)
+    a.mov_l_load(8, 0); // P1 read -> allocates O-Cache line (V=1, U=0)
     emit_probe_rec(&mut a, &mut names, "OC_READ_ALLOC", 0);
     a.mov_imm(14, 0);
     emit_scan_oc_vu(&mut a);
@@ -3264,11 +3325,11 @@ fn build_probe_cache() -> (Vec<u8>, Vec<String>) {
     emit_probe_rec(&mut a, &mut names, "OC_ARR_RAW_READ_HIT", 14);
     a.mov_l_lit(0, 0x3333_4444);
     a.mov_l_store(0, 9); // P2 overwrite backing RAM behind O-Cache's back!
-    a.mov_l_load(8, 0);  // P1 read -> should return STALE 0x11112222 from O-Cache!
+    a.mov_l_load(8, 0); // P1 read -> should return STALE 0x11112222 from O-Cache!
     emit_probe_rec(&mut a, &mut names, "OC_P1_STALE_HIT", 0);
-    a.emit(0x0893);      // ocbi @r8
+    a.emit(0x0893); // ocbi @r8
     a.synco();
-    a.mov_l_load(8, 0);  // P1 read -> reloads FRESH 0x33334444 from RAM!
+    a.mov_l_load(8, 0); // P1 read -> reloads FRESH 0x33334444 from RAM!
     emit_probe_rec(&mut a, &mut names, "OC_P1_FRESH_AFTER_OCBI", 0);
     a.maybe_flush_lits();
 
@@ -3381,8 +3442,8 @@ fn build_probe_wdt_scif_lcd() -> (Vec<u8>, Vec<String>) {
     a.mov_l_push(13, 15);
     a.mov_l_lit(8, 0xA415_0038);
     a.mov_l_load(8, 13); // r13 = saved MSTPCR2
-    a.mov_imm(1, 0);     // bit index 0..31
-    a.mov_imm(3, -1);    // found MSTPCR2 bit
+    a.mov_imm(1, 0); // bit index 0..31
+    a.mov_imm(3, -1); // found MSTPCR2 bit
     a.label(&l_m2_loop);
     a.mov_imm(2, 1);
     a.emit(0x421D); // shld r1, r2 -> (1 << bit)
@@ -3716,7 +3777,11 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
     }
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
@@ -3872,7 +3937,11 @@ fn gen_cpu_fuzz_case(rng: &mut Rng) -> CpuFuzzCase {
                 // MAC.W @r11+, @r12+ (2B stride) or MAC.L @r5+, @r7+ (4B stride) — keep alignments separate!
                 if mac_count < 3 {
                     mac_count += 1;
-                    if rng.next_usize(2) == 0 { 0x4CBFu16 } else { 0x075Fu16 }
+                    if rng.next_usize(2) == 0 {
+                        0x4CBFu16
+                    } else {
+                        0x075Fu16
+                    }
                 } else {
                     0x0019 // div0u
                 }
@@ -3881,7 +3950,11 @@ fn gen_cpu_fuzz_case(rng: &mut Rng) -> CpuFuzzCase {
                 // MOVUA.L @r9, r0 or @r9+, r0 (unaligned!)
                 if ua_count < 3 {
                     ua_count += 1;
-                    if rng.next_usize(2) == 0 { 0x49A9 } else { 0x49E9 }
+                    if rng.next_usize(2) == 0 {
+                        0x49A9
+                    } else {
+                        0x49E9
+                    }
                 } else {
                     0x0028 // clrmac
                 }
@@ -4002,7 +4075,9 @@ fn exec_in_emu(flags: u32, out_len: u32, code: &[u8]) -> (Vec<u32>, Option<u32>)
     let ret_sentinel: u32 = 0x8800_0000;
 
     for (i, &b) in code.iter().enumerate() {
-        m.bus.write8(code_base + i as u32, b).expect("write emu code");
+        m.bus
+            .write8(code_base + i as u32, b)
+            .expect("write emu code");
     }
     m.bus.ccr = 0x0000_0105;
     let entry = if (flags & EXEC_FLAG_UNCACHED) != 0 {
@@ -4036,7 +4111,10 @@ fn exec_in_emu(flags: u32, out_len: u32, code: &[u8]) -> (Vec<u32>, Option<u32>)
     let words = (out_len / 4) as usize;
     let mut out = vec![0u32; words];
     for (i, slot) in out.iter_mut().enumerate() {
-        *slot = m.bus.read32((out_base | 0x2000_0000) + (i as u32) * 4).unwrap_or(0);
+        *slot = m
+            .bus
+            .read32((out_base | 0x2000_0000) + (i as u32) * 4)
+            .unwrap_or(0);
     }
     (out, fault)
 }
@@ -4059,7 +4137,9 @@ fn run_fuzz_cpu(batches: usize, seed: u64, emu_only: bool) {
     const WORD_NAMES: [&str; 8] = ["R0", "R1", "R2", "R3", "MACH", "MACL", "SR_MQST", "MEM0"];
 
     for b in 0..batches {
-        let cases: Vec<CpuFuzzCase> = (0..CASES_PER_BATCH).map(|_| gen_cpu_fuzz_case(&mut rng)).collect();
+        let cases: Vec<CpuFuzzCase> = (0..CASES_PER_BATCH)
+            .map(|_| gen_cpu_fuzz_case(&mut rng))
+            .collect();
         let code = build_cpu_fuzz_batch(&cases);
         assert!(
             code.len() as u32 <= MAX_PAYLOAD - 16,
@@ -4068,7 +4148,10 @@ fn run_fuzz_cpu(batches: usize, seed: u64, emu_only: bool) {
         );
         let out_len = (CASES_PER_BATCH * 8 * 4) as u32;
         let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC, out_len, &code);
-        assert!(emu_fault.is_none(), "CPU fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+        assert!(
+            emu_fault.is_none(),
+            "CPU fuzz batch {b} faulted in emulator: {emu_fault:X?}"
+        );
 
         total_cases += cases.len();
         total_ops += cases.len() * 12;
@@ -4081,7 +4164,9 @@ fn run_fuzz_cpu(batches: usize, seed: u64, emu_only: bool) {
                 let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
                 let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
                 let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
-                panic!("CPU fuzz batch {b} caught SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+                panic!(
+                    "CPU fuzz batch {b} caught SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}"
+                );
             }
             assert_eq!(resp.status, STATUS_OK);
             let real_out: Vec<u32> = resp
@@ -4135,7 +4220,9 @@ fn run_fuzz_cpu(batches: usize, seed: u64, emu_only: bool) {
     }
 
     if emu_only {
-        println!("CPU fuzz (EMU ONLY): {total_cases} cases ({total_ops} insns) across {batches} batches OK (0 faults)");
+        println!(
+            "CPU fuzz (EMU ONLY): {total_cases} cases ({total_ops} insns) across {batches} batches OK (0 faults)"
+        );
     } else {
         println!(
             "=== CPU Differential Fuzz: {total_cases} cases ({total_ops} insns, seed={seed}) -> {total_diffs} cases differed ==="
@@ -4221,31 +4308,35 @@ fn gen_dsp_fuzz_case(rng: &mut Rng) -> DspFuzzCase {
         let dz = ALU_DZ[rng.next_usize(ALU_DZ.len())];
         let cond = ((rng.next_usize(3) + 1) as u16) << 8; // 1=uncond, 2=DCT, 3=DCF
         let item = match rng.next_usize(24) {
-            0 => (0xF800, Some(0xB000 | xx | yy | dz)),           // PADDC
-            1 => (0xF800, Some(0xB000 | cond | xx | yy | dz)),    // PADD (uncond/DCT/DCF)
-            2 => (0xF800, Some(0xA000 | xx | yy | dz)),           // PSUBC
-            3 => (0xF800, Some(0xA000 | cond | xx | yy | dz)),    // PSUB Sx, Sy, Dz
-            4 => (0xF800, Some(0x8400 | cond | xx | yy | dz)),    // PSUB Sy, Sx, Dz
-            5 => (0xF800, Some(0x9400 | cond | xx | yy | dz)),    // PAND
-            6 => (0xF800, Some(0xA400 | cond | xx | yy | dz)),    // PXOR
-            7 => (0xF800, Some(0xB400 | cond | xx | yy | dz)),    // POR
-            8 => (0xF800, Some(0x8C00 | cond | dz)),              // PCLR
-            9 => (0xF800, Some(0x8800 | xx | dz)),                // PABS Sx, Dz
-            10 => (0xF800, Some(0xA800 | yy | dz)),               // PABS Sy, Dz
-            11 => (0xF800, Some(0x8800 | cond | xx | dz)),        // PDEC Sx, Dz
-            12 => (0xF800, Some(0xA800 | cond | yy | dz)),        // PDEC Sy, Dz
-            13 => (0xF800, Some(0x9800 | cond | xx | dz)),        // PINC Sx, Dz
-            14 => (0xF800, Some(0xB800 | cond | yy | dz)),        // PINC Sy, Dz
-            15 => (0xF800, Some(0x9000 | cond | xx | yy | dz)),   // PSHA Sx, Sy, Dz
-            16 => (0xF800, Some(0x9C00 | cond | xx | dz)),        // PDMSB Sx, Dz
-            17 => (0xF800, Some(0xBC00 | cond | yy | dz)),        // PDMSB Sy, Dz
-            18 => (0xF800, Some(0xC800 | cond | xx | dz)),        // PNEG Sx, Dz
-            19 => (0xF800, Some(0xD800 | cond | xx | dz)),        // PCOPY Sx, Dz
-            20 => (0xF800, Some(0x8000 | cond | xx | yy | dz)),   // PSHL Sx, Sy, Dz
+            0 => (0xF800, Some(0xB000 | xx | yy | dz)), // PADDC
+            1 => (0xF800, Some(0xB000 | cond | xx | yy | dz)), // PADD (uncond/DCT/DCF)
+            2 => (0xF800, Some(0xA000 | xx | yy | dz)), // PSUBC
+            3 => (0xF800, Some(0xA000 | cond | xx | yy | dz)), // PSUB Sx, Sy, Dz
+            4 => (0xF800, Some(0x8400 | cond | xx | yy | dz)), // PSUB Sy, Sx, Dz
+            5 => (0xF800, Some(0x9400 | cond | xx | yy | dz)), // PAND
+            6 => (0xF800, Some(0xA400 | cond | xx | yy | dz)), // PXOR
+            7 => (0xF800, Some(0xB400 | cond | xx | yy | dz)), // POR
+            8 => (0xF800, Some(0x8C00 | cond | dz)),    // PCLR
+            9 => (0xF800, Some(0x8800 | xx | dz)),      // PABS Sx, Dz
+            10 => (0xF800, Some(0xA800 | yy | dz)),     // PABS Sy, Dz
+            11 => (0xF800, Some(0x8800 | cond | xx | dz)), // PDEC Sx, Dz
+            12 => (0xF800, Some(0xA800 | cond | yy | dz)), // PDEC Sy, Dz
+            13 => (0xF800, Some(0x9800 | cond | xx | dz)), // PINC Sx, Dz
+            14 => (0xF800, Some(0xB800 | cond | yy | dz)), // PINC Sy, Dz
+            15 => (0xF800, Some(0x9000 | cond | xx | yy | dz)), // PSHA Sx, Sy, Dz
+            16 => (0xF800, Some(0x9C00 | cond | xx | dz)), // PDMSB Sx, Dz
+            17 => (0xF800, Some(0xBC00 | cond | yy | dz)), // PDMSB Sy, Dz
+            18 => (0xF800, Some(0xC800 | cond | xx | dz)), // PNEG Sx, Dz
+            19 => (0xF800, Some(0xD800 | cond | xx | dz)), // PCOPY Sx, Dz
+            20 => (0xF800, Some(0x8000 | cond | xx | yy | dz)), // PSHL Sx, Sy, Dz
             21 => {
                 // PSHL #imm / PSHA #imm (limit imm to -16..=16)
                 let sh = ((rng.next_usize(33) as i32) - 16) as u16 & 0x7F;
-                let arith = if rng.next_usize(2) == 0 { 0x0000 } else { 0x1000 };
+                let arith = if rng.next_usize(2) == 0 {
+                    0x0000
+                } else {
+                    0x1000
+                };
                 (0xF800, Some(arith | (sh << 4) | dz))
             }
             22 => {
@@ -4416,10 +4507,14 @@ fn run_fuzz_dsp(batches: usize, seed: u64, emu_only: bool) {
     let mut total_cases = 0usize;
     let mut total_ops = 0usize;
     let mut total_diffs = 0usize;
-    const WORD_NAMES: [&str; 11] = ["A0", "A0G", "A1", "A1G", "X0", "X1", "Y0", "Y1", "M0", "M1", "DSR"];
+    const WORD_NAMES: [&str; 11] = [
+        "A0", "A0G", "A1", "A1G", "X0", "X1", "Y0", "Y1", "M0", "M1", "DSR",
+    ];
 
     for b in 0..batches {
-        let cases: Vec<DspFuzzCase> = (0..CASES_PER_BATCH).map(|_| gen_dsp_fuzz_case(&mut rng)).collect();
+        let cases: Vec<DspFuzzCase> = (0..CASES_PER_BATCH)
+            .map(|_| gen_dsp_fuzz_case(&mut rng))
+            .collect();
         let code = build_dsp_fuzz_batch(&cases);
         assert!(
             code.len() as u32 <= MAX_PAYLOAD - 16,
@@ -4428,7 +4523,10 @@ fn run_fuzz_dsp(batches: usize, seed: u64, emu_only: bool) {
         );
         let out_len = (CASES_PER_BATCH * 11 * 4) as u32;
         let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC, out_len, &code);
-        assert!(emu_fault.is_none(), "DSP fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+        assert!(
+            emu_fault.is_none(),
+            "DSP fuzz batch {b} faulted in emulator: {emu_fault:X?}"
+        );
 
         total_cases += cases.len();
         total_ops += cases.len() * 6;
@@ -4441,7 +4539,9 @@ fn run_fuzz_dsp(batches: usize, seed: u64, emu_only: bool) {
                 let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
                 let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
                 let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
-                panic!("DSP fuzz batch {b} caught SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+                panic!(
+                    "DSP fuzz batch {b} caught SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}"
+                );
             }
             assert_eq!(resp.status, STATUS_OK);
             let real_out: Vec<u32> = resp
@@ -4466,14 +4566,27 @@ fn run_fuzz_dsp(batches: usize, seed: u64, emu_only: bool) {
                     if total_diffs <= 12 {
                         println!(
                             "DIFF batch={b} case={ci} sat={} DSR={:02X} A0={:02X}:{:08X} A1={:02X}:{:08X} X=[{:08X},{:08X}] Y=[{:08X},{:08X}] M=[{:08X},{:08X}]",
-                            case.sat as u8, case.init_dsr, case.init_a0g, case.init_a0, case.init_a1g, case.init_a1,
-                            case.init_x0, case.init_x1, case.init_y0, case.init_y1, case.init_m0, case.init_m1
+                            case.sat as u8,
+                            case.init_dsr,
+                            case.init_a0g,
+                            case.init_a0,
+                            case.init_a1g,
+                            case.init_a1,
+                            case.init_x0,
+                            case.init_x1,
+                            case.init_y0,
+                            case.init_y1,
+                            case.init_m0,
+                            case.init_m1
                         );
                         for (oi, &(op1, op2)) in case.ops.iter().enumerate() {
                             if let Some(o2) = op2 {
                                 println!("    [{oi:02}] 0x{op1:04X}_{o2:04X}");
                             } else {
-                                println!("    [{oi:02}] 0x{op1:04X}  {}", sh7305::disasm::disassemble(op1, 0));
+                                println!(
+                                    "    [{oi:02}] 0x{op1:04X}  {}",
+                                    sh7305::disasm::disassemble(op1, 0)
+                                );
                             }
                         }
                         for w in 0..11 {
@@ -4490,7 +4603,9 @@ fn run_fuzz_dsp(batches: usize, seed: u64, emu_only: bool) {
     }
 
     if emu_only {
-        println!("DSP fuzz (EMU ONLY): {total_cases} cases ({total_ops} ops) across {batches} batches OK (0 faults)");
+        println!(
+            "DSP fuzz (EMU ONLY): {total_cases} cases ({total_ops} ops) across {batches} batches OK (0 faults)"
+        );
     } else {
         println!(
             "=== DSP Differential Fuzz: {total_cases} cases ({total_ops} ops, seed={seed}) -> {total_diffs} cases differed ==="
@@ -4560,10 +4675,10 @@ fn build_probe_dsp_ops() -> (Vec<u8>, Vec<String>) {
         ("OP_9D07_PDMSB", 0x9D07),
         ("OP_AD07_PCOPY", 0xAD07),
         ("OP_C907_PNEG", 0xC907),
-        ("OP_0047_PSHL_P4", 0x0047), // PSHL #4, A0
-        ("OP_1047_PSHA_P4", 0x1047), // PSHA #4, A0
-        ("OP_07C7_PSHL_M4", 0x07C7), // PSHL #-4, A0
-        ("OP_17C7_PSHA_M4", 0x17C7), // PSHA #-4, A0
+        ("OP_0047_PSHL_P4", 0x0047),    // PSHL #4, A0
+        ("OP_1047_PSHA_P4", 0x1047),    // PSHA #4, A0
+        ("OP_07C7_PSHL_M4", 0x07C7),    // PSHL #-4, A0
+        ("OP_17C7_PSHA_M4", 0x17C7),    // PSHA #-4, A0
         ("OP_7005_PADD_PMULS", 0x7005), // PADD X0,Y0,A1 + PMULS X0,Y0,M1
         ("OP_6001_PSUB_PMULS", 0x6001), // PSUB X0,Y0,A0 + PMULS X0,Y0,M0
     ] {
@@ -4958,7 +5073,7 @@ fn build_probe_dsp_regs() -> (Vec<u8>, Vec<String>) {
     a.or_reg(13, 0);
     a.ldc_sr(0);
     a.mov_reg(4, 14); // out_buf
-    a.mov_reg(6, 2);  // scratch_buf
+    a.mov_reg(6, 2); // scratch_buf
 
     let emit_rec_r14 = |a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16| {
         let idx = names.len();
@@ -5631,7 +5746,12 @@ fn build_probe_mmu_exc() -> (Vec<u8>, Vec<String>) {
 
     // Helper: emit a 4-word fault slot where `set_resume_8` records resume_pc = PR + 8
     // and after resume records (vec_tag << 16 | EXPEVT), (SPC - slot_pc), TEA (optional)
-    let emit_exc_rec = |a: &mut Asm, names: &mut Vec<String>, prefix: &str, rec_tea: bool, rec_tra: bool, rec_pteh: bool| {
+    let emit_exc_rec = |a: &mut Asm,
+                        names: &mut Vec<String>,
+                        prefix: &str,
+                        rec_tea: bool,
+                        rec_tra: bool,
+                        rec_pteh: bool| {
         // [0x04]=vec_tag, [0x08]=EXPEVT -> pack (vec_tag<<16)|EXPEVT
         a.mov_l_load_disp(10, 1, 0);
         a.emit(0x4028); // shll16 r0
@@ -6346,9 +6466,9 @@ fn build_probe_silicon_mbt() -> (Vec<u8>, Vec<String>) {
         h.mov_l_lit(1, 0xFF00_0024); // EXPEVT
         h.mov_l_load(1, 2);
         h.mov_l_store_disp(2, 0, 1); // [0x04] = EXPEVT
-        h.mov_l_load_disp(0, 0, 2);  // [0x00] = RESUME_PC
+        h.mov_l_load_disp(0, 0, 2); // [0x00] = RESUME_PC
         h.ldc_spc(2);
-        h.mov_l_load_disp(0, 2, 2);  // [0x08] = CLEAN_SR
+        h.mov_l_load_disp(0, 2, 2); // [0x08] = CLEAN_SR
         h.ldc_ssr(2);
         h.rte();
         h.nop();
@@ -6456,7 +6576,8 @@ fn build_probe_silicon_mbt() -> (Vec<u8>, Vec<String>) {
         a.mov_l_store_disp(0, 11, 1);
         a.mov_imm(0, count as i8);
         a.mov_l_store_disp(0, 11, 2);
-        let chcr = (dm << 14) | (sm << 12) | (4 << 8) | (((ts >> 2) & 1) << 20) | ((ts & 3) << 3) | 1;
+        let chcr =
+            (dm << 14) | (sm << 12) | (4 << 8) | (((ts >> 2) & 1) << 20) | ((ts & 3) << 3) | 1;
         a.mov_l_lit(0, chcr);
         a.mov_l_store_disp(0, 11, 3);
         a.mov_imm(0, 48);
@@ -6605,7 +6726,9 @@ fn build_probe_silicon_mbt() -> (Vec<u8>, Vec<String>) {
 #[derive(Clone, Debug)]
 enum SilDmacOp {
     SetGated(bool),
-    WriteDmaor { dme: bool },
+    WriteDmaor {
+        dme: bool,
+    },
     ConfigArm {
         from_xram: bool,
         src_off: u16,
@@ -6628,11 +6751,15 @@ struct SilDmacCase {
 fn gen_sil_dmac_case(rng: &mut Rng) -> SilDmacCase {
     let mut ops = Vec::with_capacity(8);
     // Start with an explicit DMAOR choice so sequences explore both DME=0->1 and immediate firing
-    ops.push(SilDmacOp::WriteDmaor { dme: rng.next_usize(2) == 1 });
+    ops.push(SilDmacOp::WriteDmaor {
+        dme: rng.next_usize(2) == 1,
+    });
     for _ in 0..7 {
         let op = match rng.next_usize(10) {
             0 => SilDmacOp::SetGated(rng.next_usize(3) == 0),
-            1..=2 => SilDmacOp::WriteDmaor { dme: rng.next_usize(3) != 0 },
+            1..=2 => SilDmacOp::WriteDmaor {
+                dme: rng.next_usize(3) != 0,
+            },
             3..=6 => {
                 let ts = rng.next_usize(5) as u8;
                 let align: u16 = match ts {
@@ -6646,7 +6773,11 @@ fn gen_sil_dmac_case(rng: &mut Rng) -> SilDmacCase {
                 // and dst in 0x240..0x2C0 (inside 0x200..0x300)
                 let src_off = 0x140 + ((rng.next_usize(4) as u16) * align).min(0x40);
                 let dst_off = 0x240 + ((rng.next_usize(4) as u16) * align).min(0x40);
-                let count = if ts >= 3 { 1 + (rng.next_usize(2) as u8) } else { 1 + (rng.next_usize(4) as u8) };
+                let count = if ts >= 3 {
+                    1 + (rng.next_usize(2) as u8)
+                } else {
+                    1 + (rng.next_usize(4) as u8)
+                };
                 SilDmacOp::ConfigArm {
                     from_xram: rng.next_usize(3) == 0,
                     src_off,
@@ -6792,7 +6923,16 @@ fn build_sil_dmac_batch(cases: &[SilDmacCase]) -> Vec<u8> {
                         a.bf(&w);
                     }
                 }
-                SilDmacOp::ConfigArm { from_xram, src_off, dst_off, count, ts, sm, dm, de } => {
+                SilDmacOp::ConfigArm {
+                    from_xram,
+                    src_off,
+                    dst_off,
+                    count,
+                    ts,
+                    sm,
+                    dm,
+                    de,
+                } => {
                     if from_xram {
                         a.mov_l_lit(0, 0xE500_7000 + ((src_off - 0x100) as u32));
                     } else {
@@ -6921,15 +7061,34 @@ fn run_fuzz_dmac(batches: usize, seed: u64, emu_only: bool) {
 
     let mut total_cases = 0usize;
     let mut total_diffs = 0usize;
-    const WORD_NAMES: [&str; 8] = ["CHCR_TEDE", "TCR0", "DST_HASH", "DMAOR", "DST_240", "DST_250", "DST_260", "DST_270"];
+    const WORD_NAMES: [&str; 8] = [
+        "CHCR_TEDE",
+        "TCR0",
+        "DST_HASH",
+        "DMAOR",
+        "DST_240",
+        "DST_250",
+        "DST_260",
+        "DST_270",
+    ];
 
     for b in 0..batches {
-        let cases: Vec<SilDmacCase> = (0..CASES_PER_BATCH).map(|_| gen_sil_dmac_case(&mut rng)).collect();
+        let cases: Vec<SilDmacCase> = (0..CASES_PER_BATCH)
+            .map(|_| gen_sil_dmac_case(&mut rng))
+            .collect();
         let code = build_sil_dmac_batch(&cases);
-        assert!(code.len() as u32 <= MAX_PAYLOAD - 16, "DMAC batch code {} > MAX_PAYLOAD", code.len());
+        assert!(
+            code.len() as u32 <= MAX_PAYLOAD - 16,
+            "DMAC batch code {} > MAX_PAYLOAD",
+            code.len()
+        );
         let out_len = (CASES_PER_BATCH * 8 * 4) as u32;
-        let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED, out_len, &code);
-        assert!(emu_fault.is_none(), "DMAC fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+        let (emu_out, emu_fault) =
+            exec_in_emu(EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED, out_len, &code);
+        assert!(
+            emu_fault.is_none(),
+            "DMAC fuzz batch {b} faulted in emulator: {emu_fault:X?}"
+        );
         total_cases += cases.len();
 
         if let Some(c) = &mut client {
@@ -6940,10 +7099,18 @@ fn run_fuzz_dmac(batches: usize, seed: u64, emu_only: bool) {
                 let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
                 let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
                 let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
-                panic!("DMAC fuzz batch {b} SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+                panic!(
+                    "DMAC fuzz batch {b} SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}"
+                );
             }
             assert_eq!(resp.status, STATUS_OK);
-            let real_out: Vec<u32> = resp.payload.as_chunks::<4>().0.iter().map(|&ch| u32::from_be_bytes(ch)).collect();
+            let real_out: Vec<u32> = resp
+                .payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&ch| u32::from_be_bytes(ch))
+                .collect();
 
             for (ci, case) in cases.iter().enumerate() {
                 let base = ci * 8;
@@ -6953,7 +7120,12 @@ fn run_fuzz_dmac(batches: usize, seed: u64, emu_only: bool) {
                         println!("DMAC DIFF batch={b} case={ci} ops={:?}", case.ops);
                         for w in 0..8 {
                             if real_out[base + w] != emu_out[base + w] {
-                                println!("    {:<10} real=0x{:08X}  emu=0x{:08X}", WORD_NAMES[w], real_out[base + w], emu_out[base + w]);
+                                println!(
+                                    "    {:<10} real=0x{:08X}  emu=0x{:08X}",
+                                    WORD_NAMES[w],
+                                    real_out[base + w],
+                                    emu_out[base + w]
+                                );
                             }
                         }
                     }
@@ -6961,7 +7133,9 @@ fn run_fuzz_dmac(batches: usize, seed: u64, emu_only: bool) {
             }
         }
     }
-    println!("DMAC stateful fuzz summary: {batches} batches, {total_cases} cases, {total_diffs} diffs");
+    println!(
+        "DMAC stateful fuzz summary: {batches} batches, {total_cases} cases, {total_diffs} diffs"
+    );
 }
 
 // ---- Silicon-Backed O-Cache + MMU (P0 Copy-Back / Write-Through, P1, P2) Fuzzer ----
@@ -6975,12 +7149,35 @@ enum SilCacheSpace {
 
 #[derive(Clone, Debug)]
 enum SilCacheOp {
-    Write32 { space: SilCacheSpace, line: u8, word: u8, val: u32 },
-    Write8 { space: SilCacheSpace, line: u8, byte: u8, val: u8 },
-    Read32 { space: SilCacheSpace, line: u8, word: u8 },
-    Ocbi { space: SilCacheSpace, line: u8 },
-    Ocbp { space: SilCacheSpace, line: u8 },
-    Ocbwb { space: SilCacheSpace, line: u8 },
+    Write32 {
+        space: SilCacheSpace,
+        line: u8,
+        word: u8,
+        val: u32,
+    },
+    Write8 {
+        space: SilCacheSpace,
+        line: u8,
+        byte: u8,
+        val: u8,
+    },
+    Read32 {
+        space: SilCacheSpace,
+        line: u8,
+        word: u8,
+    },
+    Ocbi {
+        space: SilCacheSpace,
+        line: u8,
+    },
+    Ocbp {
+        space: SilCacheSpace,
+        line: u8,
+    },
+    Ocbwb {
+        space: SilCacheSpace,
+        line: u8,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -7131,7 +7328,12 @@ fn build_sil_cache_batch(cases: &[SilCacheCase]) -> Vec<u8> {
                 }
             };
             match *op {
-                SilCacheOp::Write32 { space, line, word, val } => {
+                SilCacheOp::Write32 {
+                    space,
+                    line,
+                    word,
+                    val,
+                } => {
                     let off = (line as i8) * 32 + (word as i8) * 4;
                     a.mov_reg(space_reg(space), 1);
                     if off != 0 {
@@ -7140,7 +7342,12 @@ fn build_sil_cache_batch(cases: &[SilCacheCase]) -> Vec<u8> {
                     a.mov_l_lit(0, val);
                     a.mov_l_store(0, 1);
                 }
-                SilCacheOp::Write8 { space, line, byte, val } => {
+                SilCacheOp::Write8 {
+                    space,
+                    line,
+                    byte,
+                    val,
+                } => {
                     let off = (line as i8) * 32 + (byte as i8);
                     a.mov_reg(space_reg(space), 1);
                     if off != 0 {
@@ -7261,15 +7468,32 @@ fn run_fuzz_cache(batches: usize, seed: u64, emu_only: bool) {
 
     let mut total_cases = 0usize;
     let mut total_diffs = 0usize;
-    const WORD_NAMES: [&str; 6] = ["READ_HASH", "PRE_P2_HASH", "POST_L0", "POST_L1", "POST_L2", "POST_L3"];
+    const WORD_NAMES: [&str; 6] = [
+        "READ_HASH",
+        "PRE_P2_HASH",
+        "POST_L0",
+        "POST_L1",
+        "POST_L2",
+        "POST_L3",
+    ];
 
     for b in 0..batches {
-        let cases: Vec<SilCacheCase> = (0..CASES_PER_BATCH).map(|_| gen_sil_cache_case(&mut rng)).collect();
+        let cases: Vec<SilCacheCase> = (0..CASES_PER_BATCH)
+            .map(|_| gen_sil_cache_case(&mut rng))
+            .collect();
         let code = build_sil_cache_batch(&cases);
-        assert!(code.len() as u32 <= MAX_PAYLOAD - 16, "Cache batch code {} > MAX_PAYLOAD", code.len());
+        assert!(
+            code.len() as u32 <= MAX_PAYLOAD - 16,
+            "Cache batch code {} > MAX_PAYLOAD",
+            code.len()
+        );
         let out_len = (CASES_PER_BATCH * 6 * 4) as u32;
-        let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED, out_len, &code);
-        assert!(emu_fault.is_none(), "Cache fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+        let (emu_out, emu_fault) =
+            exec_in_emu(EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED, out_len, &code);
+        assert!(
+            emu_fault.is_none(),
+            "Cache fuzz batch {b} faulted in emulator: {emu_fault:X?}"
+        );
         total_cases += cases.len();
 
         if let Some(c) = &mut client {
@@ -7280,20 +7504,36 @@ fn run_fuzz_cache(batches: usize, seed: u64, emu_only: bool) {
                 let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
                 let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
                 let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
-                panic!("Cache fuzz batch {b} SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+                panic!(
+                    "Cache fuzz batch {b} SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}"
+                );
             }
             assert_eq!(resp.status, STATUS_OK);
-            let real_out: Vec<u32> = resp.payload.as_chunks::<4>().0.iter().map(|&ch| u32::from_be_bytes(ch)).collect();
+            let real_out: Vec<u32> = resp
+                .payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&ch| u32::from_be_bytes(ch))
+                .collect();
 
             for (ci, case) in cases.iter().enumerate() {
                 let base = ci * 6;
                 if (0..6).any(|w| real_out[base + w] != emu_out[base + w]) {
                     total_diffs += 1;
                     if total_diffs <= 10 {
-                        println!("CACHE DIFF batch={b} case={ci} p0_wt={} ops={:?}", case.p0_wt, case.ops);
+                        println!(
+                            "CACHE DIFF batch={b} case={ci} p0_wt={} ops={:?}",
+                            case.p0_wt, case.ops
+                        );
                         for w in 0..6 {
                             if real_out[base + w] != emu_out[base + w] {
-                                println!("    {:<12} real=0x{:08X}  emu=0x{:08X}", WORD_NAMES[w], real_out[base + w], emu_out[base + w]);
+                                println!(
+                                    "    {:<12} real=0x{:08X}  emu=0x{:08X}",
+                                    WORD_NAMES[w],
+                                    real_out[base + w],
+                                    emu_out[base + w]
+                                );
                             }
                         }
                     }
@@ -7301,7 +7541,9 @@ fn run_fuzz_cache(batches: usize, seed: u64, emu_only: bool) {
             }
         }
     }
-    println!("Cache stateful fuzz summary: {batches} batches, {total_cases} cases, {total_diffs} diffs");
+    println!(
+        "Cache stateful fuzz summary: {batches} batches, {total_cases} cases, {total_diffs} diffs"
+    );
 }
 
 // ---- Silicon-Backed CPU Control-Flow / Repeat-Loop / MOVLI-MOVCO / Exception Fuzzer ----
@@ -7309,7 +7551,11 @@ fn run_fuzz_cache(batches: usize, seed: u64, emu_only: bool) {
 #[derive(Clone, Debug)]
 enum SilCtrlCase {
     /// Repeat loop with `count`, `pad_nops` (0..=3 after SETRC), `body_len` (1..=3).
-    RepeatLoop { count: u8, pad_nops: u8, body_len: u8 },
+    RepeatLoop {
+        count: u8,
+        pad_nops: u8,
+        body_len: u8,
+    },
     /// MOVLI.L followed by an intervening action (0=nop, 1=read same, 2=write other, 3=write same, 4=synco, 5=trapa, 6=bra), then MOVCO.L.
     MovliMovco { mid_kind: u8 },
     /// Delayed branch (0=BRA, 1=BSR, 2=BT/S, 3=BF/S, 4=JMP, 5=JSR) + slot op (normal or slot-illegal or unaligned fault).
@@ -7355,9 +7601,9 @@ fn build_sil_ctrl_batch(cases: &[SilCtrlCase]) -> Vec<u8> {
         h.mov_l_store_disp(2, 0, 3); // [0x0C] = TRA
         h.stc_ssr(2);
         h.mov_l_store_disp(2, 0, 4); // [0x10] = SSR
-        h.mov_l_load_disp(0, 0, 2);  // [0x00] = RESUME_PC
+        h.mov_l_load_disp(0, 0, 2); // [0x00] = RESUME_PC
         h.ldc_spc(2);
-        h.mov_l_load_disp(0, 5, 2);  // [0x14] = CLEAN_SR
+        h.mov_l_load_disp(0, 5, 2); // [0x14] = CLEAN_SR
         h.ldc_ssr(2);
         h.rte();
         h.nop();
@@ -7413,7 +7659,11 @@ fn build_sil_ctrl_batch(cases: &[SilCtrlCase]) -> Vec<u8> {
         }
 
         match *case {
-            SilCtrlCase::RepeatLoop { count, pad_nops, body_len } => {
+            SilCtrlCase::RepeatLoop {
+                count,
+                pad_nops,
+                body_len,
+            } => {
                 // Enable SR.DSP=1 for SH4AL-DSP repeat loop instructions (LDRS/LDRE/SETRC)
                 // and always set a safe RESUME_PC right after the loop in case anything traps!
                 a.mov_l_lit(0, 0x4000_10F0); // MD=1, DSP=1, IMASK=15
@@ -7464,11 +7714,22 @@ fn build_sil_ctrl_batch(cases: &[SilCtrlCase]) -> Vec<u8> {
                 a.add_imm(0, 1); // r0 = 0x1111_2223
 
                 match mid_kind {
-                    0 => { a.nop(); }
-                    1 => { a.mov_l_load(2, 1); } // read same word
-                    2 => { a.mov_l_store(0, 3); } // write other word
-                    3 => { a.mov_l_lit(1, 0x5555_6666); a.mov_l_store(1, 2); } // write same word
-                    4 => { a.synco(); }
+                    0 => {
+                        a.nop();
+                    }
+                    1 => {
+                        a.mov_l_load(2, 1);
+                    } // read same word
+                    2 => {
+                        a.mov_l_store(0, 3);
+                    } // write other word
+                    3 => {
+                        a.mov_l_lit(1, 0x5555_6666);
+                        a.mov_l_store(1, 2);
+                    } // write same word
+                    4 => {
+                        a.synco();
+                    }
                     5 => {
                         // TRAPA #7 with resume right after TRAPA
                         let r_lbl = a.uid("ml_tr");
@@ -7496,7 +7757,10 @@ fn build_sil_ctrl_batch(cases: &[SilCtrlCase]) -> Vec<u8> {
                 a.mov_l_load_disp(10, 3, 0);
                 a.mov_l_store_disp(0, 14, 3); // TRA
             }
-            SilCtrlCase::DelaySlotExc { branch_kind, slot_kind } => {
+            SilCtrlCase::DelaySlotExc {
+                branch_kind,
+                slot_kind,
+            } => {
                 // Set up a 4-instruction test block with resume_pc = PR + 8 via ctrl_set_resume_8:
                 // r1 = resume_pc, r3 = 0x55, r5 = odd addr (VBR_CTRL + 1)
                 a.mov_imm(3, 0x55);
@@ -7558,7 +7822,10 @@ fn build_sil_ctrl_batch(cases: &[SilCtrlCase]) -> Vec<u8> {
                 a.and_reg(1, 0);
                 a.mov_l_store_disp(0, 14, 3);
             }
-            SilCtrlCase::RteDelaySlot { flip_rb, slot_fault } => {
+            SilCtrlCase::RteDelaySlot {
+                flip_rb,
+                slot_fault,
+            } => {
                 // Test RTE executing in kernel mode:
                 // - Start with RB=0, BL=0 (if slot_fault) or BL=1 (if !slot_fault), SSR = CLEAN_SR | (RB if flip_rb)
                 // - In delay slot: either `STC SR, R2` (valid) or `MOV.L @r5, R2` (odd addr -> fault!)
@@ -7653,12 +7920,22 @@ fn run_fuzz_ctrl(batches: usize, seed: u64, emu_only: bool) {
     let mut total_diffs = 0usize;
 
     for b in 0..batches {
-        let cases: Vec<SilCtrlCase> = (0..CASES_PER_BATCH).map(|_| gen_sil_ctrl_case(&mut rng)).collect();
+        let cases: Vec<SilCtrlCase> = (0..CASES_PER_BATCH)
+            .map(|_| gen_sil_ctrl_case(&mut rng))
+            .collect();
         let code = build_sil_ctrl_batch(&cases);
-        assert!(code.len() as u32 <= MAX_PAYLOAD - 16, "Ctrl batch code {} > MAX_PAYLOAD", code.len());
+        assert!(
+            code.len() as u32 <= MAX_PAYLOAD - 16,
+            "Ctrl batch code {} > MAX_PAYLOAD",
+            code.len()
+        );
         let out_len = (CASES_PER_BATCH * 4 * 4) as u32;
-        let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED, out_len, &code);
-        assert!(emu_fault.is_none(), "Ctrl fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+        let (emu_out, emu_fault) =
+            exec_in_emu(EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED, out_len, &code);
+        assert!(
+            emu_fault.is_none(),
+            "Ctrl fuzz batch {b} faulted in emulator: {emu_fault:X?}"
+        );
         total_cases += cases.len();
 
         if let Some(c) = &mut client {
@@ -7669,10 +7946,18 @@ fn run_fuzz_ctrl(batches: usize, seed: u64, emu_only: bool) {
                 let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
                 let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
                 let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
-                panic!("Ctrl fuzz batch {b} SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+                panic!(
+                    "Ctrl fuzz batch {b} SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}"
+                );
             }
             assert_eq!(resp.status, STATUS_OK);
-            let real_out: Vec<u32> = resp.payload.as_chunks::<4>().0.iter().map(|&ch| u32::from_be_bytes(ch)).collect();
+            let real_out: Vec<u32> = resp
+                .payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&ch| u32::from_be_bytes(ch))
+                .collect();
 
             for (ci, case) in cases.iter().enumerate() {
                 let base = ci * 4;
@@ -7682,7 +7967,11 @@ fn run_fuzz_ctrl(batches: usize, seed: u64, emu_only: bool) {
                         println!("CTRL DIFF batch={b} case={ci} case={case:?}");
                         for w in 0..4 {
                             if real_out[base + w] != emu_out[base + w] {
-                                println!("    W{w}  real=0x{:08X}  emu=0x{:08X}", real_out[base + w], emu_out[base + w]);
+                                println!(
+                                    "    W{w}  real=0x{:08X}  emu=0x{:08X}",
+                                    real_out[base + w],
+                                    emu_out[base + w]
+                                );
                             }
                         }
                     }
@@ -7690,7 +7979,9 @@ fn run_fuzz_ctrl(batches: usize, seed: u64, emu_only: bool) {
             }
         }
     }
-    println!("Ctrl stateful fuzz summary: {batches} batches, {total_cases} cases, {total_diffs} diffs");
+    println!(
+        "Ctrl stateful fuzz summary: {batches} batches, {total_cases} cases, {total_diffs} diffs"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -7698,7 +7989,10 @@ fn run_fuzz_ctrl(batches: usize, seed: u64, emu_only: bool) {
 // ---------------------------------------------------------------------------
 
 fn parse_hex(s: &str) -> u32 {
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     u32::from_str_radix(s, 16).unwrap_or_else(|e| {
         eprintln!("Invalid hex '{s}': {e}");
         process::exit(1);
@@ -7722,7 +8016,10 @@ fn main() {
             println!("Wrote {} bytes -> {out}", g1a.len());
         }
         "emu-test" => {
-            let rom = args.get(2).map(String::as_str).unwrap_or("roms/fx9860gii.rom");
+            let rom = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("roms/fx9860gii.rom");
             run_emu_test(rom);
         }
         "ping" => {
@@ -7837,7 +8134,10 @@ fn main() {
             assert_eq!(r_exec.ret_val, 0xCAFE_BABE);
             let w0 = u32::from_be_bytes(r_exec.payload[0..4].try_into().unwrap());
             let w1 = u32::from_be_bytes(r_exec.payload[4..8].try_into().unwrap());
-            println!("4. EXEC add -> ret=0x{:08X} out=[0x{w0:08X}, 0x{w1:08X}] OK", r_exec.ret_val);
+            println!(
+                "4. EXEC add -> ret=0x{:08X} out=[0x{w0:08X}, 0x{w1:08X}] OK",
+                r_exec.ret_val
+            );
 
             let r_fault = c
                 .exec(EXEC_FLAG_CATCH_EXC, 8, &build_demo_fault_snippet())
@@ -7845,7 +8145,9 @@ fn main() {
             assert_eq!(r_fault.status, STATUS_EXEC_EXCEPTION);
             let expevt = u32::from_be_bytes(r_fault.payload[0..4].try_into().unwrap());
             let spc = u32::from_be_bytes(r_fault.payload[8..12].try_into().unwrap());
-            println!("5. EXEC illegal-opcode catch -> EXPEVT=0x{expevt:X} SPC=0x{spc:08X} RECOVERED!");
+            println!(
+                "5. EXEC illegal-opcode catch -> EXPEVT=0x{expevt:X} SPC=0x{spc:08X} RECOVERED!"
+            );
 
             let pong2 = c.ping().expect("PING post-fault");
             println!("6. Post-fault PING -> 0x{pong2:08X} OK! Live USB RPC is 100% operational.");
@@ -7958,7 +8260,9 @@ fn main() {
                     );
                 }
                 _ => {
-                    eprintln!("Unknown probe suite '{suite}'. Available: cmt-gpio, dsp, dsp-explore, dsp-enc, dsp-disabled, dsp-ops, cache, wdt-scif-lcd");
+                    eprintln!(
+                        "Unknown probe suite '{suite}'. Available: cmt-gpio, dsp, dsp-explore, dsp-enc, dsp-disabled, dsp-ops, cache, wdt-scif-lcd"
+                    );
                     process::exit(1);
                 }
             }
@@ -7988,7 +8292,9 @@ fn main() {
                     run_fuzz_ctrl(batches, seed, emu_only);
                 }
                 _ => {
-                    eprintln!("Unknown fuzz mode '{mode}'. Available: cpu, dsp, dmac, cache, ctrl, stateful");
+                    eprintln!(
+                        "Unknown fuzz mode '{mode}'. Available: cpu, dsp, dmac, cache, ctrl, stateful"
+                    );
                     process::exit(1);
                 }
             }

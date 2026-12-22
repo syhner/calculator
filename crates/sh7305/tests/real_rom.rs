@@ -120,7 +120,10 @@ fn boot_to_main_menu(rom: &[u8]) -> Machine {
     }
     assert_healthy(&m, "boot_to_main_menu");
     assert!(m.bus.lcd.is_on(), "LCD should be ON after boot");
-    assert!(lit_pixels(&m) > 100, "Main Menu should render visible pixels");
+    assert!(
+        lit_pixels(&m) > 100,
+        "Main Menu should render visible pixels"
+    );
     m
 }
 
@@ -267,7 +270,8 @@ fn real_rom_stock_apps_sweep() {
         assert_healthy(&m, &format!("open {name}"));
         let app_fb = framebuffer(&m);
         assert_ne!(
-            app_fb, menu_fb,
+            app_fb,
+            menu_fb,
             "[{name}] screen did not change from Main Menu:\n{}",
             render_ascii(&m)
         );
@@ -422,7 +426,9 @@ fn real_rom_prgm_create_and_run() {
     assert_healthy(&m, "PRGM run");
 
     // Suppress unused helper warnings
-    let _ = (KEY_7, KEY_8, KEY_9, KEY_MUL, KEY_0, KEY_ALPHA, KEY_LEFT, KEY_K);
+    let _ = (
+        KEY_7, KEY_8, KEY_9, KEY_MUL, KEY_0, KEY_ALPHA, KEY_LEFT, KEY_K,
+    );
 }
 
 #[test]
@@ -579,7 +585,8 @@ fn real_rom_savestate_instant_resume() {
     // Restore into a fresh Machine loaded with the same ROM (zero boot frames needed!)
     let mut m2 = Machine::new();
     m2.load_rom(&rom);
-    m2.import_state(&blob).expect("savestate import should succeed");
+    m2.import_state(&blob)
+        .expect("savestate import should succeed");
     assert_eq!(
         framebuffer(&m2),
         fb_before,

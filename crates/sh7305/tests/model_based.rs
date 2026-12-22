@@ -52,17 +52,61 @@ impl Space {
 
 #[derive(Clone, Debug)]
 enum CacheBusTransition {
-    Write8 { space: Space, base_idx: usize, off: u8, val: u8 },
-    Write16 { space: Space, base_idx: usize, off: u8, val: u16 },
-    Write32 { space: Space, base_idx: usize, off: u8, val: u32 },
-    Read8 { space: Space, base_idx: usize, off: u8 },
-    Read16 { space: Space, base_idx: usize, off: u8 },
-    Read32 { space: Space, base_idx: usize, off: u8 },
-    Ocbi { space: Space, base_idx: usize },
-    Ocbp { space: Space, base_idx: usize },
-    Ocbwb { space: Space, base_idx: usize },
-    AssocPurge { base_idx: usize, keep_valid: bool, keep_dirty: bool },
-    SetCcr { oce: bool, wt: bool, oci: bool },
+    Write8 {
+        space: Space,
+        base_idx: usize,
+        off: u8,
+        val: u8,
+    },
+    Write16 {
+        space: Space,
+        base_idx: usize,
+        off: u8,
+        val: u16,
+    },
+    Write32 {
+        space: Space,
+        base_idx: usize,
+        off: u8,
+        val: u32,
+    },
+    Read8 {
+        space: Space,
+        base_idx: usize,
+        off: u8,
+    },
+    Read16 {
+        space: Space,
+        base_idx: usize,
+        off: u8,
+    },
+    Read32 {
+        space: Space,
+        base_idx: usize,
+        off: u8,
+    },
+    Ocbi {
+        space: Space,
+        base_idx: usize,
+    },
+    Ocbp {
+        space: Space,
+        base_idx: usize,
+    },
+    Ocbwb {
+        space: Space,
+        base_idx: usize,
+    },
+    AssocPurge {
+        base_idx: usize,
+        keep_valid: bool,
+        keep_dirty: bool,
+    },
+    SetCcr {
+        oce: bool,
+        wt: bool,
+        oci: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -308,22 +352,57 @@ impl ReferenceStateMachine for CacheBusSm {
 
     fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
         match *transition {
-            CacheBusTransition::Write8 { space, base_idx, off, val } => {
+            CacheBusTransition::Write8 {
+                space,
+                base_idx,
+                off,
+                val,
+            } => {
                 state.write_bytes(space, CACHE_TEST_BASES[base_idx] + off as u32, &[val]);
             }
-            CacheBusTransition::Write16 { space, base_idx, off, val } => {
-                state.write_bytes(space, CACHE_TEST_BASES[base_idx] + off as u32, &val.to_be_bytes());
+            CacheBusTransition::Write16 {
+                space,
+                base_idx,
+                off,
+                val,
+            } => {
+                state.write_bytes(
+                    space,
+                    CACHE_TEST_BASES[base_idx] + off as u32,
+                    &val.to_be_bytes(),
+                );
             }
-            CacheBusTransition::Write32 { space, base_idx, off, val } => {
-                state.write_bytes(space, CACHE_TEST_BASES[base_idx] + off as u32, &val.to_be_bytes());
+            CacheBusTransition::Write32 {
+                space,
+                base_idx,
+                off,
+                val,
+            } => {
+                state.write_bytes(
+                    space,
+                    CACHE_TEST_BASES[base_idx] + off as u32,
+                    &val.to_be_bytes(),
+                );
             }
-            CacheBusTransition::Read8 { space, base_idx, off } => {
+            CacheBusTransition::Read8 {
+                space,
+                base_idx,
+                off,
+            } => {
                 let _ = state.read_bytes(space, CACHE_TEST_BASES[base_idx] + off as u32, 1);
             }
-            CacheBusTransition::Read16 { space, base_idx, off } => {
+            CacheBusTransition::Read16 {
+                space,
+                base_idx,
+                off,
+            } => {
                 let _ = state.read_bytes(space, CACHE_TEST_BASES[base_idx] + off as u32, 2);
             }
-            CacheBusTransition::Read32 { space, base_idx, off } => {
+            CacheBusTransition::Read32 {
+                space,
+                base_idx,
+                off,
+            } => {
                 let _ = state.read_bytes(space, CACHE_TEST_BASES[base_idx] + off as u32, 4);
             }
             CacheBusTransition::Ocbi { space, base_idx } => {
@@ -341,7 +420,11 @@ impl ReferenceStateMachine for CacheBusSm {
                     state.ocbwb(CACHE_TEST_BASES[base_idx]);
                 }
             }
-            CacheBusTransition::AssocPurge { base_idx, keep_valid, keep_dirty } => {
+            CacheBusTransition::AssocPurge {
+                base_idx,
+                keep_valid,
+                keep_dirty,
+            } => {
                 state.assoc_purge(CACHE_TEST_BASES[base_idx], keep_valid, keep_dirty);
             }
             CacheBusTransition::SetCcr { oce, wt, oci } => {
@@ -364,7 +447,9 @@ impl StateMachineTest for CacheBusSut {
     type SystemUnderTest = Self;
     type Reference = CacheBusSm;
 
-    fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         let mut bus = Bus::new();
         bus.write32(0xFF00_001C, 0x0000_0001).unwrap(); // OCE=1, WT=0
         Self { bus }
@@ -378,26 +463,49 @@ impl StateMachineTest for CacheBusSut {
         // Compute expected read before mutating ref_state? `ref_state` is ALREADY post-transition!
         // So for reads we compare post-transition observable values and direct backing RAM.
         match transition {
-            CacheBusTransition::Write8 { space, base_idx, off, val } => {
+            CacheBusTransition::Write8 {
+                space,
+                base_idx,
+                off,
+                val,
+            } => {
                 let vaddr = space.vaddr(CACHE_TEST_BASES[base_idx] + off as u32);
                 state.bus.write8(vaddr, val).unwrap();
             }
-            CacheBusTransition::Write16 { space, base_idx, off, val } => {
+            CacheBusTransition::Write16 {
+                space,
+                base_idx,
+                off,
+                val,
+            } => {
                 let vaddr = space.vaddr(CACHE_TEST_BASES[base_idx] + off as u32);
                 state.bus.write16(vaddr, val).unwrap();
             }
-            CacheBusTransition::Write32 { space, base_idx, off, val } => {
+            CacheBusTransition::Write32 {
+                space,
+                base_idx,
+                off,
+                val,
+            } => {
                 let vaddr = space.vaddr(CACHE_TEST_BASES[base_idx] + off as u32);
                 state.bus.write32(vaddr, val).unwrap();
             }
-            CacheBusTransition::Read8 { space, base_idx, off } => {
+            CacheBusTransition::Read8 {
+                space,
+                base_idx,
+                off,
+            } => {
                 let paddr = CACHE_TEST_BASES[base_idx] + off as u32;
                 let got = state.bus.read8(space.vaddr(paddr)).unwrap();
                 let mut ref_copy = ref_state.clone();
                 let exp = ref_copy.read_bytes(space, paddr, 1)[0];
                 assert_eq!(got, exp, "Read8 mismatch at {space:?} 0x{paddr:08X}");
             }
-            CacheBusTransition::Read16 { space, base_idx, off } => {
+            CacheBusTransition::Read16 {
+                space,
+                base_idx,
+                off,
+            } => {
                 let paddr = CACHE_TEST_BASES[base_idx] + off as u32;
                 let got = state.bus.read16(space.vaddr(paddr)).unwrap();
                 let mut ref_copy = ref_state.clone();
@@ -405,7 +513,11 @@ impl StateMachineTest for CacheBusSut {
                 let exp = u16::from_be_bytes([b[0], b[1]]);
                 assert_eq!(got, exp, "Read16 mismatch at {space:?} 0x{paddr:08X}");
             }
-            CacheBusTransition::Read32 { space, base_idx, off } => {
+            CacheBusTransition::Read32 {
+                space,
+                base_idx,
+                off,
+            } => {
                 let paddr = CACHE_TEST_BASES[base_idx] + off as u32;
                 let got = state.bus.read32(space.vaddr(paddr)).unwrap();
                 let mut ref_copy = ref_state.clone();
@@ -414,15 +526,28 @@ impl StateMachineTest for CacheBusSut {
                 assert_eq!(got, exp, "Read32 mismatch at {space:?} 0x{paddr:08X}");
             }
             CacheBusTransition::Ocbi { space, base_idx } => {
-                state.bus.ocbi(space.vaddr(CACHE_TEST_BASES[base_idx])).unwrap();
+                state
+                    .bus
+                    .ocbi(space.vaddr(CACHE_TEST_BASES[base_idx]))
+                    .unwrap();
             }
             CacheBusTransition::Ocbp { space, base_idx } => {
-                state.bus.ocbp(space.vaddr(CACHE_TEST_BASES[base_idx])).unwrap();
+                state
+                    .bus
+                    .ocbp(space.vaddr(CACHE_TEST_BASES[base_idx]))
+                    .unwrap();
             }
             CacheBusTransition::Ocbwb { space, base_idx } => {
-                state.bus.ocbwb(space.vaddr(CACHE_TEST_BASES[base_idx])).unwrap();
+                state
+                    .bus
+                    .ocbwb(space.vaddr(CACHE_TEST_BASES[base_idx]))
+                    .unwrap();
             }
-            CacheBusTransition::AssocPurge { base_idx, keep_valid, keep_dirty } => {
+            CacheBusTransition::AssocPurge {
+                base_idx,
+                keep_valid,
+                keep_dirty,
+            } => {
                 let paddr = CACHE_TEST_BASES[base_idx];
                 let set = (paddr >> 5) & 0xFF;
                 let addr = 0xF400_0000 | (set << 5) | 0x08;
@@ -433,9 +558,15 @@ impl StateMachineTest for CacheBusSut {
             }
             CacheBusTransition::SetCcr { oce, wt, oci } => {
                 let mut ccr = 0u32;
-                if oce { ccr |= 1 << 0; }
-                if wt { ccr |= 1 << 1; }
-                if oci { ccr |= 1 << 3; }
+                if oce {
+                    ccr |= 1 << 0;
+                }
+                if wt {
+                    ccr |= 1 << 1;
+                }
+                if oci {
+                    ccr |= 1 << 3;
+                }
                 state.bus.write32(0xFF00_001C, ccr).unwrap();
             }
         }
@@ -501,20 +632,56 @@ enum RefFlashMode {
 
 #[derive(Clone, Debug)]
 enum FlashTransition {
-    Program16 { sector: usize, word_idx: usize, val: u16 },
-    Program8 { sector: usize, byte_idx: usize, val: u8 },
+    Program16 {
+        sector: usize,
+        word_idx: usize,
+        val: u16,
+    },
+    Program8 {
+        sector: usize,
+        byte_idx: usize,
+        val: u8,
+    },
     /// Write32 during ReadArray or Program — tests how 32-bit flash accesses behave!
-    Read16 { sector: usize, word_idx: usize, cached: bool },
-    Read32 { sector: usize, word_idx: usize, cached: bool },
-    Read8 { sector: usize, byte_idx: usize, cached: bool },
-    SectorErase { sector: usize },
-    WriteBuffer { sector: usize, entries: Vec<(usize, u16)>, confirm: bool },
+    Read16 {
+        sector: usize,
+        word_idx: usize,
+        cached: bool,
+    },
+    Read32 {
+        sector: usize,
+        word_idx: usize,
+        cached: bool,
+    },
+    Read8 {
+        sector: usize,
+        byte_idx: usize,
+        cached: bool,
+    },
+    SectorErase {
+        sector: usize,
+    },
+    WriteBuffer {
+        sector: usize,
+        entries: Vec<(usize, u16)>,
+        confirm: bool,
+    },
     EnterAutoselect,
     EnterCfi,
     EnterUnlockBypass,
-    BypassProgram16 { sector: usize, word_idx: usize, val: u16 },
-    BypassSectorErase { sector: usize },
-    BypassWriteBuffer { sector: usize, entries: Vec<(usize, u16)>, confirm: bool },
+    BypassProgram16 {
+        sector: usize,
+        word_idx: usize,
+        val: u16,
+    },
+    BypassSectorErase {
+        sector: usize,
+    },
+    BypassWriteBuffer {
+        sector: usize,
+        entries: Vec<(usize, u16)>,
+        confirm: bool,
+    },
     BypassExit,
     ResetF0,
     TakeDirty,
@@ -718,13 +885,15 @@ impl ReferenceStateMachine for NorFlashSm {
 
     fn preconditions(state: &Self::State, transition: &Self::Transition) -> bool {
         match state.mode {
-            RefFlashMode::ReadArray | RefFlashMode::Autoselect | RefFlashMode::CfiQuery => !matches!(
-                transition,
-                FlashTransition::BypassProgram16 { .. }
-                    | FlashTransition::BypassSectorErase { .. }
-                    | FlashTransition::BypassWriteBuffer { .. }
-                    | FlashTransition::BypassExit
-            ),
+            RefFlashMode::ReadArray | RefFlashMode::Autoselect | RefFlashMode::CfiQuery => {
+                !matches!(
+                    transition,
+                    FlashTransition::BypassProgram16 { .. }
+                        | FlashTransition::BypassSectorErase { .. }
+                        | FlashTransition::BypassWriteBuffer { .. }
+                        | FlashTransition::BypassExit
+                )
+            }
             RefFlashMode::UnlockBypass => matches!(
                 transition,
                 FlashTransition::BypassProgram16 { .. }
@@ -746,13 +915,21 @@ impl ReferenceStateMachine for NorFlashSm {
 
     fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
         match transition {
-            FlashTransition::Program16 { sector, word_idx, val } => {
+            FlashTransition::Program16 {
+                sector,
+                word_idx,
+                val,
+            } => {
                 state.mode = match state.program16(*sector, *word_idx, *val) {
                     Some(st) => RefFlashMode::ProgramError(st),
                     None => RefFlashMode::ReadArray,
                 };
             }
-            FlashTransition::Program8 { sector, byte_idx, val } => {
+            FlashTransition::Program8 {
+                sector,
+                byte_idx,
+                val,
+            } => {
                 state.mode = match state.program8(*sector, *byte_idx, *val) {
                     Some(st) => RefFlashMode::ProgramError(st),
                     None => RefFlashMode::ReadArray,
@@ -765,7 +942,11 @@ impl ReferenceStateMachine for NorFlashSm {
                 state.erase_sector(*sector);
                 state.mode = RefFlashMode::ReadArray;
             }
-            FlashTransition::WriteBuffer { sector, entries, confirm } => {
+            FlashTransition::WriteBuffer {
+                sector,
+                entries,
+                confirm,
+            } => {
                 let mut err = None;
                 if *confirm {
                     for &(w, v) in entries {
@@ -788,7 +969,11 @@ impl ReferenceStateMachine for NorFlashSm {
             FlashTransition::EnterUnlockBypass => {
                 state.mode = RefFlashMode::UnlockBypass;
             }
-            FlashTransition::BypassProgram16 { sector, word_idx, val } => {
+            FlashTransition::BypassProgram16 {
+                sector,
+                word_idx,
+                val,
+            } => {
                 state.mode = match state.program16(*sector, *word_idx, *val) {
                     Some(st) => RefFlashMode::ProgramError(st),
                     None => RefFlashMode::UnlockBypass,
@@ -798,7 +983,11 @@ impl ReferenceStateMachine for NorFlashSm {
                 state.erase_sector(*sector);
                 state.mode = RefFlashMode::UnlockBypass;
             }
-            FlashTransition::BypassWriteBuffer { sector, entries, confirm } => {
+            FlashTransition::BypassWriteBuffer {
+                sector,
+                entries,
+                confirm,
+            } => {
                 let mut err = None;
                 if *confirm {
                     for &(w, v) in entries {
@@ -839,7 +1028,9 @@ impl StateMachineTest for NorFlashSut {
     type SystemUnderTest = Self;
     type Reference = NorFlashSm;
 
-    fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         let mut bus = Bus::new();
         // Enable O-Cache so cached reads (P1) exercise flash-vs-cache behavior too!
         bus.write32(0xFF00_001C, 0x0000_0001).unwrap();
@@ -852,7 +1043,11 @@ impl StateMachineTest for NorFlashSut {
         transition: <Self::Reference as ReferenceStateMachine>::Transition,
     ) -> Self::SystemUnderTest {
         match transition {
-            FlashTransition::Program16 { sector, word_idx, val } => {
+            FlashTransition::Program16 {
+                sector,
+                word_idx,
+                val,
+            } => {
                 let paddr = NorFlashRef::paddr(sector, word_idx * 2);
                 state.unlock();
                 state.bus.write16(0xA000_0AAA, 0x00A0).unwrap();
@@ -860,14 +1055,22 @@ impl StateMachineTest for NorFlashSut {
                 // Real software invalidates O-Cache after flashing
                 state.bus.ocbi(0x8000_0000 | paddr).unwrap();
             }
-            FlashTransition::Program8 { sector, byte_idx, val } => {
+            FlashTransition::Program8 {
+                sector,
+                byte_idx,
+                val,
+            } => {
                 let paddr = NorFlashRef::paddr(sector, byte_idx);
                 state.unlock();
                 state.bus.write16(0xA000_0AAA, 0x00A0).unwrap();
                 state.bus.write8(0xA000_0000 | paddr, val).unwrap();
                 state.bus.ocbi(0x8000_0000 | paddr).unwrap();
             }
-            FlashTransition::Read16 { sector, word_idx, cached } => {
+            FlashTransition::Read16 {
+                sector,
+                word_idx,
+                cached,
+            } => {
                 let paddr = NorFlashRef::paddr(sector, word_idx * 2);
                 // Only use cached reads in ReadArray mode (real drivers always read status/CFI/ID via P2 uncached)
                 let base = if cached && ref_state.mode == RefFlashMode::ReadArray {
@@ -883,7 +1086,11 @@ impl StateMachineTest for NorFlashSut {
                     ref_state.mode
                 );
             }
-            FlashTransition::Read32 { sector, word_idx, cached } => {
+            FlashTransition::Read32 {
+                sector,
+                word_idx,
+                cached,
+            } => {
                 let paddr = NorFlashRef::paddr(sector, word_idx * 2);
                 let base = if cached && ref_state.mode == RefFlashMode::ReadArray {
                     0x8000_0000
@@ -900,7 +1107,11 @@ impl StateMachineTest for NorFlashSut {
                     ref_state.mode
                 );
             }
-            FlashTransition::Read8 { sector, byte_idx, cached } => {
+            FlashTransition::Read8 {
+                sector,
+                byte_idx,
+                cached,
+            } => {
                 let paddr = NorFlashRef::paddr(sector, byte_idx);
                 let base = if cached && ref_state.mode == RefFlashMode::ReadArray {
                     0x8000_0000
@@ -909,7 +1120,11 @@ impl StateMachineTest for NorFlashSut {
                 };
                 let got = state.bus.read8(base | paddr).unwrap();
                 let w = ref_state.expected_read16(sector, byte_idx / 2);
-                let exp = if (byte_idx & 1) == 0 { (w >> 8) as u8 } else { w as u8 };
+                let exp = if (byte_idx & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                };
                 assert_eq!(
                     got, exp,
                     "Flash Read8 mismatch (mode={:?}, cached={cached}, paddr=0x{paddr:08X})",
@@ -924,7 +1139,11 @@ impl StateMachineTest for NorFlashSut {
                 state.bus.write16(0xA000_0000 | paddr, 0x0030).unwrap();
                 state.bus.ocbi(0x8000_0000 | paddr).unwrap();
             }
-            FlashTransition::WriteBuffer { sector, entries, confirm } => {
+            FlashTransition::WriteBuffer {
+                sector,
+                entries,
+                confirm,
+            } => {
                 let sec_paddr = NorFlashRef::paddr(sector, 0);
                 state.unlock();
                 state.bus.write16(0xA000_0000 | sec_paddr, 0x0025).unwrap();
@@ -937,7 +1156,10 @@ impl StateMachineTest for NorFlashSut {
                     state.bus.write16(0xA000_0000 | paddr, v).unwrap();
                 }
                 let confirm_cmd = if confirm { 0x0029 } else { 0x00F0 };
-                state.bus.write16(0xA000_0000 | sec_paddr, confirm_cmd).unwrap();
+                state
+                    .bus
+                    .write16(0xA000_0000 | sec_paddr, confirm_cmd)
+                    .unwrap();
                 state.bus.ocbi(0x8000_0000 | sec_paddr).unwrap();
             }
             FlashTransition::EnterAutoselect => {
@@ -951,7 +1173,11 @@ impl StateMachineTest for NorFlashSut {
                 state.unlock();
                 state.bus.write16(0xA000_0AAA, 0x0020).unwrap();
             }
-            FlashTransition::BypassProgram16 { sector, word_idx, val } => {
+            FlashTransition::BypassProgram16 {
+                sector,
+                word_idx,
+                val,
+            } => {
                 let paddr = NorFlashRef::paddr(sector, word_idx * 2);
                 state.bus.write16(0xA000_0000, 0x00A0).unwrap();
                 state.bus.write16(0xA000_0000 | paddr, val).unwrap();
@@ -963,7 +1189,11 @@ impl StateMachineTest for NorFlashSut {
                 state.bus.write16(0xA000_0000 | paddr, 0x0030).unwrap();
                 state.bus.ocbi(0x8000_0000 | paddr).unwrap();
             }
-            FlashTransition::BypassWriteBuffer { sector, entries, confirm } => {
+            FlashTransition::BypassWriteBuffer {
+                sector,
+                entries,
+                confirm,
+            } => {
                 let sec_paddr = NorFlashRef::paddr(sector, 0);
                 state.bus.write16(0xA000_0000 | sec_paddr, 0x0025).unwrap();
                 state
@@ -975,7 +1205,10 @@ impl StateMachineTest for NorFlashSut {
                     state.bus.write16(0xA000_0000 | paddr, v).unwrap();
                 }
                 let confirm_cmd = if confirm { 0x0029 } else { 0x00F0 };
-                state.bus.write16(0xA000_0000 | sec_paddr, confirm_cmd).unwrap();
+                state
+                    .bus
+                    .write16(0xA000_0000 | sec_paddr, confirm_cmd)
+                    .unwrap();
                 state.bus.ocbi(0x8000_0000 | sec_paddr).unwrap();
             }
             FlashTransition::BypassExit => {
@@ -1052,7 +1285,9 @@ impl RefTlbEntry {
         }
     }
     fn matches(self, vaddr: u32, asid: u8, sv: bool) -> bool {
-        self.valid && (sv || self.shared || self.asid == asid) && (self.vpn & self.mask()) == (vaddr & self.mask())
+        self.valid
+            && (sv || self.shared || self.asid == asid)
+            && (self.vpn & self.mask()) == (vaddr & self.mask())
     }
     fn allows(self, is_write: bool, priv_mode: bool) -> bool {
         match self.pr & 3 {
@@ -1082,11 +1317,25 @@ enum MmuTransition {
         urc: u8,
     },
     SetAsid(u8),
-    SetMmucr { at: bool, sv: bool, ti: bool, sqmd: bool, urb: u8 },
+    SetMmucr {
+        at: bool,
+        sv: bool,
+        ti: bool,
+        sqmd: bool,
+        urb: u8,
+    },
     SetPriv(bool),
-    AssocInvalidateUtlb { vpn_idx: usize, asid: u8 },
-    DataAccess { vaddr: u32, is_write: bool },
-    FetchAccess { vaddr: u32 },
+    AssocInvalidateUtlb {
+        vpn_idx: usize,
+        asid: u8,
+    },
+    DataAccess {
+        vaddr: u32,
+        is_write: bool,
+    },
+    FetchAccess {
+        vaddr: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1132,12 +1381,18 @@ impl MmuRef {
     fn expected_data(&mut self, vaddr: u32, is_write: bool) -> Result<u32, BusError> {
         if (0xE000_0000..0xE400_0000).contains(&vaddr) {
             if !self.priv_mode && self.sqmd {
-                return Err(BusError::AddressError { addr: vaddr, is_write });
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write,
+                });
             }
             return Ok(vaddr);
         }
         if !self.priv_mode && vaddr >= 0x8000_0000 {
-            return Err(BusError::AddressError { addr: vaddr, is_write });
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write,
+            });
         }
         if vaddr >= 0xE000_0000 {
             return Ok(vaddr);
@@ -1149,7 +1404,10 @@ impl MmuRef {
         for &e in &self.utlb {
             if e.matches(vaddr, self.asid, self.sv) {
                 if !e.allows(is_write, self.priv_mode) {
-                    return Err(BusError::TlbProtection { addr: vaddr, is_write });
+                    return Err(BusError::TlbProtection {
+                        addr: vaddr,
+                        is_write,
+                    });
                 }
                 if is_write && !e.dirty {
                     return Err(BusError::InitialPageWrite { addr: vaddr });
@@ -1157,57 +1415,92 @@ impl MmuRef {
                 return Ok(e.translate(vaddr));
             }
         }
-        Err(BusError::TlbMiss { addr: vaddr, is_write })
+        Err(BusError::TlbMiss {
+            addr: vaddr,
+            is_write,
+        })
     }
 
     fn expected_fetch(&mut self, vaddr: u32) -> Result<u32, BusError> {
         if (vaddr & 1) != 0 {
-            return Err(BusError::AddressError { addr: vaddr, is_write: false });
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: false,
+            });
         }
         if (0x8000_0000..0xC000_0000).contains(&vaddr) {
             if !self.priv_mode {
-                return Err(BusError::AddressError { addr: vaddr, is_write: false });
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write: false,
+                });
             }
             return Ok(vaddr & 0x1FFF_FFFF);
         }
         if vaddr >= 0xE000_0000 {
             if !self.priv_mode {
-                return Err(BusError::AddressError { addr: vaddr, is_write: false });
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write: false,
+                });
             }
             return Ok(vaddr);
         }
         if !self.at {
             // Note: in user mode, P3 (0xC000_0000..0xDFFF_FFFF) must still fault!
             if !self.priv_mode && vaddr >= 0x8000_0000 {
-                return Err(BusError::AddressError { addr: vaddr, is_write: false });
+                return Err(BusError::AddressError {
+                    addr: vaddr,
+                    is_write: false,
+                });
             }
             return Ok(vaddr & 0x1FFF_FFFF);
         }
         // In user mode, P3 (0xC000_0000..0xDFFF_FFFF) is privileged kernel space on SH-4A!
         if !self.priv_mode && vaddr >= 0x8000_0000 {
-            return Err(BusError::AddressError { addr: vaddr, is_write: false });
+            return Err(BusError::AddressError {
+                addr: vaddr,
+                is_write: false,
+            });
         }
         // Check ITLB first (true 4-way LRU queue: front=LRU, back=MRU), else refill from UTLB
-        if let Some(pos) = self.itlb.iter().position(|e| e.matches(vaddr, self.asid, self.sv)) {
+        if let Some(pos) = self
+            .itlb
+            .iter()
+            .position(|e| e.matches(vaddr, self.asid, self.sv))
+        {
             let e = self.itlb.remove(pos);
             self.itlb.push(e);
             if !e.allows(false, self.priv_mode) {
-                return Err(BusError::TlbProtection { addr: vaddr, is_write: false });
+                return Err(BusError::TlbProtection {
+                    addr: vaddr,
+                    is_write: false,
+                });
             }
             return Ok(e.translate(vaddr));
         }
         self.tick_urc();
-        if let Some(&e) = self.utlb.iter().find(|e| e.matches(vaddr, self.asid, self.sv)) {
+        if let Some(&e) = self
+            .utlb
+            .iter()
+            .find(|e| e.matches(vaddr, self.asid, self.sv))
+        {
             if self.itlb.len() == 4 {
                 self.itlb.remove(0);
             }
             self.itlb.push(e);
             if !e.allows(false, self.priv_mode) {
-                return Err(BusError::TlbProtection { addr: vaddr, is_write: false });
+                return Err(BusError::TlbProtection {
+                    addr: vaddr,
+                    is_write: false,
+                });
             }
             return Ok(e.translate(vaddr));
         }
-        Err(BusError::TlbMiss { addr: vaddr, is_write: false })
+        Err(BusError::TlbMiss {
+            addr: vaddr,
+            is_write: false,
+        })
     }
 }
 
@@ -1258,7 +1551,17 @@ impl ReferenceStateMachine for MmuSm {
         state.last_err = None;
         state.last_paddr = None;
         match *transition {
-            MmuTransition::MapPage { vpn_idx, ppn_idx, asid, size, pr, dirty, shared, valid, urc } => {
+            MmuTransition::MapPage {
+                vpn_idx,
+                ppn_idx,
+                asid,
+                size,
+                pr,
+                dirty,
+                shared,
+                valid,
+                urc,
+            } => {
                 // Keep our UTLB slots distinct per vpn_idx to avoid multi-hit undefined SH-4A behavior
                 let slot = (urc as usize) & 3;
                 state.urc = slot as u8;
@@ -1277,9 +1580,17 @@ impl ReferenceStateMachine for MmuSm {
             MmuTransition::SetAsid(a) => {
                 state.asid = a;
             }
-            MmuTransition::SetMmucr { at, sv, ti, sqmd, urb } => {
+            MmuTransition::SetMmucr {
+                at,
+                sv,
+                ti,
+                sqmd,
+                urb,
+            } => {
                 if ti {
-                    for e in &mut state.utlb { e.valid = false; }
+                    for e in &mut state.utlb {
+                        e.valid = false;
+                    }
                     state.itlb.clear();
                 }
                 state.at = at;
@@ -1305,12 +1616,10 @@ impl ReferenceStateMachine for MmuSm {
                     Err(e) => state.last_err = Some(e),
                 }
             }
-            MmuTransition::FetchAccess { vaddr } => {
-                match state.expected_fetch(vaddr) {
-                    Ok(p) => state.last_paddr = Some(p),
-                    Err(e) => state.last_err = Some(e),
-                }
-            }
+            MmuTransition::FetchAccess { vaddr } => match state.expected_fetch(vaddr) {
+                Ok(p) => state.last_paddr = Some(p),
+                Err(e) => state.last_err = Some(e),
+            },
         }
         state
     }
@@ -1324,7 +1633,9 @@ impl StateMachineTest for MmuSut {
     type SystemUnderTest = Self;
     type Reference = MmuSm;
 
-    fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         let mut bus = Bus::new();
         // Stamp each physical RAM page with a unique 16-bit marker so we can verify translated target!
         for (i, &ppn) in MMU_PPNS.iter().enumerate() {
@@ -1342,13 +1653,26 @@ impl StateMachineTest for MmuSut {
         transition: <Self::Reference as ReferenceStateMachine>::Transition,
     ) -> Self::SystemUnderTest {
         match transition {
-            MmuTransition::MapPage { vpn_idx, ppn_idx, asid, size, pr, dirty, shared, valid, urc } => {
+            MmuTransition::MapPage {
+                vpn_idx,
+                ppn_idx,
+                asid,
+                size,
+                pr,
+                dirty,
+                shared,
+                valid,
+                urc,
+            } => {
                 let saved_priv = state.bus.privileged;
                 state.bus.privileged = true;
                 let slot = (urc as u32) & 3;
                 let mmucr = (state.bus.mmucr & !(0x3F << 10)) | (slot << 10);
                 state.bus.write32(0xFF00_0010, mmucr).unwrap();
-                state.bus.write32(0xFF00_0000, MMU_VPNS[vpn_idx] | (asid as u32)).unwrap();
+                state
+                    .bus
+                    .write32(0xFF00_0000, MMU_VPNS[vpn_idx] | (asid as u32))
+                    .unwrap();
                 let ptel = MMU_PPNS[ppn_idx]
                     | if valid { 1 << 8 } else { 0 }
                     | ((((size >> 1) & 1) as u32) << 7)
@@ -1367,14 +1691,28 @@ impl StateMachineTest for MmuSut {
                 state.bus.write32(0xFF00_0000, pteh).unwrap();
                 state.bus.privileged = saved_priv;
             }
-            MmuTransition::SetMmucr { at, sv, ti, sqmd, urb } => {
+            MmuTransition::SetMmucr {
+                at,
+                sv,
+                ti,
+                sqmd,
+                urb,
+            } => {
                 let saved_priv = state.bus.privileged;
                 state.bus.privileged = true;
                 let mut v = state.bus.mmucr & (0x3F << 10); // preserve URC
-                if at { v |= 1 << 0; }
-                if ti { v |= 1 << 2; }
-                if sv { v |= 1 << 8; }
-                if sqmd { v |= 1 << 9; }
+                if at {
+                    v |= 1 << 0;
+                }
+                if ti {
+                    v |= 1 << 2;
+                }
+                if sv {
+                    v |= 1 << 8;
+                }
+                if sqmd {
+                    v |= 1 << 9;
+                }
                 v |= ((urb as u32) & 0x3F) << 18;
                 state.bus.write32(0xFF00_0010, v).unwrap();
                 state.bus.privileged = saved_priv;
@@ -1386,7 +1724,10 @@ impl StateMachineTest for MmuSut {
                 let saved_priv = state.bus.privileged;
                 state.bus.privileged = true;
                 // Associative write to UTLB addr array (bit 7 = 1, valid = 0)
-                state.bus.write32(0xF600_0080, MMU_VPNS[vpn_idx] | (asid as u32)).unwrap();
+                state
+                    .bus
+                    .write32(0xF600_0080, MMU_VPNS[vpn_idx] | (asid as u32))
+                    .unwrap();
                 state.bus.privileged = saved_priv;
             }
             MmuTransition::DataAccess { vaddr, is_write } => {
@@ -1398,7 +1739,10 @@ impl StateMachineTest for MmuSut {
                     (Err(got_e), None, Some(exp_e)) => {
                         assert_eq!(got_e, exp_e, "Data fault mismatch for 0x{vaddr:08X}");
                     }
-                    other => panic!("Data access mismatch for 0x{vaddr:08X} (priv={}, at={}): {other:?}", ref_state.priv_mode, ref_state.at),
+                    other => panic!(
+                        "Data access mismatch for 0x{vaddr:08X} (priv={}, at={}): {other:?}",
+                        ref_state.priv_mode, ref_state.at
+                    ),
                 }
             }
             MmuTransition::FetchAccess { vaddr } => {
@@ -1408,7 +1752,10 @@ impl StateMachineTest for MmuSut {
                     (Err(got_e), None, Some(exp_e)) => {
                         assert_eq!(got_e, exp_e, "Fetch fault mismatch for 0x{vaddr:08X}");
                     }
-                    other => panic!("Fetch access mismatch for 0x{vaddr:08X} (priv={}, at={}): {other:?}", ref_state.priv_mode, ref_state.at),
+                    other => panic!(
+                        "Fetch access mismatch for 0x{vaddr:08X} (priv={}, at={}): {other:?}",
+                        ref_state.priv_mode, ref_state.at
+                    ),
                 }
             }
         }
@@ -1430,17 +1777,46 @@ prop_state_machine! {
 enum MachineOp {
     StepCycles(u32),
     StepInstruction,
-    KeyEvent { row: u8, col: u8, pressed: bool },
+    KeyEvent {
+        row: u8,
+        col: u8,
+        pressed: bool,
+    },
     EnableKeyscIrq,
-    WriteRamP0 { off: u16, val: u32 },
-    WriteRamP2 { off: u16, val: u32 },
-    WriteLcd { sel: u8, data: u8 },
-    ScifLoopback { byte: u8 },
+    WriteRamP0 {
+        off: u16,
+        val: u32,
+    },
+    WriteRamP2 {
+        off: u16,
+        val: u32,
+    },
+    WriteLcd {
+        sel: u8,
+        data: u8,
+    },
+    ScifLoopback {
+        byte: u8,
+    },
     ToggleVbus(bool),
-    WriteTmu { tcor: u32, start: bool },
-    WriteCmt { cmcor: u32, free_run: bool, start: bool },
-    WriteEtmu { tcor: u32, start: bool },
-    WriteBcd { a: u32, b: u32, cmd: u16 },
+    WriteTmu {
+        tcor: u32,
+        start: bool,
+    },
+    WriteCmt {
+        cmcor: u32,
+        free_run: bool,
+        start: bool,
+    },
+    WriteEtmu {
+        tcor: u32,
+        start: bool,
+    },
+    WriteBcd {
+        a: u32,
+        b: u32,
+        cmd: u16,
+    },
     EnableCache,
 }
 
@@ -1504,7 +1880,11 @@ fn apply_machine_op(m: &mut Machine, op: &MachineOp) {
             let _ = m.bus.write32(0xA449_000C, tcor);
             let _ = m.bus.write8(0xA449_0004, if start { 1 } else { 0 });
         }
-        MachineOp::WriteCmt { cmcor, free_run, start } => {
+        MachineOp::WriteCmt {
+            cmcor,
+            free_run,
+            start,
+        } => {
             let cmcsr = 0x0004 | if free_run { 0x0100 } else { 0 };
             let _ = m.bus.write16(0xA44A_0010, cmcsr);
             let _ = m.bus.write32(0xA44A_0014, 0);
@@ -1602,8 +1982,19 @@ proptest! {
 
 #[derive(Clone, Debug)]
 enum ScifTransition {
-    WriteScscr { tie: bool, rie: bool, te: bool, re: bool },
-    WriteScfcr { rtrg: u8, ttrg: u8, tfrst: bool, rfrst: bool, loopback: bool },
+    WriteScscr {
+        tie: bool,
+        rie: bool,
+        te: bool,
+        re: bool,
+    },
+    WriteScfcr {
+        rtrg: u8,
+        ttrg: u8,
+        tfrst: bool,
+        rfrst: bool,
+        loopback: bool,
+    },
     WriteTx(u8),
     ReceiveExternal(u8),
     ReadRx,
@@ -1750,7 +2141,13 @@ impl ReferenceStateMachine for ScifSm {
                 state.re = re;
                 state.drain_tx();
             }
-            ScifTransition::WriteScfcr { rtrg, ttrg, tfrst, rfrst, loopback } => {
+            ScifTransition::WriteScfcr {
+                rtrg,
+                ttrg,
+                tfrst,
+                rfrst,
+                loopback,
+            } => {
                 state.rtrg = rtrg;
                 state.ttrg = ttrg;
                 state.tfrst = tfrst;
@@ -1780,18 +2177,28 @@ impl ReferenceStateMachine for ScifSm {
                 }
             }
             ScifTransition::ReadRx => {
-                let v = if state.rx.is_empty() { 0 } else { state.rx.remove(0) };
+                let v = if state.rx.is_empty() {
+                    0
+                } else {
+                    state.rx.remove(0)
+                };
                 state.last_rx = Some(v);
                 // Note: reading SCFRDR pops the FIFO; SH-4A hardware requires software to clear RDF/DR via SCFSR W0C,
                 // OR does SCFRDR clear them? We check FIFO count & data exactness.
             }
             ScifTransition::ClearScfsr(mask) => {
-                if (mask & (1 << 1)) == 0 { state.rdf = false; }
-                if (mask & (1 << 0)) == 0 { state.dr = false; }
+                if (mask & (1 << 1)) == 0 {
+                    state.rdf = false;
+                }
+                if (mask & (1 << 0)) == 0 {
+                    state.dr = false;
+                }
                 state.refresh();
             }
             ScifTransition::ClearSclsr(mask) => {
-                if (mask & 1) == 0 { state.orer = false; }
+                if (mask & 1) == 0 {
+                    state.orer = false;
+                }
             }
         }
         state
@@ -1804,7 +2211,9 @@ impl StateMachineTest for ScifSut {
     type SystemUnderTest = Self;
     type Reference = ScifSm;
 
-    fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         Self(Scif::new())
     }
 
@@ -1816,17 +2225,37 @@ impl StateMachineTest for ScifSut {
         match transition {
             ScifTransition::WriteScscr { tie, rie, te, re } => {
                 let mut v = 0u16;
-                if tie { v |= 1 << 7; }
-                if rie { v |= 1 << 6; }
-                if te { v |= 1 << 5; }
-                if re { v |= 1 << 4; }
+                if tie {
+                    v |= 1 << 7;
+                }
+                if rie {
+                    v |= 1 << 6;
+                }
+                if te {
+                    v |= 1 << 5;
+                }
+                if re {
+                    v |= 1 << 4;
+                }
                 state.0.write16(0x08, v);
             }
-            ScifTransition::WriteScfcr { rtrg, ttrg, tfrst, rfrst, loopback } => {
+            ScifTransition::WriteScfcr {
+                rtrg,
+                ttrg,
+                tfrst,
+                rfrst,
+                loopback,
+            } => {
                 let mut v = ((rtrg as u16) << 6) | ((ttrg as u16) << 4);
-                if tfrst { v |= 1 << 2; }
-                if rfrst { v |= 1 << 1; }
-                if loopback { v |= 1 << 0; }
+                if tfrst {
+                    v |= 1 << 2;
+                }
+                if rfrst {
+                    v |= 1 << 1;
+                }
+                if loopback {
+                    v |= 1 << 0;
+                }
                 state.0.write16(0x18, v);
             }
             ScifTransition::WriteTx(b) => {
@@ -1858,13 +2287,29 @@ impl StateMachineTest for ScifSut {
         assert_eq!(scfdr, exp_scfdr, "SCFDR count mismatch");
 
         let scfsr = state.0.read16(0x10);
-        assert_eq!((scfsr & (1 << 6)) != 0, ref_state.tend, "SCFSR.TEND mismatch");
-        assert_eq!((scfsr & (1 << 5)) != 0, ref_state.tdfe, "SCFSR.TDFE mismatch");
+        assert_eq!(
+            (scfsr & (1 << 6)) != 0,
+            ref_state.tend,
+            "SCFSR.TEND mismatch"
+        );
+        assert_eq!(
+            (scfsr & (1 << 5)) != 0,
+            ref_state.tdfe,
+            "SCFSR.TDFE mismatch"
+        );
         assert_eq!((scfsr & (1 << 1)) != 0, ref_state.rdf, "SCFSR.RDF mismatch");
         assert_eq!((scfsr & (1 << 0)) != 0, ref_state.dr, "SCFSR.DR mismatch");
 
-        assert_eq!((state.0.read16(0x24) & 1) != 0, ref_state.orer, "SCLSR.ORER mismatch");
-        assert_eq!(state.0.is_irq_pending(), ref_state.irq_pending(), "SCIF IRQ mismatch");
+        assert_eq!(
+            (state.0.read16(0x24) & 1) != 0,
+            ref_state.orer,
+            "SCLSR.ORER mismatch"
+        );
+        assert_eq!(
+            state.0.is_irq_pending(),
+            ref_state.irq_pending(),
+            "SCIF IRQ mismatch"
+        );
     }
 }
 
@@ -1995,7 +2440,9 @@ impl StateMachineTest for LcdSut {
     type SystemUnderTest = Self;
     type Reference = LcdSm;
 
-    fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         Self(Lcd::new())
     }
 
@@ -2048,7 +2495,10 @@ impl StateMachineTest for LcdSut {
         ref_state: &<Self::Reference as ReferenceStateMachine>::State,
     ) {
         assert_eq!(state.0.is_on(), ref_state.display_on);
-        assert_eq!(state.0.read_status(), if ref_state.display_on { 0xFD } else { 0xDD });
+        assert_eq!(
+            state.0.read_status(),
+            if ref_state.display_on { 0xFD } else { 0xDD }
+        );
         assert_eq!(state.0.contrast(), ref_state.contrast);
         let mut fb = [0u8; LCD_HEIGHT * LCD_VISIBLE_COLS];
         state.0.copy_packed_framebuffer(&mut fb);
@@ -2060,7 +2510,11 @@ impl StateMachineTest for LcdSut {
                 } else {
                     0
                 };
-                assert_eq!(fb[y * 16 + col], exp, "LCD framebuffer mismatch at row={y} col={col}");
+                assert_eq!(
+                    fb[y * 16 + col],
+                    exp,
+                    "LCD framebuffer mismatch at row={y} col={col}"
+                );
             }
         }
     }
@@ -2187,7 +2641,9 @@ impl StateMachineTest for IntcSut {
     type SystemUnderTest = Self;
     type Reference = IntcSm;
 
-    fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         Self(Intc::new())
     }
 
@@ -2214,7 +2670,9 @@ impl StateMachineTest for IntcSut {
                     }
                     2 => {
                         let cur = state.0.read32(0xA414_0010);
-                        state.0.write32(0xA414_0010, (cur & 0xF0FF_FFFF) | ((lvl as u32) << 24));
+                        state
+                            .0
+                            .write32(0xA414_0010, (cur & 0xF0FF_FFFF) | ((lvl as u32) << 24));
                     }
                     3 => {
                         let cur = state.0.read16(0xA408_0010);
@@ -2493,15 +2951,37 @@ enum MmuCacheTransition {
         asid: u8,
         valid: bool,
     },
-    SetCcr { oce: bool, wt: bool },
+    SetCcr {
+        oce: bool,
+        wt: bool,
+    },
     SetAsid(u8),
     SetPriv(bool),
-    AssocInvalItlb { slot: usize, asid: u8 },
-    AssocInvalUtlb { slot: usize, asid: u8 },
-    Write32 { slot: usize, off: u32, val: u32 },
-    Read32 { slot: usize, off: u32 },
-    Fetch16 { slot: usize, off: u32 },
-    Ocbp { slot: usize, off: u32 },
+    AssocInvalItlb {
+        slot: usize,
+        asid: u8,
+    },
+    AssocInvalUtlb {
+        slot: usize,
+        asid: u8,
+    },
+    Write32 {
+        slot: usize,
+        off: u32,
+        val: u32,
+    },
+    Read32 {
+        slot: usize,
+        off: u32,
+    },
+    Fetch16 {
+        slot: usize,
+        off: u32,
+    },
+    Ocbp {
+        slot: usize,
+        off: u32,
+    },
 }
 
 /// Four disjoint 1 MiB-aligned virtual regions in P0 so 1K/4K/64K/1M pages never overlap.
@@ -2745,7 +3225,11 @@ enum DmacSrcKind {
 #[derive(Clone, Debug)]
 enum DmacTransition {
     SetGated(bool),
-    WriteDmaor { dme: bool, ae: bool, nmif: bool },
+    WriteDmaor {
+        dme: bool,
+        ae: bool,
+        nmif: bool,
+    },
     ConfigureAndArm {
         ch: usize, // 0, 1, or 4 (CH4 uses IMR5.4 / IPRF / INTEVT 0xB80)
         src_kind: DmacSrcKind,
@@ -2760,7 +3244,11 @@ enum DmacTransition {
     },
     ReadChcr(usize),
     ClearChcr(usize),
-    SeedMem { src_kind: DmacSrcKind, off: u8, val: u32 },
+    SeedMem {
+        src_kind: DmacSrcKind,
+        off: u8,
+        val: u32,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2936,7 +3424,8 @@ impl ReferenceStateMachine for DmacSm {
             DmacTransition::SetGated(g) => state.gated = g,
             DmacTransition::WriteDmaor { dme, ae, nmif } => {
                 if !state.gated {
-                    let mut v = if dme { 1 } else { 0 } | if nmif { 2 } else { 0 } | if ae { 4 } else { 0 };
+                    let mut v =
+                        if dme { 1 } else { 0 } | if nmif { 2 } else { 0 } | if ae { 4 } else { 0 };
                     if (state.dmaor & 4) != 0 && (v & 4) == 0 {
                         if state.ae_read {
                             state.ae_read = false;
@@ -2955,7 +3444,18 @@ impl ReferenceStateMachine for DmacSm {
                     }
                 }
             }
-            DmacTransition::ConfigureAndArm { ch, src_kind, src_off, dst_off, count, ts, sm, dm, de, ie } => {
+            DmacTransition::ConfigureAndArm {
+                ch,
+                src_kind,
+                src_off,
+                dst_off,
+                count,
+                ts,
+                sm,
+                dm,
+                de,
+                ie,
+            } => {
                 if !state.gated {
                     let src_base = match src_kind {
                         DmacSrcKind::Ram => DMAC_RAM_BASE,
@@ -3001,18 +3501,22 @@ impl StateMachineTest for DmacSut {
     type SystemUnderTest = Self;
     type Reference = DmacSm;
 
-    fn init_test(ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self::SystemUnderTest {
+    fn init_test(
+        ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+    ) -> Self::SystemUnderTest {
         let mut bus = Bus::new();
         // Seed initial RAM & XRAM bytes identically to ref_state
         for i in 0..512u32 {
-            bus.write8(0xA000_0000 | (DMAC_RAM_BASE + i), ref_state.ram[i as usize]).unwrap();
-            bus.write8(DMAC_XRAM_BASE + i, ref_state.xram[i as usize]).unwrap();
+            bus.write8(0xA000_0000 | (DMAC_RAM_BASE + i), ref_state.ram[i as usize])
+                .unwrap();
+            bus.write8(DMAC_XRAM_BASE + i, ref_state.xram[i as usize])
+                .unwrap();
         }
         // Unmask DMAC0..5 in INTC and assign priorities so we can observe IRQ lines via highest_pending()
         bus.write16(0xA408_0010, 0x5000).unwrap(); // IPRE[15:12] = 5 (DMAC0..3)
         bus.write16(0xA408_0014, 0x0500).unwrap(); // IPRF[11:8]  = 5 (DMAC4..5)
-        bus.write8(0xA408_00C4, 0x0F).unwrap();    // IMCR1 unmask DMAC0..3
-        bus.write8(0xA408_00D4, 0x30).unwrap();    // IMCR5 unmask DMAC4..5
+        bus.write8(0xA408_00C4, 0x0F).unwrap(); // IMCR1 unmask DMAC0..3
+        bus.write8(0xA408_00D4, 0x30).unwrap(); // IMCR5 unmask DMAC4..5
         Self(bus)
     }
 
@@ -3031,14 +3535,28 @@ impl StateMachineTest for DmacSut {
                 let v = if dme { 1 } else { 0 } | if nmif { 2 } else { 0 } | if ae { 4 } else { 0 };
                 state.0.write16(0xFE00_8060, v).unwrap();
             }
-            DmacTransition::ConfigureAndArm { ch, src_kind, src_off, dst_off, count, ts, sm, dm, de, ie } => {
+            DmacTransition::ConfigureAndArm {
+                ch,
+                src_kind,
+                src_off,
+                dst_off,
+                count,
+                ts,
+                sm,
+                dm,
+                de,
+                ie,
+            } => {
                 let base = 0xFE00_8000 + DMAC_CH_OFFS[ch];
                 let src_base = match src_kind {
                     DmacSrcKind::Ram => DMAC_RAM_BASE,
                     DmacSrcKind::Xram => DMAC_XRAM_BASE,
                 };
                 state.0.write32(base, src_base + src_off as u32).unwrap();
-                state.0.write32(base + 4, DMAC_RAM_BASE + dst_off as u32).unwrap();
+                state
+                    .0
+                    .write32(base + 4, DMAC_RAM_BASE + dst_off as u32)
+                    .unwrap();
                 state.0.write32(base + 8, count as u32).unwrap();
                 let chcr = ((dm as u32) << 14)
                     | ((sm as u32) << 12)
@@ -3074,8 +3592,16 @@ impl StateMachineTest for DmacSut {
     ) {
         // Check RAM & XRAM byte-for-byte
         let ram_start = (DMAC_RAM_BASE - 0x0800_0000) as usize;
-        assert_eq!(&state.0.ram[ram_start..ram_start + 512], &ref_state.ram[..], "DMAC RAM diverged");
-        assert_eq!(&state.0.xram[..512], &ref_state.xram[..], "DMAC XRAM diverged");
+        assert_eq!(
+            &state.0.ram[ram_start..ram_start + 512],
+            &ref_state.ram[..],
+            "DMAC RAM diverged"
+        );
+        assert_eq!(
+            &state.0.xram[..512],
+            &ref_state.xram[..],
+            "DMAC XRAM diverged"
+        );
 
         // Check INTC pending DMAC IRQs match
         let expected_irq = (0..6)
@@ -3100,7 +3626,10 @@ prop_state_machine! {
 #[derive(Clone, Debug)]
 enum CtrlScenario {
     /// Delayed branch (`BRA`, `BSR`, `JMP`, `JSR`, `RTS`, `BT/S`, `BF/S`) with a slot-illegal op in its delay slot.
-    SlotIllegal { branch_kind: u8, illegal_slot_op: u16 },
+    SlotIllegal {
+        branch_kind: u8,
+        illegal_slot_op: u16,
+    },
     /// Delayed branch whose delay slot causes an Address Error (`MOV.L` at odd address).
     FaultInDelaySlot { branch_kind: u8 },
     /// `RTE` returning from kernel mode (RB=1, MD=1, BL=1) to user mode (MD=0, RB=0, BL=0)
@@ -3115,7 +3644,11 @@ enum CtrlScenario {
     /// `SLEEP` woken by pending IRQ with `SR.BL` = 0 or 1 and varying `SR.IMASK` vs IRQ priority.
     SleepWakeup { bl: bool, imask: u8, irq_prio: u8 },
     /// `LDC Rm, SR` bank-switching invariant (`R0..R7` <-> `R0_BANK..R7_BANK`).
-    BankSwitch { r0_b0: u32, r0_b1: u32, flips: Vec<bool> },
+    BankSwitch {
+        r0_b0: u32,
+        r0_b1: u32,
+        flips: Vec<bool>,
+    },
 }
 
 fn arb_ctrl_scenario() -> impl Strategy<Value = CtrlScenario> {

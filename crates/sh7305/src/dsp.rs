@@ -384,7 +384,11 @@ impl Dsp {
             let in_xram = (0xE500_7000..0xE500_9000).contains(&addr);
             if x_store {
                 if in_xram {
-                    let src = if (da & 2) != 0 { self.a1_lo() } else { self.a0_lo() };
+                    let src = if (da & 2) != 0 {
+                        self.a1_lo()
+                    } else {
+                        self.a0_lo()
+                    };
                     bus.write16(addr, (src >> 16) as u16)?;
                 }
             } else {
@@ -411,7 +415,11 @@ impl Dsp {
             let in_yram = (0xE501_7000..0xE501_9000).contains(&addr);
             if y_store {
                 if in_yram {
-                    let src = if (da & 1) != 0 { self.a1_lo() } else { self.a0_lo() };
+                    let src = if (da & 1) != 0 {
+                        self.a1_lo()
+                    } else {
+                        self.a0_lo()
+                    };
                     bus.write16(addr, (src >> 16) as u16)?;
                 }
             } else {
@@ -704,8 +712,7 @@ impl Dsp {
                             (r40 as i128, r40, false, c)
                         };
                         if sat {
-                            let clamped =
-                                math_res.clamp(i32::MIN as i128, i32::MAX as i128) as i64;
+                            let clamped = math_res.clamp(i32::MIN as i128, i32::MAX as i128) as i64;
                             self.write_reg40(dz, clamped, false);
                             if upd_dsr {
                                 self.update_dsr(clamped, carry, false, false, false, true);
@@ -1001,7 +1008,8 @@ mod tests {
         // Out-of-range X/Y bus reads return 0 without faulting
         r[4] = 0xA800_0000;
         r[6] = 0xA800_0000;
-        dsp.exec_xy_transfer(0xF005, &mut r, 0, 0, &mut bus).unwrap();
+        dsp.exec_xy_transfer(0xF005, &mut r, 0, 0, &mut bus)
+            .unwrap();
         assert_eq!((dsp.x0, dsp.y0), (0, 0));
     }
 
