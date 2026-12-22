@@ -52,6 +52,8 @@ pub struct Cpu {
 
     /// Pending branch target while executing a delay slot instruction.
     pub(crate) delayed_target: Option<u32>,
+    /// Deferred `SR` value to load after an `RTE` delay slot completes (so the delay slot fetches/runs in kernel mode).
+    pub(crate) pending_rte_sr: Option<u32>,
     /// Address of the branch instruction that opened the current delay slot (for exception SPC).
     pub(crate) branch_pc: u32,
     /// Last unhandled/illegal opcode address for debugger diagnostics.
@@ -91,6 +93,7 @@ impl Cpu {
             ll_active: false,
             repeat_arm_delay: 0,
             delayed_target: None,
+            pending_rte_sr: None,
             branch_pc: 0,
             last_illegal: None,
         }
@@ -182,6 +185,8 @@ impl Cpu {
         }
         bus.expevt = expevt;
         self.ll_active = false;
+        self.delayed_target = None;
+        self.pending_rte_sr = None;
         self.spc = spc;
         self.ssr = self.sr;
         self.sgr = self.r[15];
@@ -275,6 +280,10 @@ impl Cpu {
             cycles += 1;
         } else if in_delay_slot {
             self.pc = self.delayed_target.take().unwrap_or(fallthrough_pc);
+            if let Some(new_sr) = self.pending_rte_sr.take() {
+                self.set_sr(new_sr);
+                bus.privileged = self.privileged();
+            }
             cycles += 1;
         } else if let Some(target) = new_delayed {
             self.branch_pc = current_pc;
@@ -514,10 +523,10 @@ impl Cpu {
                     self.illegal(pc, op, in_delay_slot, bus, jump_immediate);
                     return Ok(());
                 }
-                // RTE: restore SR from SSR and delayed branch to SPC
+                // RTE: restore SR from SSR and delayed branch to SPC (delay slot fetches/executes in kernel mode)
                 let target = self.spc;
                 self.ll_active = false;
-                self.set_sr(self.ssr);
+                self.pending_rte_sr = Some(self.ssr);
                 *new_delayed = Some(target);
             }
             0x00AB => {} // SYNCO (SH-4A memory barrier)
@@ -841,6 +850,7 @@ impl Cpu {
     fn div1(&mut self, n: usize, m: usize) {
         let old_q = (self.sr & SR_Q) != 0;
         let mb = (self.sr & SR_M) != 0;
+        let rm = self.r[m];
         let mut q = (self.r[n] & 0x8000_0000) != 0;
 
         self.r[n] = (self.r[n] << 1) | if self.t_bit() { 1 } else { 0 };
@@ -848,7 +858,7 @@ impl Cpu {
 
         if old_q == mb {
             // Subtract Rm
-            let (diff, borrow) = tmp0.overflowing_sub(self.r[m]);
+            let (diff, borrow) = tmp0.overflowing_sub(rm);
             self.r[n] = diff;
             if !old_q {
                 q ^= borrow;
@@ -857,7 +867,7 @@ impl Cpu {
             }
         } else {
             // Add Rm
-            let (sum, carry) = tmp0.overflowing_add(self.r[m]);
+            let (sum, carry) = tmp0.overflowing_add(rm);
             self.r[n] = sum;
             if !old_q {
                 q = !(q ^ carry);
@@ -1803,5 +1813,44 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!(bus.expevt, 0x180);
         assert!(cpu.privileged());
+    }
+
+    #[test]
+    fn div1_same_register_uses_pre_shift_rm() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        // DIV1 R0, R0 (0x3004): must read Rm before shifting Rn left
+        load_ops(&mut bus, &[0x0019, 0x3004]); // div0u; div1 r0, r0
+        cpu.r[0] = 0x4000_0000;
+        cpu.step(&mut bus); // div0u (M=0, Q=0, T=0)
+        cpu.step(&mut bus); // div1 r0, r0 -> (0x4000_0000<<1) - 0x4000_0000 = 0x4000_0000
+        assert_eq!(cpu.r[0], 0x4000_0000);
+        assert!(cpu.t_bit());
+    }
+
+    #[test]
+    fn rte_delay_slot_fetches_in_kernel_mode_before_dropping_to_user() {
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        // Map P0 0x0000_0000 -> phys 0x0800_1000 (PR=3 user RW, V=1, D=1, SH=1)
+        bus.pteh = 0x0000_0000;
+        bus.ptel = 0x0800_1000 | 0x0176;
+        bus.ldtlb();
+        bus.mmucr |= 1;
+        // Put `mov #0x2A, r0` (0xE02A) in user page at phys 0x0800_1000
+        bus.write16(0xA800_1000, 0xE02A).unwrap();
+        // Kernel RTE; NOP at P2 0xA000_0000
+        load_ops(&mut bus, &[0x002B, 0x0009]);
+        cpu.vbr = 0xA000_1000;
+        cpu.set_sr(SR_MD); // Privileged, BL=0
+        cpu.spc = 0x0000_0000;
+        cpu.ssr = 0x0000_0000; // User mode (MD=0)
+
+        cpu.step(&mut bus); // RTE
+        cpu.step(&mut bus); // Delay slot NOP in P2 must NOT address-error!
+        assert_eq!(cpu.pc, 0x0000_0000);
+        assert!(!cpu.privileged());
+        cpu.step(&mut bus); // User `mov #0x2A, r0`
+        assert_eq!(cpu.r[0], 0x2A);
     }
 }

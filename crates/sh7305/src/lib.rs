@@ -18,6 +18,7 @@ pub mod scif;
 pub mod state;
 pub mod test_rom;
 pub mod tmu;
+pub mod usb;
 
 use bus::Bus;
 use cpu::Cpu;
@@ -171,6 +172,11 @@ impl Machine {
             self.bus.intc.raise(0xC00); // SCIF0 interrupt
         } else {
             self.bus.intc.clear(0xC00);
+        }
+        if self.bus.usb.is_irq_pending() {
+            self.bus.intc.raise(0xA20); // USB 2.0 Function interrupt
+        } else {
+            self.bus.intc.clear(0xA20);
         }
 
         self.cpu.check_interrupt(&mut self.bus);

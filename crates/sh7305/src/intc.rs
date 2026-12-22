@@ -160,6 +160,8 @@ impl Intc {
             0xFA0 => (self.imr[9] & (1 << 0)) != 0,
             // IMR5 (0xA408_0094): bit 7 = KEYSC
             0xBE0 => (self.imr[5] & (1 << 7)) != 0,
+            // IMR9 (0xA408_00A4): bit 1 = USB 2.0 Function (0xA20)
+            0xA20 => (self.imr[9] & (1 << 1)) != 0,
             // IMR10 (0xA408_00A8): bit 0 = ATI (0xA80), bit 1 = PRI (0xAA0), bit 2 = CUI (0xAC0)
             0xA80 => (self.imr[10] & (1 << 0)) != 0,
             0xAA0 => (self.imr[10] & (1 << 1)) != 0,

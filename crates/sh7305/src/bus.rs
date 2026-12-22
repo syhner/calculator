@@ -31,6 +31,7 @@ use crate::lcd::Lcd;
 use crate::rtc::Rtc;
 use crate::scif::Scif;
 use crate::tmu::{TMU_INT_EVENTS, Tmu};
+use crate::usb::Usb;
 
 pub const FLASH_SIZE: usize = 4 * 1024 * 1024; // 4 MiB NOR Flash
 pub const RAM_SIZE: usize = 512 * 1024; // 512 KiB Main RAM
@@ -172,6 +173,17 @@ pub struct Bus {
     pub cpg: Cpg,
     pub gpio: Gpio,
     pub scif: Scif,
+    pub usb: Usb,
+    /// SH7305 Power/Standby control block (`0xA44C_0000..0xA44C_002F`).
+    pub pmu_ctrl0: u16,
+    pub pmu_ctrl4: u16,
+    pub pmu_ctrl6: u8,
+    pub pmu_mode: u8,
+    /// SH7305 SD Host Interface (`SDHI`, `0xA4CF_0000..0xA4CF_00FF`, clock-gated by `MSTPCR2` bit 17).
+    pub sdhi_regs: [u16; 128],
+    /// Bitmask of DMAC channels (0..6) whose `CHCR.TE == 1` has been observed by a CPU read
+    /// (verified on SH7305 silicon: `CHCR.TE` can only be cleared by writing 0 after reading 1).
+    pub(crate) dmac_te_read: u8,
     /// SH7305 Watchdog Timer (`RWTCNT` at `0xA452_0000`, `RWTCSR` at `0xA452_0004`).
     pub wdt_cnt: u8,
     pub wdt_csr: u8,
@@ -243,6 +255,13 @@ impl Bus {
             cpg: Cpg::new(),
             gpio: Gpio::new(),
             scif: Scif::new(),
+            usb: Usb::new(),
+            pmu_ctrl0: 0,
+            pmu_ctrl4: 0,
+            pmu_ctrl6: 0,
+            pmu_mode: 0,
+            sdhi_regs: [0; 128],
+            dmac_te_read: 0,
             wdt_cnt: 0,
             wdt_csr: 0,
             wdt_acc: 0,
@@ -306,6 +325,13 @@ impl Bus {
         self.cpg.reset();
         self.gpio.reset();
         self.scif.reset();
+        self.usb.reset();
+        self.pmu_ctrl0 = 0;
+        self.pmu_ctrl4 = 0;
+        self.pmu_ctrl6 = 0;
+        self.pmu_mode = 0;
+        self.sdhi_regs.fill(0);
+        self.dmac_te_read = 0;
         self.wdt_cnt = 0;
         self.wdt_csr = 0;
         self.wdt_acc = 0;
@@ -356,9 +382,23 @@ impl Bus {
     }
 
     /// Executes the SH-4A `LDTLB` instruction using current `PTEH`, `PTEL`, and `MMUCR.URC`.
+    /// Increments `MMUCR.URC` (bits 15..10) on UTLB access, wrapping to 0 when reaching `URB`
+    /// (if `URB > 0`) or 64. Verified on physical SH7305 silicon: `LDTLB` itself does NOT
+    /// modify `URC` — UTLB accesses increment `URC` instead.
+    #[inline]
+    fn tick_utlb_urc(&mut self) {
+        let urc = (self.mmucr >> 10) & 0x3F;
+        let urb = (self.mmucr >> 18) & 0x3F;
+        let next = if urb > 0 && urc + 1 >= urb {
+            0
+        } else {
+            (urc + 1) & 0x3F
+        };
+        self.mmucr = (self.mmucr & !(0x3F << 10)) | (next << 10);
+    }
+
     pub fn ldtlb(&mut self) {
         let urc = ((self.mmucr >> 10) & 0x3F) as usize;
-        let urb = ((self.mmucr >> 18) & 0x3F) as usize;
         let sz = ((((self.ptel >> 7) & 1) << 1) | ((self.ptel >> 4) & 1)) as u8;
 
         self.utlb[urc] = TlbEntry {
@@ -373,14 +413,6 @@ impl Bus {
             c: (self.ptel & (1 << 3)) != 0,
             wt: (self.ptel & 1) != 0,
         };
-
-        // Increment URC, wrapping at URB (if URB > 0) or 64
-        let next_urc = if urb > 0 && urc + 1 >= urb {
-            0
-        } else {
-            (urc + 1) & 0x3F
-        };
-        self.mmucr = (self.mmucr & !(0x3F << 10)) | ((next_urc as u32) << 10);
     }
 
     /// Executes SH-4A `PREF @Rn`.
@@ -432,6 +464,7 @@ impl Bus {
         }
         let asid = (self.pteh & 0xFF) as u8;
         let single_vm = (self.mmucr & (1 << 8)) != 0;
+        self.tick_utlb_urc();
         for entry in &self.utlb {
             if entry.matches(vaddr, asid, single_vm) {
                 if !entry.allows(is_write, self.privileged) {
@@ -636,6 +669,7 @@ impl Bus {
                 e
             } else {
                 // ITLB miss -> refill from UTLB
+                self.tick_utlb_urc();
                 let mut found = None;
                 for &e in &self.utlb {
                     if e.matches(vaddr, asid, single_vm) {
@@ -916,8 +950,18 @@ impl Bus {
             let p2 = addr | 0xA000_0000;
             return self.read16_mmio(p2);
         }
-        if (0xFE00_8000..0xFE00_8100).contains(&addr)
-            || (0xFEC1_0000..0xFEC1_0100).contains(&addr)
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
+                return 0;
+            }
+            let w = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
+            return if (addr & 2) == 0 {
+                (w >> 16) as u16
+            } else {
+                w as u16
+            };
+        }
+        if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
             || (0xFEC1_5000..0xFEC1_6000).contains(&addr)
             || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
         {
@@ -1011,8 +1055,19 @@ impl Bus {
         if (0xF500_0000..0xF600_0000).contains(&addr) {
             return self.ocache.read_data_array(addr);
         }
-        if (0xFE00_8000..0xFE00_8100).contains(&addr)
-            || (0xFEC1_0000..0xFEC1_0100).contains(&addr)
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
+                return 0;
+            }
+            let val = self.mmio_fallback.get(&addr).copied().unwrap_or(0);
+            if let Some(ch) = Self::dmac_ch_from_chcr(addr)
+                && (val & 2) != 0
+            {
+                self.dmac_te_read |= 1 << ch;
+            }
+            return val;
+        }
+        if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
             || (0xFEC1_5000..0xFEC1_6000).contains(&addr)
             || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
         {
@@ -1108,11 +1163,10 @@ impl Bus {
             self.write16_mmio(p2, value);
             return;
         }
-        if (0xFE00_8000..0xFE00_8100).contains(&addr)
-            || (0xFEC1_0000..0xFEC1_0100).contains(&addr)
-            || (0xFEC1_5000..0xFEC1_6000).contains(&addr)
-            || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
-        {
+        if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
+                return;
+            }
             let aligned = addr & !3;
             let entry = self.mmio_fallback.entry(aligned).or_insert(0);
             if (addr & 2) == 0 {
@@ -1130,6 +1184,19 @@ impl Bus {
                         self.write32_dmac(chcr_addr, chcr);
                     }
                 }
+            }
+            return;
+        }
+        if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
+            || (0xFEC1_5000..0xFEC1_6000).contains(&addr)
+            || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
+        {
+            let aligned = addr & !3;
+            let entry = self.mmio_fallback.entry(aligned).or_insert(0);
+            if (addr & 2) == 0 {
+                *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+            } else {
+                *entry = (*entry & 0xFFFF_0000) | (value as u32);
             }
             return;
         }
@@ -1154,7 +1221,9 @@ impl Bus {
             return;
         }
         if (0xFE00_8000..0xFE00_8100).contains(&addr) {
-            self.write32_dmac(addr, value);
+            if (self.cpg.mstpcr0 & (1 << 21)) == 0 {
+                self.write32_dmac(addr, value);
+            }
             return;
         }
         if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
@@ -1369,6 +1438,24 @@ impl Bus {
             0xA449_0000..=0xA449_002F => self.tmu.read8(addr - 0xA449_0000),
             0xA44D_0030..=0xA44D_00EF => self.etmu.read8(addr),
             0xA44B_0000..=0xA44B_001F => self.keysc.read8(addr - 0xA44B_0000),
+            0xA44C_0000..=0xA44C_002F => match addr - 0xA44C_0000 {
+                0x00 => (self.pmu_ctrl0 >> 8) as u8,
+                0x01 => self.pmu_ctrl0 as u8,
+                0x04 => (self.pmu_ctrl4 >> 8) as u8,
+                0x05 => self.pmu_ctrl4 as u8,
+                0x06 => self.pmu_ctrl6,
+                0x20 => self.pmu_mode,
+                _ => 0,
+            },
+            0xA4CF_0000..=0xA4CF_00FF => {
+                if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
+                    let w = self.sdhi_regs[((addr - 0xA4CF_0000) >> 1) as usize & 0x7F];
+                    if (addr & 1) == 0 { (w >> 8) as u8 } else { w as u8 }
+                } else {
+                    0
+                }
+            }
+            0xA4D8_0000..=0xA4D8_00FF => self.usb.read8(addr - 0xA4D8_0000),
             // Verified live on physical SH7305 silicon: 0xA452_0000..0xA452_0007 (RWDT) always reads 0
             // across all MSTPCR0/MSTPCR2 states and widths (RAZ/WI on SH7305).
             0xA452_0000 | 0xA452_0004 => 0,
@@ -1401,10 +1488,29 @@ impl Bus {
             0xA449_0000..=0xA449_002F => self.tmu.read16(addr - 0xA449_0000),
             0xA44A_0000..=0xA44A_007F => self.cmt.read16(addr),
             0xA44B_0000..=0xA44B_001F => self.keysc.read16(addr - 0xA44B_0000),
+            0xA44C_0000..=0xA44C_002F => match addr - 0xA44C_0000 {
+                0x00 => self.pmu_ctrl0,
+                0x04 => self.pmu_ctrl4,
+                0x20 => (self.pmu_mode as u16) << 8,
+                _ => 0,
+            },
             0xA452_0000 | 0xA452_0004 => 0,
             0xA461_0080..=0xA461_009F => self.read16_adc(addr),
             0xA413_FEC0..=0xA413_FEDF => self.rtc.read16(addr - 0xA413_FEC0),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.read16(addr),
+            0xA4CF_0000..=0xA4CF_00FF => {
+                if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
+                    let off = (addr - 0xA4CF_0000) & 0xFE;
+                    match off {
+                        // SD_INFO2 (+0x1E): bit 13 (SCLKDIVEN) ready when idle
+                        0x1E => self.sdhi_regs[(off >> 1) as usize] | 0x2000,
+                        _ => self.sdhi_regs[(off >> 1) as usize],
+                    }
+                } else {
+                    0
+                }
+            }
+            0xA4D8_0000..=0xA4D8_00FF => self.usb.read16(addr - 0xA4D8_0000),
             0xA408_0000..=0xA408_007F | 0xA414_0010..=0xA414_003F => self.intc.read16(addr),
             _ => {
                 let word = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
@@ -1428,6 +1534,12 @@ impl Bus {
             0xA44A_0000..=0xA44A_007F => self.cmt.read32(addr),
             0xA44D_0030..=0xA44D_00EF => self.etmu.read32(addr),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.read32(addr),
+            0xA4CF_0000..=0xA4CF_00FF => {
+                let hi = self.read16_mmio(addr) as u32;
+                let lo = self.read16_mmio(addr + 2) as u32;
+                (hi << 16) | lo
+            }
+            0xA4D8_0000..=0xA4D8_00FF => self.usb.read32(addr - 0xA4D8_0000),
             0xA414_0000..=0xA414_00FF => self.intc.read32(addr),
             _ => {
                 let v = self.mmio_fallback.get(&addr).copied().unwrap_or(0);
@@ -1475,22 +1587,44 @@ impl Bus {
         }
     }
 
+    #[inline]
+    fn dmac_ch_from_chcr(addr: u32) -> Option<u8> {
+        match addr.wrapping_sub(0xFE00_8000) {
+            0x2C => Some(0),
+            0x3C => Some(1),
+            0x4C => Some(2),
+            0x5C => Some(3),
+            0x7C => Some(4),
+            0x8C => Some(5),
+            _ => None,
+        }
+    }
+
     /// SH7305 DMAC (`0xFE00_8000..0xFE00_80FF`): channels at +0x20, +0x30, +0x40, +0x50, +0x70, +0x80.
     /// Executes synchronous DMA copy when `CHCR.DE` (bit 0) is enabled and `TE` (bit 1) is clear.
-    fn write32_dmac(&mut self, addr: u32, value: u32) {
-        self.mmio_fallback.insert(addr, value);
-        let off = addr - 0xFE00_8000;
-        // CHCR offsets for channels 0..5 are 0x2C, 0x3C, 0x4C, 0x5C, 0x7C, 0x8C
-        let Some(intevt) = (match off {
-            0x2C => Some(0x800u32),
-            0x3C => Some(0x820),
-            0x4C => Some(0x840),
-            0x5C => Some(0x860),
-            0x7C => Some(0xB80),
-            0x8C => Some(0xBA0),
-            _ => None,
-        }) else {
+    fn write32_dmac(&mut self, addr: u32, mut value: u32) {
+        let Some(ch) = Self::dmac_ch_from_chcr(addr) else {
+            self.mmio_fallback.insert(addr, value);
             return;
+        };
+        // Verified live on physical SH7305 silicon: CHCR.TE (bit 1) can only be cleared
+        // by writing 0 AFTER reading TE == 1.
+        let prev = self.mmio_fallback.get(&addr).copied().unwrap_or(0);
+        if (prev & 2) != 0 && (value & 2) == 0 {
+            if (self.dmac_te_read & (1 << ch)) != 0 {
+                self.dmac_te_read &= !(1 << ch);
+            } else {
+                value |= 2;
+            }
+        }
+        self.mmio_fallback.insert(addr, value);
+        let intevt = match ch {
+            0 => 0x800u32,
+            1 => 0x820,
+            2 => 0x840,
+            3 => 0x860,
+            4 => 0xB80,
+            _ => 0xBA0,
         };
         let de = (value & 1) != 0;
         let te = (value & 2) != 0;
@@ -1647,6 +1781,33 @@ impl Bus {
                 self.keysc.write8(addr - 0xA44B_0000, value);
                 self.sync_keysc_irq();
             }
+            0xA44C_0000..=0xA44C_002F => match addr - 0xA44C_0000 {
+                0x00 => self.pmu_ctrl0 = (self.pmu_ctrl0 & 0x00FF) | ((value as u16) << 8),
+                0x01 => self.pmu_ctrl0 = (self.pmu_ctrl0 & 0xFF00) | (value as u16),
+                0x04 => self.pmu_ctrl4 = (self.pmu_ctrl4 & 0x00FF) | ((value as u16) << 8),
+                0x05 => self.pmu_ctrl4 = (self.pmu_ctrl4 & 0xFF00) | (value as u16),
+                0x06 => self.pmu_ctrl6 = value,
+                0x20 => self.pmu_mode = value,
+                _ => {}
+            },
+            0xA4CF_0000..=0xA4CF_00FF => {
+                if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
+                    let idx = ((addr - 0xA4CF_0000) >> 1) as usize & 0x7F;
+                    if (addr & 1) == 0 {
+                        self.sdhi_regs[idx] = (self.sdhi_regs[idx] & 0x00FF) | ((value as u16) << 8);
+                    } else {
+                        self.sdhi_regs[idx] = (self.sdhi_regs[idx] & 0xFF00) | (value as u16);
+                    }
+                }
+            }
+            0xA4D8_0000..=0xA4D8_00FF => {
+                self.usb.write8(addr - 0xA4D8_0000, value);
+                if self.usb.is_irq_pending() {
+                    self.intc.raise(0xA20);
+                } else {
+                    self.intc.clear(0xA20);
+                }
+            }
             0xA413_FEC0..=0xA413_FEDF => {
                 self.rtc.write8(addr - 0xA413_FEC0, value);
                 self.sync_rtc_irqs();
@@ -1684,6 +1845,13 @@ impl Bus {
                 self.keysc.write16(addr - 0xA44B_0000, value);
                 self.sync_keysc_irq();
             }
+            0xA44C_0000..=0xA44C_002F => match addr - 0xA44C_0000 {
+                0x00 => self.pmu_ctrl0 = value,
+                0x04 => self.pmu_ctrl4 = value,
+                0x06 => {}
+                0x20 => self.pmu_mode = (value >> 8) as u8,
+                _ => {}
+            },
             0xA452_0000 => {
                 // RWTCNT requires 0x5A password in upper byte
                 if (value >> 8) == 0x5A {
@@ -1702,6 +1870,26 @@ impl Bus {
                 self.sync_rtc_irqs();
             }
             0xA4CB_0010..=0xA4CB_001F => self.bcd.write16(addr, value),
+            0xA4CF_0000..=0xA4CF_00FF => {
+                if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
+                    let off = (addr - 0xA4CF_0000) & 0xFE;
+                    if off == 0xE0 && (value & 1) == 0 {
+                        // SDHI SOFT_RST asserted (active-low)
+                        self.sdhi_regs.fill(0);
+        self.dmac_te_read = 0;
+                    } else {
+                        self.sdhi_regs[(off >> 1) as usize] = value;
+                    }
+                }
+            }
+            0xA4D8_0000..=0xA4D8_00FF => {
+                self.usb.write16(addr - 0xA4D8_0000, value);
+                if self.usb.is_irq_pending() {
+                    self.intc.raise(0xA20);
+                } else {
+                    self.intc.clear(0xA20);
+                }
+            }
             0xA408_0000..=0xA408_007F | 0xA414_0010..=0xA414_003F => self.intc.write16(addr, value),
             _ => {
                 let aligned = addr & !3;
@@ -1733,6 +1921,18 @@ impl Bus {
             0xA44A_0000..=0xA44A_007F => self.cmt.write32(addr, value),
             0xA44D_0030..=0xA44D_00EF => self.etmu.write32(addr, value),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.write32(addr, value),
+            0xA4CF_0000..=0xA4CF_00FF => {
+                self.write16_mmio(addr, (value >> 16) as u16);
+                self.write16_mmio(addr + 2, value as u16);
+            }
+            0xA4D8_0000..=0xA4D8_00FF => {
+                self.usb.write32(addr - 0xA4D8_0000, value);
+                if self.usb.is_irq_pending() {
+                    self.intc.raise(0xA20);
+                } else {
+                    self.intc.clear(0xA20);
+                }
+            }
             0xA414_0000..=0xA414_00FF => self.intc.write32(addr, value),
             _ => {
                 self.mmio_fallback.insert(addr, value);
@@ -2198,5 +2398,63 @@ mod tests {
         assert_eq!(bus.read16(0xA000_0022).unwrap(), b'R' as u16);
         assert_eq!(bus.read16(0xA000_0024).unwrap(), b'Y' as u16);
         bus.write16(0xA000_0000, 0x00F0).unwrap();
+    }
+
+    #[test]
+    fn dmac_clock_gating_and_te_read_before_clear() {
+        let mut bus = Bus::new();
+        // Gate DMAC OFF via MSTPCR0 bit 21 -> writes ignored and reads return 0
+        bus.write32(0xA415_0030, 1 << 21).unwrap();
+        bus.write32(0xFE00_8028, 4).unwrap();
+        assert_eq!(bus.read32(0xFE00_8028).unwrap(), 0);
+
+        // Un-gate DMAC and run a 4-byte copy
+        bus.write32(0xA415_0030, 0).unwrap();
+        bus.write32(0xA800_0100, 0xCAFE_BABE).unwrap();
+        bus.write16(0xFE00_8060, 0x0001).unwrap(); // DMAOR.DME = 1
+        bus.write32(0xFE00_8020, 0x0800_0100).unwrap();
+        bus.write32(0xFE00_8024, 0x0800_0200).unwrap();
+        bus.write32(0xFE00_8028, 1).unwrap();
+        bus.write32(0xFE00_802C, 0x0000_5411).unwrap(); // 4B inc/inc DE=1
+        assert_eq!(bus.read32(0xA800_0200).unwrap(), 0xCAFE_BABE);
+
+        // Writing 0 to CHCR0 WITHOUT reading TE==1 first must keep TE=1 (verified on SH7305 silicon)
+        bus.write32(0xFE00_802C, 0).unwrap();
+        assert_eq!(bus.read32(0xFE00_802C).unwrap() & 2, 2); // now TE==1 has been read
+        bus.write32(0xFE00_802C, 0).unwrap();
+        assert_eq!(bus.read32(0xFE00_802C).unwrap() & 2, 0); // now cleared
+    }
+
+    #[test]
+    fn mmu_ldtlb_preserves_urc_and_accesses_increment_urc() {
+        let mut bus = Bus::new();
+        bus.mmucr = (63 << 18) | (62 << 10) | 1; // URB=63, URC=62, AT=1
+        bus.pteh = 0x0200_0055;
+        bus.ptel = 0x0800_1000 | 0x0176;
+        bus.ldtlb();
+        // Verified on SH7305 silicon: LDTLB does not increment URC
+        assert_eq!((bus.mmucr >> 10) & 0x3F, 62);
+        // Accessing UTLB increments URC (wrapping 62 -> 0 at URB=63)
+        let _ = bus.read32(0x0200_0000);
+        assert_eq!((bus.mmucr >> 10) & 0x3F, 0);
+    }
+
+    #[test]
+    fn sdhi_clock_gating_and_pmu_registers() {
+        let mut bus = Bus::new();
+        // SDHI gated OFF by MSTPCR2 bit 17 -> reads 0
+        bus.write32(0xA415_0038, 1 << 17).unwrap();
+        bus.write16(0xA4CF_0020, 0x031D).unwrap();
+        assert_eq!(bus.read16(0xA4CF_0020).unwrap(), 0);
+        // Un-gate SDHI
+        bus.write32(0xA415_0038, 0).unwrap();
+        bus.write16(0xA4CF_0020, 0x031D).unwrap();
+        assert_eq!(bus.read16(0xA4CF_0020).unwrap(), 0x031D);
+
+        // PMU 0xA44C registers
+        bus.write16(0xA44C_0004, 0xC000).unwrap();
+        bus.write8(0xA44C_0006, 0x20).unwrap();
+        assert_eq!(bus.read16(0xA44C_0004).unwrap(), 0xC000);
+        assert_eq!(bus.read8(0xA44C_0006).unwrap(), 0x20);
     }
 }

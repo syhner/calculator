@@ -299,16 +299,16 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     // Single data transfer: MOVS.{W,L}
                     let as_reg = [4, 5, 2, 3][((op >> 8) & 3) as usize];
                     let dsp_name = match (op >> 4) & 0xF {
-                        0x4 => "a1g",
                         0x5 => "a1",
-                        0x6 => "a0g",
                         0x7 => "a0",
                         0x8 => "x0",
                         0x9 => "x1",
                         0xA => "y0",
                         0xB => "y1",
                         0xC => "m0",
-                        0xD => "m1",
+                        0xD => "a1g",
+                        0xE => "m1",
+                        0xF => "a0g",
                         _ => "dsp?",
                     };
                     let ea = match (op >> 2) & 3 {

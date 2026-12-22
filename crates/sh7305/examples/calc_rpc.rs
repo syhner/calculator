@@ -1670,6 +1670,24 @@ struct RpcResponse {
 
 impl UsbRpcClient {
     fn open() -> Result<Self, String> {
+        let mut last_err = String::new();
+        for attempt in 0..8 {
+            match Self::open_once() {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    last_err = e;
+                    if attempt < 7 && last_err.contains("No Casio") {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn open_once() -> Result<Self, String> {
         let api = LibusbApi::load()?;
         let mut ctx = std::ptr::null_mut();
         let rc = unsafe { (api.init)(&mut ctx) };
@@ -1816,6 +1834,7 @@ impl UsbRpcClient {
     }
 
     fn read_exact(&mut self, out: &mut [u8], timeout_ms: u32) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
         let mut filled = 0;
         while filled < out.len() {
             if self.rx_pos < self.rx_buf.len() {
@@ -1827,6 +1846,14 @@ impl UsbRpcClient {
                 filled += take;
                 continue;
             }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "USB bulk IN timed out after {filled}/{} bytes (device only sent ZLPs)",
+                    out.len()
+                ));
+            }
+            let rem_ms = deadline.duration_since(now).as_millis().clamp(1, u32::MAX as u128) as u32;
             let mut tmp = [0u8; 512];
             let mut transferred: c_int = 0;
             let rc = unsafe {
@@ -1836,7 +1863,7 @@ impl UsbRpcClient {
                     tmp.as_mut_ptr(),
                     tmp.len() as c_int,
                     &mut transferred,
-                    timeout_ms,
+                    rem_ms,
                 )
             };
             if rc != 0 {
@@ -2251,7 +2278,7 @@ fn run_live_probe(
     let _ = m.bus.write8(0xA44C_0006, 0x20);
     let _ = m.bus.write8(0xA44C_0020, 0x04);
     m.bus.ccr = 0x0000_0105; // match Casio OS live CCR (OCE=1, CB=1, ICE=1)
-    let _ = m.bus.write32(0xA415_0030, 0x000A_3086); // match Casio OS live MSTPCR0
+    let _ = m.bus.write32(0xA415_0030, 0x002A_3086); // match Casio OS live MSTPCR0 (DMAC bit 21 = 1)
     let _ = m.bus.write32(0xA415_0038, 0xF7EF_FF8F); // match Casio OS live MSTPCR2
     let entry = if (flags & EXEC_FLAG_UNCACHED) != 0 {
         code_base | 0x2000_0000
@@ -2273,8 +2300,11 @@ fn run_live_probe(
             break;
         }
         if m.cpu.last_illegal.is_some() {
-            emu_fault = Some(0x180);
-            break;
+            if m.cpu.vbr == 0 {
+                emu_fault = Some(0x180);
+                break;
+            }
+            m.cpu.last_illegal = None;
         }
         m.step_instruction();
     }
@@ -2605,6 +2635,9 @@ fn build_probe_dsp_basic() -> (Vec<u8>, Vec<String>) {
     emit_probe_rec(&mut a, &mut names, "DSP_Y0_RW", 0);
 
     // 2. Test 32-bit DSP PADD X0, Y0, A0:
+    // Clear DSR first so CS bits don't depend on prior runs
+    a.mov_imm(0, 0);
+    a.emit(0x406A); // lds r0, dsr
     // Word1 = 0xF800 (NOPX NOPY), Word2 = 0xA005 (PADD X0, Y0, A0)? Wait:
     // SH4AL-DSP PADD Sx, Sy, Dz encoding:
     //   1011_00_00_xx_yy_00_zz -> 0xB000 | (sx<<6) | (sy<<4) | dz (sx=0:X0, sy=0:Y0, dz=5:A0 -> 0xB005!)
@@ -3676,6 +3709,2486 @@ fn build_probe_wdt_scif_lcd() -> (Vec<u8>, Vec<String>) {
 }
 
 // ---------------------------------------------------------------------------
+// Differential CPU & SH4AL-DSP ISA Fuzzer (Live Silicon vs Emulator)
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+    /// Biased 32-bit value generator mixing tricky boundary constants with random values.
+    fn next_edge_u32(&mut self) -> u32 {
+        const EDGES: &[u32] = &[
+            0x0000_0000,
+            0x0000_0001,
+            0xFFFF_FFFF,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x0000_7FFF,
+            0x0000_8000,
+            0xFFFF_8000,
+            0xFFFF_7FFF,
+            0x0001_0000,
+            0xFFFF_0000,
+            0x0000_001F,
+            0xFFFF_FFE0,
+            0x0000_0020,
+            0xFFFF_FFE1,
+            0x5555_5555,
+            0xAAAA_AAAA,
+            0x1234_5678,
+            0x8765_4321,
+        ];
+        if self.next_usize(3) == 0 {
+            EDGES[self.next_usize(EDGES.len())]
+        } else {
+            self.next_u32()
+        }
+    }
+}
+
+struct CpuFuzzCase {
+    init_r: [u32; 4],
+    init_mach: u32,
+    init_macl: u32,
+    init_sr_flags: u32, // subset of M/Q/S/T (0x0303)
+    ua_off: u32,        // 0..4 unaligned offset for MOVUA.L
+    init_mem: [u32; 8], // 32 bytes of scratch RAM
+    ops: Vec<u16>,
+}
+
+fn gen_cpu_fuzz_case(rng: &mut Rng) -> CpuFuzzCase {
+    let init_r = [
+        rng.next_edge_u32(),
+        rng.next_edge_u32(),
+        rng.next_edge_u32(),
+        rng.next_edge_u32(),
+    ];
+    let init_mach = rng.next_edge_u32();
+    let init_macl = rng.next_edge_u32();
+    let mut init_sr_flags = 0u32;
+    if rng.next_usize(2) == 1 {
+        init_sr_flags |= 1 << 0; // T
+    }
+    if rng.next_usize(2) == 1 {
+        init_sr_flags |= 1 << 1; // S (MAC saturation)
+    }
+    if rng.next_usize(2) == 1 {
+        init_sr_flags |= 1 << 8; // Q
+    }
+    if rng.next_usize(2) == 1 {
+        init_sr_flags |= 1 << 9; // M
+    }
+    let ua_off = rng.next_u32() & 3;
+    let mut init_mem = [0u32; 8];
+    for slot in &mut init_mem {
+        *slot = rng.next_edge_u32();
+    }
+
+    let mut ops = Vec::with_capacity(12);
+    let mut mac_count = 0usize;
+    let mut ua_count = 0usize;
+    for _ in 0..12 {
+        let rn = rng.next_usize(4) as u16;
+        let rm = rng.next_usize(4) as u16;
+        let imm8 = (rng.next_u32() & 0xFF) as u16;
+        let op = match rng.next_usize(62) {
+            0 => 0x300C | (rn << 8) | (rm << 4),  // add rm, rn
+            1 => 0x300E | (rn << 8) | (rm << 4),  // addc rm, rn
+            2 => 0x300F | (rn << 8) | (rm << 4),  // addv rm, rn
+            3 => 0x7000 | (rn << 8) | imm8,       // add #imm, rn
+            4 => 0x3008 | (rn << 8) | (rm << 4),  // sub rm, rn
+            5 => 0x300A | (rn << 8) | (rm << 4),  // subc rm, rn
+            6 => 0x300B | (rn << 8) | (rm << 4),  // subv rm, rn
+            7 => 0x600B | (rn << 8) | (rm << 4),  // neg rm, rn
+            8 => 0x600A | (rn << 8) | (rm << 4),  // negc rm, rn
+            9 => 0x3000 | (rn << 8) | (rm << 4),  // cmp/eq rm, rn
+            10 => 0x8800 | imm8,                  // cmp/eq #imm, r0
+            11 => 0x3002 | (rn << 8) | (rm << 4), // cmp/hs rm, rn
+            12 => 0x3003 | (rn << 8) | (rm << 4), // cmp/ge rm, rn
+            13 => 0x3006 | (rn << 8) | (rm << 4), // cmp/hi rm, rn
+            14 => 0x3007 | (rn << 8) | (rm << 4), // cmp/gt rm, rn
+            15 => 0x4011 | (rn << 8),             // cmp/pz rn
+            16 => 0x4015 | (rn << 8),             // cmp/pl rn
+            17 => 0x200C | (rn << 8) | (rm << 4), // cmp/str rm, rn
+            18 => 0x2009 | (rn << 8) | (rm << 4), // and rm, rn
+            19 => 0x200B | (rn << 8) | (rm << 4), // or rm, rn
+            20 => 0x200A | (rn << 8) | (rm << 4), // xor rm, rn
+            21 => 0x6007 | (rn << 8) | (rm << 4), // not rm, rn
+            22 => 0x2008 | (rn << 8) | (rm << 4), // tst rm, rn
+            23 => 0xC900 | imm8,                  // and #imm, r0
+            24 => 0xCB00 | imm8,                  // or #imm, r0
+            25 => 0xCA00 | imm8,                  // xor #imm, r0
+            26 => 0xC800 | imm8,                  // tst #imm, r0
+            27 => 0x4000 | (rn << 8),             // shll rn
+            28 => 0x4001 | (rn << 8),             // shlr rn
+            29 => 0x4020 | (rn << 8),             // shal rn
+            30 => 0x4021 | (rn << 8),             // shar rn
+            31 => 0x4008 | (rn << 8),             // shll2 rn
+            32 => 0x4009 | (rn << 8),             // shlr2 rn
+            33 => 0x4018 | (rn << 8),             // shll8 rn
+            34 => 0x4019 | (rn << 8),             // shlr8 rn
+            35 => 0x4028 | (rn << 8),             // shll16 rn
+            36 => 0x4029 | (rn << 8),             // shlr16 rn
+            37 => 0x4004 | (rn << 8),             // rotl rn
+            38 => 0x4005 | (rn << 8),             // rotr rn
+            39 => 0x4024 | (rn << 8),             // rotcl rn
+            40 => 0x4025 | (rn << 8),             // rotcr rn
+            41 => 0x400C | (rn << 8) | (rm << 4), // shad rm, rn
+            42 => 0x400D | (rn << 8) | (rm << 4), // shld rm, rn
+            43 => 0x600E | (rn << 8) | (rm << 4), // exts.b rm, rn
+            44 => 0x600F | (rn << 8) | (rm << 4), // exts.w rm, rn
+            45 => 0x600C | (rn << 8) | (rm << 4), // extu.b rm, rn
+            46 => 0x600D | (rn << 8) | (rm << 4), // extu.w rm, rn
+            47 => 0x6008 | (rn << 8) | (rm << 4), // swap.b rm, rn
+            48 => 0x6009 | (rn << 8) | (rm << 4), // swap.w rm, rn
+            49 => 0x200D | (rn << 8) | (rm << 4), // xtrct rm, rn
+            50 => 0x200F | (rn << 8) | (rm << 4), // muls.w rm, rn
+            51 => 0x200E | (rn << 8) | (rm << 4), // mulu.w rm, rn
+            52 => 0x0007 | (rn << 8) | (rm << 4), // mul.l rm, rn
+            53 => 0x300D | (rn << 8) | (rm << 4), // dmuls.l rm, rn
+            54 => 0x3005 | (rn << 8) | (rm << 4), // dmulu.l rm, rn
+            55 => 0x2007 | (rn << 8) | (rm << 4), // div0s rm, rn
+            56 => 0x3004 | (rn << 8) | (rm << 4), // div1 rm, rn
+            57 => 0x0029 | (rn << 8),             // movt rn
+            58 => 0x4010 | (rn << 8),             // dt rn
+            59 => {
+                // MAC.W @r11+, @r12+ (2B stride) or MAC.L @r5+, @r7+ (4B stride) — keep alignments separate!
+                if mac_count < 3 {
+                    mac_count += 1;
+                    if rng.next_usize(2) == 0 { 0x4CBFu16 } else { 0x075Fu16 }
+                } else {
+                    0x0019 // div0u
+                }
+            }
+            60 => {
+                // MOVUA.L @r9, r0 or @r9+, r0 (unaligned!)
+                if ua_count < 3 {
+                    ua_count += 1;
+                    if rng.next_usize(2) == 0 { 0x49A9 } else { 0x49E9 }
+                } else {
+                    0x0028 // clrmac
+                }
+            }
+            _ => {
+                // TAS.B @r5, CLRS/SETS, CLRT/SETT, MOVLI/MOVCO
+                match rng.next_usize(7) {
+                    0 => 0x451B, // tas.b @r5
+                    1 => 0x0048, // clrs
+                    2 => 0x0058, // sets
+                    3 => 0x0008, // clrt
+                    4 => 0x0018, // sett
+                    5 => 0x0563, // movli.l @r5, r0
+                    _ => 0x0573, // movco.l r0, @r5
+                }
+            }
+        };
+        ops.push(op);
+    }
+
+    CpuFuzzCase {
+        init_r,
+        init_mach,
+        init_macl,
+        init_sr_flags,
+        ua_off,
+        init_mem,
+        ops,
+    }
+}
+
+fn build_cpu_fuzz_batch(cases: &[CpuFuzzCase]) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    // r8 = saved original SR (base with M/Q/S/T cleared in r10)
+    a.stc_sr(8);
+    a.mov_l_lit(0, !0x0000_0303u32);
+    a.mov_reg(8, 10);
+    a.and_reg(0, 10);
+
+    for c in cases {
+        // Initialize 32 bytes of scratch RAM at r6
+        for (wi, &val) in c.init_mem.iter().enumerate() {
+            a.mov_l_lit(0, val);
+            a.mov_l_store_disp(0, 6, wi as u16);
+        }
+        // Set r5 = r6, r7 = r6 + 16 (4B aligned), r11 = r6, r12 = r6 + 16 (2B aligned), r9 = r6 + ua_off
+        a.mov_reg(6, 5);
+        a.mov_reg(6, 7);
+        a.add_imm(7, 16);
+        a.mov_reg(6, 11);
+        a.mov_reg(7, 12);
+        a.mov_reg(6, 9);
+        if c.ua_off != 0 {
+            a.add_imm(9, c.ua_off as i8);
+        }
+        // Load MACH, MACL
+        a.mov_l_lit(0, c.init_mach);
+        a.emit(0x400A); // lds r0, mach
+        a.mov_l_lit(0, c.init_macl);
+        a.emit(0x401A); // lds r0, macl
+        // Set SR = r10 | init_sr_flags
+        a.mov_l_lit(0, c.init_sr_flags);
+        a.or_reg(10, 0);
+        a.ldc_sr(0);
+        // Load r0..r3
+        for reg in 0..4u16 {
+            a.mov_l_lit(reg, c.init_r[reg as usize]);
+        }
+        // Execute the 12 randomized instructions!
+        for &op in &c.ops {
+            a.emit(op);
+        }
+        // Store 8 output words: r0, r1, r2, r3, mach, macl, sr&0x0303, scratch[0]
+        a.mov_l_store_disp(0, 4, 0);
+        a.mov_l_store_disp(1, 4, 1);
+        a.mov_l_store_disp(2, 4, 2);
+        a.mov_l_store_disp(3, 4, 3);
+        a.emit(0x000A); // sts mach, r0
+        a.mov_l_store_disp(0, 4, 4);
+        a.emit(0x001A); // sts macl, r0
+        a.mov_l_store_disp(0, 4, 5);
+        a.stc_sr(0);
+        a.mov_l_lit(1, 0x0000_0303);
+        a.and_reg(1, 0);
+        a.mov_l_store_disp(0, 4, 6);
+        a.mov_l_load(6, 0);
+        a.mov_l_store_disp(0, 4, 7);
+        a.add_imm(4, 32);
+        a.maybe_flush_lits();
+    }
+
+    // Restore SR and callee-saved regs
+    a.ldc_sr(8);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    a.finish(0)
+}
+
+fn exec_in_emu(flags: u32, out_len: u32, code: &[u8]) -> (Vec<u32>, Option<u32>) {
+    let mut m = Machine::new();
+    let code_base: u32 = 0x8802_07C8;
+    let out_base: u32 = 0x8801_EFC0;
+    let scratch_base: u32 = 0x8801_FFC0;
+    let sp_init: u32 = 0x8801_E7B8;
+    let ret_sentinel: u32 = 0x8800_0000;
+
+    for (i, &b) in code.iter().enumerate() {
+        m.bus.write8(code_base + i as u32, b).expect("write emu code");
+    }
+    m.bus.ccr = 0x0000_0105;
+    let entry = if (flags & EXEC_FLAG_UNCACHED) != 0 {
+        code_base | 0x2000_0000
+    } else {
+        code_base
+    };
+    m.cpu.pc = entry;
+    m.cpu.pr = ret_sentinel;
+    m.cpu.r[4] = out_base;
+    m.cpu.r[5] = out_len;
+    m.cpu.r[6] = scratch_base;
+    m.cpu.r[7] = entry;
+    m.cpu.r[15] = sp_init;
+    m.cpu.sr = 0x4000_00F0;
+
+    let mut fault = None;
+    for _ in 0..5_000_000u64 {
+        if m.cpu.pc == ret_sentinel {
+            break;
+        }
+        if m.cpu.last_illegal.is_some() {
+            fault = Some(0x180);
+            break;
+        }
+        m.step_instruction();
+    }
+    let words = (out_len / 4) as usize;
+    let mut out = vec![0u32; words];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = m.bus.read32(out_base + (i as u32) * 4).unwrap_or(0);
+    }
+    (out, fault)
+}
+
+fn run_fuzz_cpu(batches: usize, seed: u64, emu_only: bool) {
+    const CASES_PER_BATCH: usize = 40;
+    let mut rng = Rng::new(seed);
+    let mut client = if emu_only {
+        None
+    } else {
+        Some(UsbRpcClient::open().unwrap_or_else(|e| {
+            eprintln!("USB Error: {e}");
+            process::exit(1);
+        }))
+    };
+
+    let mut total_cases = 0usize;
+    let mut total_ops = 0usize;
+    let mut total_diffs = 0usize;
+    const WORD_NAMES: [&str; 8] = ["R0", "R1", "R2", "R3", "MACH", "MACL", "SR_MQST", "MEM0"];
+
+    for b in 0..batches {
+        let cases: Vec<CpuFuzzCase> = (0..CASES_PER_BATCH).map(|_| gen_cpu_fuzz_case(&mut rng)).collect();
+        let code = build_cpu_fuzz_batch(&cases);
+        assert!(
+            code.len() as u32 <= MAX_PAYLOAD - 16,
+            "fuzz batch code {} exceeds MAX_PAYLOAD",
+            code.len()
+        );
+        let out_len = (CASES_PER_BATCH * 8 * 4) as u32;
+        let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC, out_len, &code);
+        assert!(emu_fault.is_none(), "CPU fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+
+        total_cases += cases.len();
+        total_ops += cases.len() * 12;
+
+        if let Some(c) = &mut client {
+            let resp = c
+                .exec(EXEC_FLAG_CATCH_EXC, out_len, &code)
+                .unwrap_or_else(|e| panic!("USB EXEC batch {b} failed: {e}"));
+            if resp.status == STATUS_EXEC_EXCEPTION {
+                let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
+                let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
+                let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
+                panic!("CPU fuzz batch {b} caught SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+            }
+            assert_eq!(resp.status, STATUS_OK);
+            let real_out: Vec<u32> = resp
+                .payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&ch| u32::from_be_bytes(ch))
+                .collect();
+
+            for (ci, case) in cases.iter().enumerate() {
+                let base = ci * 8;
+                let mut case_diff = false;
+                for w in 0..8 {
+                    if real_out[base + w] != emu_out[base + w] {
+                        case_diff = true;
+                        break;
+                    }
+                }
+                if case_diff {
+                    total_diffs += 1;
+                    if total_diffs <= 10 {
+                        println!(
+                            "DIFF batch={b} case={ci} init R=[{:08X},{:08X},{:08X},{:08X}] MACH={:08X} MACL={:08X} SR={:04X} ua={}",
+                            case.init_r[0],
+                            case.init_r[1],
+                            case.init_r[2],
+                            case.init_r[3],
+                            case.init_mach,
+                            case.init_macl,
+                            case.init_sr_flags,
+                            case.ua_off
+                        );
+                        for (oi, &op) in case.ops.iter().enumerate() {
+                            println!(
+                                "    [{oi:02}] 0x{op:04X}  {}",
+                                sh7305::disasm::disassemble(op, 0)
+                            );
+                        }
+                        for w in 0..8 {
+                            let r = real_out[base + w];
+                            let e = emu_out[base + w];
+                            if r != e {
+                                println!("    {:<8} REAL=0x{r:08X}  EMU=0x{e:08X}", WORD_NAMES[w]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if emu_only {
+        println!("CPU fuzz (EMU ONLY): {total_cases} cases ({total_ops} insns) across {batches} batches OK (0 faults)");
+    } else {
+        println!(
+            "=== CPU Differential Fuzz: {total_cases} cases ({total_ops} insns, seed={seed}) -> {total_diffs} cases differed ==="
+        );
+    }
+}
+
+struct DspFuzzCase {
+    init_a0: u32,
+    init_a0g: u8,
+    init_a1: u32,
+    init_a1g: u8,
+    init_x0: u32,
+    init_x1: u32,
+    init_y0: u32,
+    init_y1: u32,
+    init_m0: u32,
+    init_m1: u32,
+    init_dsr: u32,
+    sat: bool,
+    /// List of `(op1, Option<op2>)`: 16-bit MOVS/MOVXY or 32-bit `0xF8xx + op2`.
+    ops: Vec<(u16, Option<u16>)>,
+}
+
+fn gen_dsp_fuzz_case(rng: &mut Rng) -> DspFuzzCase {
+    let edge_dsp = |rng: &mut Rng| -> u32 {
+        if rng.next_usize(4) == 0 {
+            // Small upper-16 shift/fractional edge values
+            const DSP_EDGES: &[u32] = &[
+                0x0000_0000,
+                0x0001_0000,
+                0xFFFF_0000,
+                0x7FFF_0000,
+                0x8000_0000,
+                0x7FFF_FFFF,
+                0x8000_0000,
+                0x0003_0000,
+                0xFFFD_0000,
+                0x0010_0000,
+                0xFFF0_0000,
+                0x4000_0000,
+                0xC000_0000,
+            ];
+            DSP_EDGES[rng.next_usize(DSP_EDGES.len())]
+        } else {
+            rng.next_edge_u32()
+        }
+    };
+    let init_a0 = edge_dsp(rng);
+    let init_a0g = if rng.next_usize(3) == 0 {
+        rng.next_u32() as u8
+    } else if (init_a0 as i32) < 0 {
+        0xFF
+    } else {
+        0x00
+    };
+    let init_a1 = edge_dsp(rng);
+    let init_a1g = if rng.next_usize(3) == 0 {
+        rng.next_u32() as u8
+    } else if (init_a1 as i32) < 0 {
+        0xFF
+    } else {
+        0x00
+    };
+    let init_x0 = edge_dsp(rng);
+    let init_x1 = edge_dsp(rng);
+    let init_y0 = edge_dsp(rng);
+    let init_y1 = edge_dsp(rng);
+    let init_m0 = edge_dsp(rng);
+    let init_m1 = edge_dsp(rng);
+    // DSR: valid CS (bits 3..1 = 0..=5), DC (bit 0)
+    let cs = (rng.next_usize(6) as u32) << 1;
+    let dc = rng.next_u32() & 1;
+    let init_dsr = cs | dc;
+    let sat = rng.next_usize(2) == 1;
+
+    // Valid Dz destinations for ALU: A1(5), A0(7), X0(8), X1(9), Y0(A), Y1(B), M0(C), M1(E)
+    const ALU_DZ: &[u16] = &[0x5, 0x7, 0x8, 0x9, 0xA, 0xB, 0xC, 0xE];
+    let mut ops = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let xx = (rng.next_usize(4) as u16) << 6;
+        let yy = (rng.next_usize(4) as u16) << 4;
+        let dz = ALU_DZ[rng.next_usize(ALU_DZ.len())];
+        let cond = ((rng.next_usize(3) + 1) as u16) << 8; // 1=uncond, 2=DCT, 3=DCF
+        let item = match rng.next_usize(24) {
+            0 => (0xF800, Some(0xB000 | xx | yy | dz)),           // PADDC
+            1 => (0xF800, Some(0xB000 | cond | xx | yy | dz)),    // PADD (uncond/DCT/DCF)
+            2 => (0xF800, Some(0xA000 | xx | yy | dz)),           // PSUBC
+            3 => (0xF800, Some(0xA000 | cond | xx | yy | dz)),    // PSUB Sx, Sy, Dz
+            4 => (0xF800, Some(0x8400 | cond | xx | yy | dz)),    // PSUB Sy, Sx, Dz
+            5 => (0xF800, Some(0x9400 | cond | xx | yy | dz)),    // PAND
+            6 => (0xF800, Some(0xA400 | cond | xx | yy | dz)),    // PXOR
+            7 => (0xF800, Some(0xB400 | cond | xx | yy | dz)),    // POR
+            8 => (0xF800, Some(0x8C00 | cond | dz)),              // PCLR
+            9 => (0xF800, Some(0x8800 | xx | dz)),                // PABS Sx, Dz
+            10 => (0xF800, Some(0xA800 | yy | dz)),               // PABS Sy, Dz
+            11 => (0xF800, Some(0x8800 | cond | xx | dz)),        // PDEC Sx, Dz
+            12 => (0xF800, Some(0xA800 | cond | yy | dz)),        // PDEC Sy, Dz
+            13 => (0xF800, Some(0x9800 | cond | xx | dz)),        // PINC Sx, Dz
+            14 => (0xF800, Some(0xB800 | cond | yy | dz)),        // PINC Sy, Dz
+            15 => (0xF800, Some(0x9000 | cond | xx | yy | dz)),   // PSHA Sx, Sy, Dz
+            16 => (0xF800, Some(0x9C00 | cond | xx | dz)),        // PDMSB Sx, Dz
+            17 => (0xF800, Some(0xBC00 | cond | yy | dz)),        // PDMSB Sy, Dz
+            18 => (0xF800, Some(0xC800 | cond | xx | dz)),        // PNEG Sx, Dz
+            19 => (0xF800, Some(0xD800 | cond | xx | dz)),        // PCOPY Sx, Dz
+            20 => (0xF800, Some(0x8000 | cond | xx | yy | dz)),   // PSHL Sx, Sy, Dz
+            21 => {
+                // PSHL #imm / PSHA #imm (limit imm to -16..=16)
+                let sh = ((rng.next_usize(33) as i32) - 16) as u16 & 0x7F;
+                let arith = if rng.next_usize(2) == 0 { 0x0000 } else { 0x1000 };
+                (0xF800, Some(arith | (sh << 4) | dz))
+            }
+            22 => {
+                // PMULS (0x4xxx) / PSUB+PMULS (0x6xxx) / PADD+PMULS (0x7xxx)
+                let ee = (rng.next_usize(4) as u16) << 10;
+                let ff = (rng.next_usize(4) as u16) << 8;
+                let dg = (rng.next_usize(2) as u16) << 2;
+                let du = rng.next_usize(4) as u16;
+                let op2 = match rng.next_usize(3) {
+                    0 => 0x4000 | ee | ff | dg, // pure PMULS: bits 7..3,1..0 = 0
+                    1 => 0x6000 | ee | ff | xx | yy | dg | du,
+                    _ => 0x7000 | ee | ff | xx | yy | dg | du,
+                };
+                (0xF800, Some(op2))
+            }
+            _ => {
+                // MOVS.W / MOVS.L load/store via @r2 (r2 = scratch_buf, 4B aligned)
+                let ds = ALU_DZ[rng.next_usize(ALU_DZ.len())];
+                let is_long = (rng.next_usize(2) as u16) << 1;
+                let is_store = rng.next_usize(2) as u16;
+                // AA=2 (r2), MM=1 (@r2) -> 0xF604 | (ds<<4) | is_long | is_store
+                (0xF604 | (ds << 4) | is_long | is_store, None)
+            }
+        };
+        ops.push(item);
+    }
+
+    DspFuzzCase {
+        init_a0,
+        init_a0g,
+        init_a1,
+        init_a1g,
+        init_x0,
+        init_x1,
+        init_y0,
+        init_y1,
+        init_m0,
+        init_m1,
+        init_dsr,
+        sat,
+        ops,
+    }
+}
+
+fn build_dsp_fuzz_batch(cases: &[DspFuzzCase]) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(14, 15);
+
+    a.stc_sr(8); // saved original SR
+    a.mov_l_lit(0, !0x0000_0002u32); // clear S bit in base
+    a.mov_reg(8, 9);
+    a.and_reg(0, 9);
+    a.mov_l_lit(0, 0x0000_1000); // DSP=1
+    a.or_reg(0, 9); // r9 = base SR with DSP=1, S=0
+    a.mov_reg(4, 14); // r14 = out_ptr
+    a.mov_reg(6, 2); // r2 = scratch_buf (for MOVS load/store)
+
+    for c in cases {
+        // Set SR = r9 | (sat ? 2 : 0)
+        a.mov_reg(9, 0);
+        if c.sat {
+            a.mov_imm(1, 2);
+            a.or_reg(1, 0);
+        }
+        a.ldc_sr(0);
+
+        // Initialize scratch word for MOVS
+        a.mov_l_lit(0, c.init_x0 ^ c.init_y0);
+        a.mov_l_store(0, 2);
+
+        // Load A0(7), A0G(F), A1(5), A1G(D), X0(8), X1(9), Y0(A), Y1(B), M0(C), M1(E), DSR
+        a.mov_l_lit(0, c.init_a0);
+        a.emit(0x407A); // lds r0, a0
+        a.mov_l_lit(0, c.init_a0g as u32);
+        a.mov_l_store(0, 2);
+        a.emit(0xF6F6); // movs.l @r2, a0g (ds=0xF)
+        a.mov_l_lit(0, c.init_a1);
+        a.mov_l_store(0, 2);
+        a.emit(0xF656); // movs.l @r2, a1 (ds=0x5)
+        a.mov_l_lit(0, c.init_a1g as u32);
+        a.mov_l_store(0, 2);
+        a.emit(0xF6D6); // movs.l @r2, a1g (ds=0xD)
+        a.mov_l_lit(0, c.init_x0);
+        a.emit(0x408A); // x0
+        a.mov_l_lit(0, c.init_x1);
+        a.emit(0x409A); // x1
+        a.mov_l_lit(0, c.init_y0);
+        a.emit(0x40AA); // y0
+        a.mov_l_lit(0, c.init_y1);
+        a.emit(0x40BA); // y1
+        a.mov_l_lit(0, c.init_m0);
+        a.mov_l_store(0, 2);
+        a.emit(0xF6C6); // movs.l @r2, m0 (ds=0xC)
+        a.mov_l_lit(0, c.init_m1);
+        a.mov_l_store(0, 2);
+        a.emit(0xF6E6); // movs.l @r2, m1 (ds=0xE)
+        a.mov_l_lit(0, c.init_dsr);
+        a.emit(0x406A); // lds r0, dsr
+
+        // Execute randomized DSP sequence!
+        for &(op1, op2) in &c.ops {
+            a.emit(op1);
+            if let Some(o2) = op2 {
+                a.emit(o2);
+            }
+        }
+
+        // Dump 11 words: A0, A0G, A1, A1G, X0, X1, Y0, Y1, M0, M1, DSR
+        a.emit(0x007A); // sts a0, r0
+        a.mov_l_store_disp(0, 14, 0);
+        a.emit(0xF6F7); // movs.l a0g, @r2 (ds=0xF)
+        a.mov_l_load(2, 0);
+        a.mov_l_store_disp(0, 14, 1);
+        a.emit(0xF657); // movs.l a1, @r2 (ds=0x5)
+        a.mov_l_load(2, 0);
+        a.mov_l_store_disp(0, 14, 2);
+        a.emit(0xF6D7); // movs.l a1g, @r2 (ds=0xD)
+        a.mov_l_load(2, 0);
+        a.mov_l_store_disp(0, 14, 3);
+        a.emit(0x008A); // x0
+        a.mov_l_store_disp(0, 14, 4);
+        a.emit(0x009A); // x1
+        a.mov_l_store_disp(0, 14, 5);
+        a.emit(0x00AA); // y0
+        a.mov_l_store_disp(0, 14, 6);
+        a.emit(0x00BA); // y1
+        a.mov_l_store_disp(0, 14, 7);
+        a.emit(0xF6C7); // m0 (ds=0xC)
+        a.mov_l_load(2, 0);
+        a.mov_l_store_disp(0, 14, 8);
+        a.emit(0xF6E7); // m1 (ds=0xE)
+        a.mov_l_load(2, 0);
+        a.mov_l_store_disp(0, 14, 9);
+        a.emit(0x006A); // dsr
+        a.mov_l_store_disp(0, 14, 10);
+        a.add_imm(14, 44);
+        a.maybe_flush_lits();
+    }
+
+    a.ldc_sr(8);
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    a.finish(0)
+}
+
+fn run_fuzz_dsp(batches: usize, seed: u64, emu_only: bool) {
+    const CASES_PER_BATCH: usize = 24;
+    let mut rng = Rng::new(seed);
+    let mut client = if emu_only {
+        None
+    } else {
+        Some(UsbRpcClient::open().unwrap_or_else(|e| {
+            eprintln!("USB Error: {e}");
+            process::exit(1);
+        }))
+    };
+
+    let mut total_cases = 0usize;
+    let mut total_ops = 0usize;
+    let mut total_diffs = 0usize;
+    const WORD_NAMES: [&str; 11] = ["A0", "A0G", "A1", "A1G", "X0", "X1", "Y0", "Y1", "M0", "M1", "DSR"];
+
+    for b in 0..batches {
+        let cases: Vec<DspFuzzCase> = (0..CASES_PER_BATCH).map(|_| gen_dsp_fuzz_case(&mut rng)).collect();
+        let code = build_dsp_fuzz_batch(&cases);
+        assert!(
+            code.len() as u32 <= MAX_PAYLOAD - 16,
+            "DSP fuzz batch code {} exceeds MAX_PAYLOAD",
+            code.len()
+        );
+        let out_len = (CASES_PER_BATCH * 11 * 4) as u32;
+        let (emu_out, emu_fault) = exec_in_emu(EXEC_FLAG_CATCH_EXC, out_len, &code);
+        assert!(emu_fault.is_none(), "DSP fuzz batch {b} faulted in emulator: {emu_fault:X?}");
+
+        total_cases += cases.len();
+        total_ops += cases.len() * 6;
+
+        if let Some(c) = &mut client {
+            let resp = c
+                .exec(EXEC_FLAG_CATCH_EXC, out_len, &code)
+                .unwrap_or_else(|e| panic!("USB EXEC DSP batch {b} failed: {e}"));
+            if resp.status == STATUS_EXEC_EXCEPTION {
+                let expevt = u32::from_be_bytes(resp.payload[0..4].try_into().unwrap());
+                let tea = u32::from_be_bytes(resp.payload[4..8].try_into().unwrap());
+                let spc = u32::from_be_bytes(resp.payload[8..12].try_into().unwrap());
+                panic!("DSP fuzz batch {b} caught SILICON EXCEPTION: EXPEVT=0x{expevt:X} TEA=0x{tea:08X} SPC=0x{spc:08X}");
+            }
+            assert_eq!(resp.status, STATUS_OK);
+            let real_out: Vec<u32> = resp
+                .payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&ch| u32::from_be_bytes(ch))
+                .collect();
+
+            for (ci, case) in cases.iter().enumerate() {
+                let base = ci * 11;
+                let mut case_diff = false;
+                for w in 0..11 {
+                    if real_out[base + w] != emu_out[base + w] {
+                        case_diff = true;
+                        break;
+                    }
+                }
+                if case_diff {
+                    total_diffs += 1;
+                    if total_diffs <= 12 {
+                        println!(
+                            "DIFF batch={b} case={ci} sat={} DSR={:02X} A0={:02X}:{:08X} A1={:02X}:{:08X} X=[{:08X},{:08X}] Y=[{:08X},{:08X}] M=[{:08X},{:08X}]",
+                            case.sat as u8, case.init_dsr, case.init_a0g, case.init_a0, case.init_a1g, case.init_a1,
+                            case.init_x0, case.init_x1, case.init_y0, case.init_y1, case.init_m0, case.init_m1
+                        );
+                        for (oi, &(op1, op2)) in case.ops.iter().enumerate() {
+                            if let Some(o2) = op2 {
+                                println!("    [{oi:02}] 0x{op1:04X}_{o2:04X}");
+                            } else {
+                                println!("    [{oi:02}] 0x{op1:04X}  {}", sh7305::disasm::disassemble(op1, 0));
+                            }
+                        }
+                        for w in 0..11 {
+                            let r = real_out[base + w];
+                            let e = emu_out[base + w];
+                            if r != e {
+                                println!("    {:<4} REAL=0x{r:08X}  EMU=0x{e:08X}", WORD_NAMES[w]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if emu_only {
+        println!("DSP fuzz (EMU ONLY): {total_cases} cases ({total_ops} ops) across {batches} batches OK (0 faults)");
+    } else {
+        println!(
+            "=== DSP Differential Fuzz: {total_cases} cases ({total_ops} ops, seed={seed}) -> {total_diffs} cases differed ==="
+        );
+    }
+}
+
+/// Targeted probe covering every SH4AL-DSP ALU/MAC/shift/MOVX/MOVY/MOD op against real silicon.
+fn build_probe_dsp_ops() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    // Save SR in r13, enable SR.DSP (bit 12), save out_buf in r14, scratch in r12
+    a.stc_sr(13);
+    a.mov_l_lit(0, 0x0000_1000);
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.mov_reg(4, 14); // r14 = out_buf
+    a.mov_reg(6, 12); // r12 = scratch_buf
+
+    // Helper: set X0=0x0F0F_1234, Y0=0x00FF_5678, A0=0x8000_1111, DSR=0x0001 (DC=1)
+    let emit_setup_dsp = |a: &mut Asm| {
+        a.mov_l_lit(0, 0x0F0F_1234);
+        a.emit(0x408A); // lds r0, x0
+        a.mov_l_lit(0, 0x00FF_5678);
+        a.emit(0x40AA); // lds r0, y0
+        a.mov_l_lit(0, 0x8000_1111);
+        a.emit(0x407A); // lds r0, a0
+        a.mov_imm(0, 1);
+        a.emit(0x406A); // lds r0, dsr (DC=1, CS=0)
+    };
+    let emit_rec_r14 = |a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16| {
+        let idx = names.len();
+        names.push(name.to_string());
+        if idx < 16 {
+            a.mov_l_store_disp(reg, 14, idx as u16);
+        } else {
+            a.mov_l_lit(3, (idx * 4) as u32);
+            a.add_reg(14, 3);
+            a.mov_l_store(reg, 3);
+        }
+    };
+
+    // Test key 32-bit DSP ALU op2 encodings on (X0=0x0F0F1234, Y0=0x00FF5678, A0=0x80001111, DC=1):
+    for (label, op2) in [
+        ("OP_B007_PADDC", 0xB007u16),
+        ("OP_B107_PADD", 0xB107),
+        ("OP_A007_PSUBC", 0xA007),
+        ("OP_A107_PSUB", 0xA107),
+        ("OP_9507_PAND", 0x9507),
+        ("OP_A507_PXOR", 0xA507),
+        ("OP_B507_POR", 0xB507),
+        ("OP_8D07_PCLR", 0x8D07),
+        ("OP_8507_PDEC", 0x8507),
+        ("OP_8907_PABS", 0x8907),
+        ("OP_9107_PSHR", 0x9107),
+        ("OP_9907_PINC", 0x9907),
+        ("OP_9D07_PDMSB", 0x9D07),
+        ("OP_AD07_PCOPY", 0xAD07),
+        ("OP_C907_PNEG", 0xC907),
+        ("OP_0047_PSHL_P4", 0x0047), // PSHL #4, A0
+        ("OP_1047_PSHA_P4", 0x1047), // PSHA #4, A0
+        ("OP_07C7_PSHL_M4", 0x07C7), // PSHL #-4, A0
+        ("OP_17C7_PSHA_M4", 0x17C7), // PSHA #-4, A0
+        ("OP_7005_PADD_PMULS", 0x7005), // PADD X0,Y0,A1 + PMULS X0,Y0,M1
+        ("OP_6001_PSUB_PMULS", 0x6001), // PSUB X0,Y0,A0 + PMULS X0,Y0,M0
+    ] {
+        emit_setup_dsp(&mut a);
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x007A); // sts a0, r0
+        emit_rec_r14(&mut a, &mut names, label, 0);
+        a.maybe_flush_lits();
+    }
+
+    // Also record DSR after PADD and after PDMSB(X0=0x0F0F1234) and after PSHL/PSHA
+    emit_setup_dsp(&mut a);
+    a.emit(0xF800);
+    a.emit(0xB107); // PADD
+    a.emit(0x006A); // sts dsr, r0
+    emit_rec_r14(&mut a, &mut names, "DSR_AFTER_PADD", 0);
+
+    // Test DCT (cond=2) & DCF (cond=3) with DC=1 (DCT executes, DCF skips)
+    emit_setup_dsp(&mut a);
+    a.emit(0xF800);
+    a.emit(0xB207); // DCT PADD X0, Y0, A0 (DC=1 -> executes!)
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "DCT_PADD_WHEN_DC1", 0);
+    emit_setup_dsp(&mut a);
+    a.emit(0xF800);
+    a.emit(0xB307); // DCF PADD X0, Y0, A0 (DC=1 -> skipped, A0 stays 0x80001111!)
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "DCF_PADD_WHEN_DC1", 0);
+
+    // Test MOVX.W @r4+, X0 and MOVY.W @r6+, Y0 (0xF00A = ix=2, iy=2, Ax=r4, Ay=r6, da=0 -> X0/Y0 loads!)
+    // Put known 16-bit values in scratch RAM: [0x1111, 0x2222, 0x3333, 0x4444] at r12, [0x5555, 0x6666] at r12+16
+    a.mov_l_lit(0, 0x1111_2222);
+    a.mov_l_store_disp(0, 12, 0);
+    a.mov_l_lit(0, 0x3333_4444);
+    a.mov_l_store_disp(0, 12, 1);
+    a.mov_l_lit(0, 0x5555_6666);
+    a.mov_l_store_disp(0, 12, 4);
+    a.mov_reg(12, 4); // r4 = scratch_buf
+    a.mov_reg(12, 6);
+    a.add_imm(6, 16); // r6 = scratch_buf + 16
+    a.emit(0xF00A); // movx.w @r4+, x0 ; movy.w @r6+, y0
+    a.emit(0x008A); // sts x0, r0
+    emit_rec_r14(&mut a, &mut names, "MOVXY_X0", 0);
+    a.emit(0x00AA); // sts y0, r0
+    emit_rec_r14(&mut a, &mut names, "MOVXY_Y0", 0);
+    a.mov_reg(4, 0);
+    a.sub_reg(12, 0);
+    emit_rec_r14(&mut a, &mut names, "MOVXY_R4_DELTA", 0);
+
+    // Test MOD modulo addressing (DMX=1, MS=r12&0xFFFF, ME=(r12+2)&0xFFFF): 2x movx.w @r4+, x0 wraps r4 back to r12!
+    a.mov_reg(12, 4);
+    a.mov_l_lit(1, 0x0000_FFFF);
+    a.mov_reg(12, 0);
+    a.and_reg(1, 0); // MS = r12 & 0xFFFF
+    a.mov_reg(0, 2);
+    a.add_imm(2, 2); // ME = MS + 2
+    a.shll8(2);
+    a.shll8(2);
+    a.or_reg(2, 0);
+    a.emit(0x405E); // ldc r0, mod
+    a.mov_l_lit(0, 0x0000_1800); // DSP=1 | DMX=1 (bit 11)
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.emit(0xF008); // movx.w @r4+, x0 (r4 -> r12+2)
+    a.emit(0xF008); // movx.w @r4+, x0 (r4 == ME -> wraps back to r12!)
+    a.mov_reg(4, 0);
+    a.sub_reg(12, 0);
+    emit_rec_r14(&mut a, &mut names, "MOD_DMX_WRAP_DELTA", 0);
+
+    // Restore SR and callee-saved regs
+    // Restore XRAM/YRAM and SR
+    a.ldc_sr(13);
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Second targeted SH4AL-DSP probe: discovers exact encodings for remaining ALU ops,
+/// PADD/PSUB+PMULS destination bits, XRAM/YRAM MOVX/MOVY, and MOD register layout.
+fn build_probe_dsp_ops2() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    a.stc_sr(13);
+    a.mov_l_lit(0, 0x0000_1000);
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.mov_reg(4, 14); // out_buf
+    a.mov_reg(6, 12); // scratch_buf
+
+    let emit_rec_r14 = |a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16| {
+        let idx = names.len();
+        names.push(name.to_string());
+        if idx < 16 {
+            a.mov_l_store_disp(reg, 14, idx as u16);
+        } else {
+            a.mov_l_lit(3, (idx * 4) as u32);
+            a.add_reg(14, 3);
+            a.mov_l_store(reg, 3);
+        }
+    };
+
+    // Helper: X0=0xFF00_1234 (negative!), Y0=0x0002_5678 (shift=+2), A0=0x1111_2222, A1=0x3333_4444
+    let emit_setup2 = |a: &mut Asm| {
+        a.mov_l_lit(0, 0xFF00_1234);
+        a.emit(0x408A); // x0
+        a.mov_l_lit(0, 0x0002_5678);
+        a.emit(0x40AA); // y0
+        a.mov_l_lit(0, 0x1111_2222);
+        a.emit(0x407A); // a0
+        a.mov_l_lit(0, 0x3333_4444);
+        a.mov_l_store(0, 12);
+        a.mov_reg(12, 2);
+        a.emit(0xF656); // movs.l @r2, a1
+        a.mov_imm(0, 0);
+        a.emit(0x406A); // dsr = 0
+    };
+
+    // Probe top2=2/3 candidate ALU op2 values (read A0 after each):
+    // 0x8107 (PSHL/PSHA?), 0x8807 (PABS?), 0xA907, 0xB907, 0xBD07, 0xC107, 0xC507, 0xCD07, 0xD107, 0xD507, 0xD907, 0xDD07
+    for (label, op2) in [
+        ("OP_8107", 0x8107u16),
+        ("OP_8807", 0x8807),
+        ("OP_A807", 0xA807),
+        ("OP_A907", 0xA907),
+        ("OP_B907", 0xB907),
+        ("OP_BD07", 0xBD07),
+        ("OP_C107", 0xC107),
+        ("OP_C507", 0xC507),
+        ("OP_CD07", 0xCD07),
+        ("OP_D107", 0xD107),
+        ("OP_D507", 0xD507),
+        ("OP_D907", 0xD907),
+        ("OP_DD07", 0xDD07),
+    ] {
+        emit_setup2(&mut a);
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x007A); // sts a0, r0
+        emit_rec_r14(&mut a, &mut names, label, 0);
+        a.maybe_flush_lits();
+    }
+
+    // Check dual PMULS + PADD/PSUB: 0x7005 (check A0, A1, M0, M1) & 0x7001 (check A0, A1, M0, M1)
+    // Use X0=0x4000_0000, Y0=0x2000_0000, A0=0x1111_1111, A1=0x2222_2222
+    a.mov_l_lit(0, 0x4000_0000);
+    a.emit(0x408A); // x0
+    a.mov_l_lit(0, 0x2000_0000);
+    a.emit(0x40AA); // y0
+    a.mov_l_lit(0, 0x1111_1111);
+    a.emit(0x407A); // a0
+    a.mov_l_lit(0, 0x2222_2222);
+    a.mov_l_store(0, 12);
+    a.mov_reg(12, 2);
+    a.emit(0xF656); // a1 = 0x2222_2222
+    a.emit(0xF800);
+    a.emit(0x7000); // PADD+PMULS bits 3..0 = 0
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "DUAL_7000_A0", 0);
+    a.emit(0xF657); // movs.l a1, @r2
+    a.mov_l_load(2, 0);
+    emit_rec_r14(&mut a, &mut names, "DUAL_7000_A1", 0);
+    a.emit(0xF6C7); // movs.l m0, @r2
+    a.mov_l_load(2, 0);
+    emit_rec_r14(&mut a, &mut names, "DUAL_7000_M0", 0);
+    a.emit(0xF6D7); // movs.l m1, @r2
+    a.mov_l_load(2, 0);
+    emit_rec_r14(&mut a, &mut names, "DUAL_7000_M1", 0);
+
+    // Also test 0x7001, 0x7002, 0x7003 -> check A0 and A1!
+    for (label_a0, label_a1, op2) in [
+        ("DUAL_7001_A0", "DUAL_7001_A1", 0x7001u16),
+        ("DUAL_7002_A0", "DUAL_7002_A1", 0x7002),
+        ("DUAL_7003_A0", "DUAL_7003_A1", 0x7003),
+    ] {
+        a.mov_l_lit(0, 0x1111_1111);
+        a.emit(0x407A);
+        a.mov_l_lit(0, 0x2222_2222);
+        a.mov_l_store(0, 2);
+        a.emit(0xF656);
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x007A);
+        emit_rec_r14(&mut a, &mut names, label_a0, 0);
+        a.emit(0xF657);
+        a.mov_l_load(2, 0);
+        emit_rec_r14(&mut a, &mut names, label_a1, 0);
+    }
+    a.maybe_flush_lits();
+
+    // Test MOVX.W on XRAM (0xE500_7800) and MOVY.W on YRAM (0xE501_7800) (save/restore 8 bytes!)
+    a.mov_l_lit(4, 0xE500_7800);
+    a.mov_l_lit(6, 0xE501_7800);
+    a.mov_l_load(4, 10); // save XRAM[0]
+    a.mov_l_load(6, 11); // save YRAM[0]
+    a.mov_l_lit(0, 0x1111_2222);
+    a.mov_l_store(0, 4);
+    a.mov_l_lit(0, 0x5555_6666);
+    a.mov_l_store(0, 6);
+    a.emit(0xF00A); // movx.w @r4+, x0 ; movy.w @r6+, y0
+    a.emit(0x008A); // sts x0, r0
+    emit_rec_r14(&mut a, &mut names, "XRAM_MOVX_X0", 0);
+    a.emit(0x00AA); // sts y0, r0
+    emit_rec_r14(&mut a, &mut names, "YRAM_MOVY_Y0", 0);
+
+    // Test BOTH MOD layouts on XRAM (0xE500_7800 .. 0xE500_7802):
+    // Layout A: MOD = (0x7802 << 16) | 0x7800  (ME in high 16, MS in low 16)
+    a.mov_l_lit(4, 0xE500_7800);
+    a.mov_l_lit(0, 0x7802_7800);
+    a.emit(0x405E); // ldc r0, mod
+    a.mov_l_lit(0, 0x0000_1800); // DSP | DMX
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.emit(0xF008);
+    a.emit(0xF008);
+    emit_rec_r14(&mut a, &mut names, "MOD_LAYOUT_A_R4", 4);
+
+    // Layout B: MOD = (0x7800 << 16) | 0x7802  (MS in high 16, ME in low 16)
+    a.mov_l_lit(4, 0xE500_7800);
+    a.mov_l_lit(0, 0x7800_7802);
+    a.emit(0x405E); // ldc r0, mod
+    a.emit(0xF008);
+    a.emit(0xF008);
+    emit_rec_r14(&mut a, &mut names, "MOD_LAYOUT_B_R4", 4);
+
+    // Restore XRAM/YRAM and SR
+    a.mov_l_lit(4, 0xE500_7800);
+    a.mov_l_lit(6, 0xE501_7800);
+    a.mov_l_store(10, 4);
+    a.mov_l_store(11, 6);
+    a.ldc_sr(13);
+
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Probes dual PMULS+PADD/PSUB (0x5xxx/0x6xxx/0x7xxx) destination bits and MOD modulo wrap trigger.
+fn build_probe_dsp_dual_mod() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    a.stc_sr(13);
+    a.mov_l_lit(0, 0x0000_1000);
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.mov_reg(4, 14); // out_buf
+    a.mov_reg(6, 12); // scratch_buf
+
+    let emit_rec_r14 = |a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16| {
+        let idx = names.len();
+        names.push(name.to_string());
+        if idx < 16 {
+            a.mov_l_store_disp(reg, 14, idx as u16);
+        } else {
+            a.mov_l_lit(3, (idx * 4) as u32);
+            a.add_reg(14, 3);
+            a.mov_l_store(reg, 3);
+        }
+    };
+
+    // Reset X0=0x4000_0000, Y0=0x2000_0000, A0=0x1111_1111, A1=0x2222_2222 before EACH dual op!
+    for (lbl_a0, lbl_a1, op2) in [
+        ("OP_6000_A0", "OP_6000_A1", 0x6000u16),
+        ("OP_6002_A0", "OP_6002_A1", 0x6002),
+        ("OP_6003_A0", "OP_6003_A1", 0x6003),
+        ("OP_7000_A0", "OP_7000_A1", 0x7000),
+        ("OP_7002_A0", "OP_7002_A1", 0x7002),
+        ("OP_7003_A0", "OP_7003_A1", 0x7003),
+    ] {
+        a.mov_l_lit(0, 0x4000_0000);
+        a.emit(0x408A); // x0
+        a.mov_l_lit(0, 0x2000_0000);
+        a.emit(0x40AA); // y0
+        a.mov_l_lit(0, 0x1111_1111);
+        a.emit(0x407A); // a0
+        a.mov_l_lit(0, 0x2222_2222);
+        a.mov_l_store(0, 12);
+        a.mov_reg(12, 2);
+        a.emit(0xF656); // a1
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x007A);
+        emit_rec_r14(&mut a, &mut names, lbl_a0, 0);
+        a.emit(0xF657);
+        a.mov_l_load(2, 0);
+        emit_rec_r14(&mut a, &mut names, lbl_a1, 0);
+        a.maybe_flush_lits();
+    }
+    // Also check what 0x7000 wrote to X0 and Y0!
+    a.mov_l_lit(0, 0x4000_0000);
+    a.emit(0x408A);
+    a.mov_l_lit(0, 0x2000_0000);
+    a.emit(0x40AA);
+    a.emit(0xF800);
+    a.emit(0x7000);
+    a.emit(0x008A); // sts x0, r0
+    emit_rec_r14(&mut a, &mut names, "OP_7000_X0", 0);
+    a.emit(0x00AA); // sts y0, r0
+    emit_rec_r14(&mut a, &mut names, "OP_7000_Y0", 0);
+
+    // Test MOD modulo addressing with ME=0x7802 vs ME=0x7803, SR.DMX=0x0800 vs 0x0400, MOVX @r4+ (0xF008) vs MOVX @r4+r8 (0xF00C)!
+    for (label, sr_mod, mod_val, op_movx) in [
+        ("MOD_DMX11_ME7802_INC", 0x1800u32, 0x7802_7800u32, 0xF008u16),
+        ("MOD_DMX11_ME7803_INC", 0x1800, 0x7803_7800, 0xF008),
+        ("MOD_DMX10_ME7802_INC", 0x1400, 0x7802_7800, 0xF008),
+        ("MOD_DMX10_ME7803_INC", 0x1400, 0x7803_7800, 0xF008),
+        ("MOD_DMX11_ME7802_R8", 0x1800, 0x7802_7800, 0xF00C),
+        ("MOD_DMX11_ME7803_R8", 0x1800, 0x7803_7800, 0xF00C),
+        ("MOD_DMX11_ME7804_INC", 0x1800, 0x7804_7800, 0xF008),
+    ] {
+        a.mov_l_lit(4, 0xE500_7800);
+        a.mov_imm(8, 2);
+        a.mov_l_lit(0, mod_val);
+        a.emit(0x405E); // ldc r0, mod
+        a.mov_l_lit(0, sr_mod);
+        a.or_reg(13, 0);
+        a.ldc_sr(0);
+        a.emit(op_movx);
+        a.emit(op_movx);
+        emit_rec_r14(&mut a, &mut names, label, 4);
+        a.maybe_flush_lits();
+    }
+
+    // Restore XRAM/YRAM and SR
+    a.ldc_sr(13);
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Discovers exact SH4AL-DSP register codes (0x0..0xF) for MOVS.L and ALU Dz,
+/// plus exact PSHA/PSHL shift-count bit width (6-bit vs 7-bit) on physical silicon.
+fn build_probe_dsp_regs() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    a.stc_sr(13);
+    a.mov_l_lit(0, 0x0000_1000);
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.mov_reg(4, 14); // out_buf
+    a.mov_reg(6, 2);  // scratch_buf
+
+    let emit_rec_r14 = |a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16| {
+        let idx = names.len();
+        names.push(name.to_string());
+        if idx < 16 {
+            a.mov_l_store_disp(reg, 14, idx as u16);
+        } else {
+            a.mov_l_lit(3, (idx * 4) as u32);
+            a.add_reg(14, 3);
+            a.mov_l_store(reg, 3);
+        }
+    };
+
+    // 1. Test MOVS.L load+store for every ds code 0x0..0xF with distinct sentinel 0x1234_56A0 + ds!
+    // Put 0xDEAD_BEEF in @r2 before store so NOP ds codes read back 0xDEAD_BEEF!
+    for ds in 0x0u16..=0xF {
+        a.mov_l_lit(0, 0x1234_56A0 | (ds as u32));
+        a.mov_l_store(0, 2);
+        a.emit(0xF606 | (ds << 4)); // movs.l @r2, ds
+        a.mov_l_lit(0, 0xDEAD_BEEF);
+        a.mov_l_store(0, 2);
+        a.emit(0xF607 | (ds << 4)); // movs.l ds, @r2
+        a.mov_l_load(2, 0);
+        emit_rec_r14(&mut a, &mut names, &format!("MOVS_L_DS_{ds:X}"), 0);
+        a.maybe_flush_lits();
+    }
+
+    // Check which ds code updated A0 (via sts a0, r0) and which updated A0G (by doing PSHA #8, A0)!
+    a.emit(0x007A); // sts a0, r0
+    emit_rec_r14(&mut a, &mut names, "AFTER_ALL_A0", 0);
+    // Load A0=0x0000_0001, then write 0x55 via MOVS.L to ds=0xF, then PSHA #-8, A0 -> upper byte shows if 0xF is A0G!
+    a.mov_imm(0, 1);
+    a.emit(0x407A); // a0 = 0x00:0000_0001
+    a.mov_imm(0, 0x55);
+    a.mov_l_store(0, 2);
+    a.emit(0xF6F6); // movs.l @r2, ds=0xF
+    a.emit(0xF800);
+    a.emit(0x1787); // PSHA #-8, A0 -> shifts A0G(0x55) down into bits 31..24!
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "CHECK_DS_F_IS_A0G", 0);
+
+    // Same for ds=0xD into A1 (0x5) -> PSHA #-8, A1 (0x1785) -> store A1 via MOVS.L ds=5
+    a.mov_imm(0, 1);
+    a.mov_l_store(0, 2);
+    a.emit(0xF656); // a1 = 1
+    a.mov_imm(0, 0x66);
+    a.mov_l_store(0, 2);
+    a.emit(0xF6D6); // movs.l @r2, ds=0xD
+    a.emit(0xF800);
+    a.emit(0x1785); // PSHA #-8, A1
+    a.emit(0xF657); // movs.l a1, @r2
+    a.mov_l_load(2, 0);
+    emit_rec_r14(&mut a, &mut names, "CHECK_DS_D_IS_A1G", 0);
+
+    // Check PSHA (0x9107) and PSHL (0x8107) shift-count bit width:
+    // X0 = 0x0001_0000, Y0 = 0x0041_0000 (bit 6 = 1, bit 0 = 1 -> 6-bit=+1, 7-bit=-63!)
+    a.mov_l_lit(0, 0x0001_0000);
+    a.emit(0x408A); // x0
+    a.mov_l_lit(0, 0x0041_0000);
+    a.emit(0x40AA); // y0
+    a.emit(0xF800);
+    a.emit(0x9107); // PSHA X0, Y0, A0
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "PSHA_Y0_0041", 0);
+    a.emit(0xF800);
+    a.emit(0x8107); // PSHL X0, Y0, A0
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "PSHL_Y0_0041", 0);
+    // Also Y0 = 0x0021_0000 (bit 5 = 1, bit 0 = 1 -> 6-bit=-31, 7-bit=+33!)
+    a.mov_l_lit(0, 0x0021_0000);
+    a.emit(0x40AA);
+    a.emit(0xF800);
+    a.emit(0x9107);
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "PSHA_Y0_0021", 0);
+    a.emit(0xF800);
+    a.emit(0x8107);
+    a.emit(0x007A);
+    emit_rec_r14(&mut a, &mut names, "PSHL_Y0_0021", 0);
+    // Also check ALU Dz = 0xE (M1!) via PADD X0, Y0, 0xE -> read ds=0xE via MOVS.L!
+    a.mov_l_lit(0, 0x1111_0000);
+    a.emit(0x408A);
+    a.mov_l_lit(0, 0x2222_0000);
+    a.emit(0x40AA);
+    a.emit(0xF800);
+    a.emit(0xB10E); // PADD X0, Y0, dz=0xE
+    a.emit(0xF6E7); // movs.l ds=0xE, @r2
+    a.mov_l_load(2, 0);
+    emit_rec_r14(&mut a, &mut names, "ALU_PADD_DZ_E", 0);
+
+    a.ldc_sr(13);
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Measures exact SH4AL-DSP `DSR` flags (`GT/Z/N/V/DC`) per instruction group and `CS=0..7`.
+fn build_probe_dsp_dsr() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    a.stc_sr(13);
+    a.mov_l_lit(0, 0x0000_1000);
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    a.mov_reg(4, 14); // out_buf
+
+    let emit_rec_r14 = |a: &mut Asm, names: &mut Vec<String>, name: &str, reg: u16| {
+        let idx = names.len();
+        names.push(name.to_string());
+        if idx < 16 {
+            a.mov_l_store_disp(reg, 14, idx as u16);
+        } else {
+            a.mov_l_lit(3, (idx * 4) as u32);
+            a.add_reg(14, 3);
+            a.mov_l_store(reg, 3);
+        }
+    };
+
+    // 1. Measure DSR after each op on positive result (X0=0x0010_0000, Y0=0x0001_0000, A0=0x0010_0000, DSR=0):
+    for (label, op2) in [
+        ("DSR_POS_PADD", 0xB107u16),
+        ("DSR_POS_PSUB", 0xA107),
+        ("DSR_POS_PAND", 0x9507),
+        ("DSR_POS_POR", 0xB507),
+        ("DSR_POS_PXOR", 0xA507),
+        ("DSR_POS_PSHL_IMM", 0x0017),
+        ("DSR_POS_PSHA_IMM", 0x1017),
+        ("DSR_POS_PSHL_REG", 0x8107),
+        ("DSR_POS_PSHA_REG", 0x9107),
+        ("DSR_POS_PABS", 0x8807),
+        ("DSR_POS_PINC", 0x9907),
+        ("DSR_POS_PDEC", 0x8907),
+        ("DSR_POS_PDMSB", 0x9D07),
+        ("DSR_POS_PCOPY", 0xD907),
+        ("DSR_ZERO_PCLR", 0x8D07),
+    ] {
+        a.mov_l_lit(0, 0x0010_0000);
+        a.emit(0x408A); // x0
+        a.emit(0x407A); // a0
+        a.mov_l_lit(0, 0x0001_0000);
+        a.emit(0x40AA); // y0
+        a.mov_imm(0, 0);
+        a.emit(0x406A); // dsr = 0
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x006A); // sts dsr, r0
+        emit_rec_r14(&mut a, &mut names, label, 0);
+        a.maybe_flush_lits();
+    }
+
+    // 2. Measure DSR on NEGATIVE result for PAND/PSHL_IMM/PSHA_IMM/PNEG/PABS(neg):
+    // X0=0x8000_0000, Y0=0x8000_0000, A0=0x8000_0000
+    for (label, op2) in [
+        ("DSR_NEG_PAND", 0x9507u16),
+        ("DSR_NEG_PSHL_IMM_0", 0x0007),
+        ("DSR_NEG_PSHA_IMM_0", 0x1007),
+        ("DSR_NEG_PNEG_POS", 0xC907), // PNEG(0x0010_0000) -> neg
+        ("DSR_PABS_NEG", 0x8807),     // PABS(0xFFFF_0000) -> pos
+    ] {
+        if label == "DSR_NEG_PNEG_POS" {
+            a.mov_l_lit(0, 0x0010_0000);
+        } else if label == "DSR_PABS_NEG" {
+            a.mov_l_lit(0, 0xFFFF_0000);
+        } else {
+            a.mov_l_lit(0, 0x8000_0000);
+        }
+        a.emit(0x408A);
+        a.emit(0x40AA);
+        a.emit(0x407A);
+        a.mov_imm(0, 0);
+        a.emit(0x406A);
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x006A);
+        emit_rec_r14(&mut a, &mut names, label, 0);
+        a.maybe_flush_lits();
+    }
+
+    // 3. Measure DSR.CS (0..=7) on PADD positive (0x10000 + 0x10000), zero (0 + 0), negative (-0x10000 + 0):
+    // Pack 3 DC bits into r8: bit0=pos_dc, bit1=zero_dc, bit2=neg_dc!
+    for cs in 0u32..8 {
+        a.mov_imm(8, 0);
+        for (bit_i, xval, yval) in [
+            (0u32, 0x0001_0000u32, 0x0001_0000u32), // pos
+            (1, 0x0000_0000, 0x0000_0000),          // zero
+            (2, 0xFFFF_0000, 0x0000_0000),          // neg
+        ] {
+            a.mov_l_lit(0, xval);
+            a.emit(0x408A);
+            a.mov_l_lit(0, yval);
+            a.emit(0x40AA);
+            a.mov_l_lit(0, cs << 1);
+            a.emit(0x406A);
+            a.emit(0xF800);
+            a.emit(0xB107); // PADD X0, Y0, A0
+            a.emit(0x006A); // sts dsr, r0
+            a.and_imm(1);
+            for _ in 0..bit_i {
+                a.shll(0);
+            }
+            a.or_reg(0, 8);
+        }
+        emit_rec_r14(&mut a, &mut names, &format!("DSR_CS{cs}_PZN_DC"), 8);
+        a.maybe_flush_lits();
+    }
+
+    a.ldc_sr(13);
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Probes remaining DSP edge cases: PSHL/PSHA register shift-count decoding, PSHA saturation, and DSR.V under SR.S=1.
+fn build_probe_dsp_edge() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+    a.mov_reg(4, 14);
+    a.stc_sr(13);
+    a.mov_l_lit(0, 0x0000_1000);
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+
+    // 1. PSHL X0, Y0, A0 with positive X0=0x1234_5678 and A0=0x5A:1234_5678 for Y0 in 0x20..0x2F / 0x0044 / 0x8003
+    let pshl_cases: &[(&str, u32, u32)] = &[
+        ("PSHL_POS_0023", 0x1234_5678, 0x0023_0000),
+        ("PSHL_POS_FFE8", 0x1234_5678, 0xFFE8_0000),
+        ("PSHL_POS_FFE0", 0x1234_5678, 0xFFE0_0000),
+        ("PSHL_NEG_0023", 0x8234_5678, 0x0023_0000),
+        ("PSHL_NEG_FFE8", 0x8234_5678, 0xFFE8_0000),
+        ("PSHL_NEG_FFE0", 0x8234_5678, 0xFFE0_0000),
+        ("PSHL_POS_8003", 0x1234_5678, 0x8003_0000),
+        ("PSHL_POS_0043", 0x1234_5678, 0x0043_0000),
+    ];
+    for &(label, x0, y0) in pshl_cases {
+        a.mov_l_lit(0, x0);
+        a.emit(0x408A); // x0
+        a.mov_l_lit(0, y0);
+        a.emit(0x40AA); // y0
+        a.emit(0xF800);
+        a.emit(0x8107); // PSHL X0, Y0, A0
+        a.emit(0x007A);
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(label.to_string());
+        a.maybe_flush_lits();
+    }
+
+    // 2. PSHA X0(0x8001_0000), Y0, A0 for Y0 = 0x0043, 0x31C4, 0x8003, 0xFFC0, 0x0040, 0xFFDF, 0x001F, 0x0020
+    let psha_cases: &[(&str, u32)] = &[
+        ("PSHA_Y0_0043", 0x0043_0000),
+        ("PSHA_Y0_31C4", 0x31C4_0000),
+        ("PSHA_Y0_8003", 0x8003_0000),
+        ("PSHA_Y0_FFC0", 0xFFC0_0000),
+        ("PSHA_Y0_0040", 0x0040_0000),
+        ("PSHA_Y0_FFDF", 0xFFDF_0000),
+        ("PSHA_Y0_001F", 0x001F_0000),
+        ("PSHA_Y0_0020", 0x0020_0000),
+    ];
+    for &(label, y0) in psha_cases {
+        a.mov_l_lit(0, 0x8001_0000);
+        a.emit(0x408A);
+        a.mov_l_lit(0, y0);
+        a.emit(0x40AA);
+        a.emit(0xF800);
+        a.emit(0x9107); // PSHA X0, Y0, A0
+        a.emit(0x007A);
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(label.to_string());
+        a.maybe_flush_lits();
+    }
+
+    // 3. Saturation tests with SR.S = 1 (0x1002):
+    //    PSHA #12 on A0 vs X1, PSHA reg (+4) on A0 vs M0, PADD on A0 vs X0 (check result AND DSR.V!)
+    a.mov_l_lit(0, 0x0000_1002); // DSP | S
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+
+    // 3a. PSHA #12, X1 (0x10C9) with X1 = 0xBD00F09F
+    a.mov_l_lit(0, 0xBD00_F09F);
+    a.emit(0x409A); // x1
+    a.mov_imm(0, 0);
+    a.emit(0x406A); // dsr=0
+    a.emit(0xF800);
+    a.emit(0x10C9); // PSHA #12, X1
+    a.emit(0x009A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_IMM_X1".to_string());
+    a.emit(0x006A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_IMM_X1_DSR".to_string());
+
+    // 3b. PSHA #12, A0 (0x10C7) with A0 = 0xBD00F09F
+    a.mov_l_lit(0, 0xBD00_F09F);
+    a.emit(0x407A); // a0
+    a.mov_imm(0, 0);
+    a.emit(0x406A);
+    a.emit(0xF800);
+    a.emit(0x10C7); // PSHA #12, A0
+    a.emit(0x007A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_IMM_A0".to_string());
+    a.emit(0x006A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_IMM_A0_DSR".to_string());
+
+    // 3c. PSHA X1, Y0(+4), X0 (0x9148) with X1 = 0x9E8D_2384
+    a.mov_l_lit(0, 0x9E8D_2384);
+    a.emit(0x409A);
+    a.mov_l_lit(0, 0x0004_0000);
+    a.emit(0x40AA);
+    a.mov_imm(0, 0);
+    a.emit(0x406A);
+    a.emit(0xF800);
+    a.emit(0x9148); // PSHA X1, Y0, X0
+    a.emit(0x008A); // x0
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_REG_X0".to_string());
+    a.emit(0x006A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_REG_X0_DSR".to_string());
+
+    // 3d. PSHA X1, Y0(+4), A0 (0x9147) with X1 = 0x9E8D_2384
+    a.mov_l_lit(0, 0x9E8D_2384);
+    a.emit(0x409A);
+    a.mov_l_lit(0, 0x0004_0000);
+    a.emit(0x40AA);
+    a.mov_imm(0, 0);
+    a.emit(0x406A);
+    a.emit(0xF800);
+    a.emit(0x9147); // PSHA X1, Y0, A0
+    a.emit(0x007A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_REG_A0".to_string());
+    a.emit(0x006A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PSHA_REG_A0_DSR".to_string());
+    a.maybe_flush_lits();
+
+    // 3e. PADD X0(0x7000_0000), Y0(0x7000_0000) -> A0 vs X0 with SR.S=1 (check DSR.V!)
+    a.mov_l_lit(0, 0x7000_0000);
+    a.emit(0x408A);
+    a.emit(0x40AA);
+    a.mov_imm(0, 0);
+    a.emit(0x406A);
+    a.emit(0xF800);
+    a.emit(0xB107); // PADD X0, Y0, A0
+    a.emit(0x007A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PADD_A0".to_string());
+    a.emit(0x006A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PADD_A0_DSR".to_string());
+
+    a.mov_l_lit(0, 0x7000_0000);
+    a.emit(0x408A);
+    a.emit(0x40AA);
+    a.mov_imm(0, 0);
+    a.emit(0x406A);
+    a.emit(0xF800);
+    a.emit(0xB108); // PADD X0, Y0, X0
+    a.emit(0x008A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PADD_X0".to_string());
+    a.emit(0x006A);
+    a.mov_l_store(0, 14);
+    a.add_imm(14, 4);
+    names.push("SAT_PADD_X0_DSR".to_string());
+
+    a.ldc_sr(13);
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+/// Probes SH7305 MMU, UTLB/ITLB, exceptions (EXPEVT/TEA/SPC/SSR/TRA/PTEH), user-mode traps,
+/// MMUCR.URC/URB/SV, associative 0xF600 writes, and P0 UTLB WT=0 vs WT=1 cache policy.
+/// Runs uncached in P2 with a local VBR sub-handler in scratch_buf and restores all state cleanly.
+fn build_probe_mmu_exc() -> (Vec<u8>, Vec<String>) {
+    // Build the two tiny 48-byte exception sub-handlers (vec_tag=1 for VBR+0x100, vec_tag=4 for VBR+0x400)
+    let make_handler = |vec_tag: i8| -> Vec<u8> {
+        let mut h = Asm::new();
+        h.stc_vbr(0); // r0 (bank1) = VBR_PROBE
+        h.mov_imm(1, vec_tag);
+        h.mov_l_store_disp(1, 0, 1); // [0x04] = vec_tag
+        h.mov_l_lit(2, 0xFF00_0000);
+        h.mov_l_load_disp(2, 9, 1); // 0xFF00_0024 EXPEVT
+        h.mov_l_store_disp(1, 0, 2); // [0x08] = EXPEVT
+        h.mov_l_load_disp(2, 3, 1); // 0xFF00_000C TEA
+        h.mov_l_store_disp(1, 0, 3); // [0x0C] = TEA
+        h.stc_spc(1);
+        h.mov_l_store_disp(1, 0, 4); // [0x10] = SPC
+        h.stc_ssr(1);
+        h.mov_l_store_disp(1, 0, 5); // [0x14] = SSR
+        h.mov_l_load_disp(2, 8, 1); // 0xFF00_0020 TRA
+        h.mov_l_store_disp(1, 0, 6); // [0x18] = TRA
+        h.mov_l_load_disp(2, 0, 1); // 0xFF00_0000 PTEH
+        h.mov_l_store_disp(1, 0, 7); // [0x1C] = PTEH
+        h.mov_l_load_disp(0, 0, 1); // [0x00] = resume_pc
+        h.ldc_spc(1);
+        h.mov_l_load_disp(0, 8, 1); // [0x20] = priv_sr
+        h.ldc_ssr(1);
+        h.rte();
+        h.nop();
+        h.finish(0)
+    };
+    let h100 = make_handler(1);
+    let h400 = make_handler(4);
+
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+    let rec = |a: &mut Asm, names: &mut Vec<String>, label: &str, reg: u16| {
+        a.mov_l_store(reg, 14);
+        a.add_imm(14, 4);
+        names.push(label.to_string());
+    };
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    // r14 = out_buf (P2 uncached), r10 = VBR_PROBE = scratch_buf | 0x2000_0000 (P2 uncached)
+    a.mov_l_lit(0, 0x2000_0000);
+    a.mov_reg(4, 14);
+    a.or_reg(0, 14);
+    a.mov_reg(6, 10);
+    a.or_reg(0, 10);
+
+    // Save SR (r13), VBR (r12), PTEH, PTEL, MMUCR, and UTLB[62] at VBR_PROBE + 0x40..0x54
+    a.stc_sr(13);
+    a.stc_vbr(12);
+    a.mov_l_lit(11, 0xFF00_0000);
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40); // r2 = VBR_PROBE + 0x40
+    a.mov_l_load_disp(11, 0, 0); // PTEH
+    a.mov_l_store_disp(0, 2, 0); // [0x40]
+    a.mov_l_load_disp(11, 1, 0); // PTEL
+    a.mov_l_store_disp(0, 2, 1); // [0x44]
+    a.mov_l_load_disp(11, 4, 0); // MMUCR
+    a.mov_l_store_disp(0, 2, 2); // [0x48]
+    a.mov_l_lit(1, 0xF600_3E00); // UTLB[62] addr
+    a.mov_l_load(1, 0);
+    a.mov_l_store_disp(0, 2, 3); // [0x4C]
+    a.mov_l_lit(1, 0xF700_3E00); // UTLB[62] data
+    a.mov_l_load(1, 0);
+    a.mov_l_store_disp(0, 2, 4); // [0x50]
+
+    // priv_sr = (orig_sr | MD(0x4000_0000) | IMASK(0xF0)) & !(BL|RB|DSP|S = 0x3000_1002)
+    a.mov_l_lit(0, 0x4000_00F0);
+    a.mov_reg(13, 8);
+    a.or_reg(0, 8);
+    a.mov_l_lit(0, !0x3000_1002u32);
+    a.and_reg(0, 8);
+    a.mov_l_store_disp(8, 10, 8); // VBR_PROBE[0x20] = priv_sr
+    a.ldc_sr(8);
+
+    // Copy h100 -> VBR_PROBE + 0x100, h400 -> VBR_PROBE + 0x400, and RTE;NOP -> VBR_PROBE + 0x600
+    a.mov_l_lit(1, 0x100);
+    a.add_reg(10, 1);
+    for &chunk in h100.as_chunks::<4>().0 {
+        let w = u32::from_be_bytes(chunk);
+        a.mov_l_lit(0, w);
+        a.mov_l_store(0, 1);
+        a.add_imm(1, 4);
+        a.maybe_flush_lits();
+    }
+    a.mov_l_lit(1, 0x400);
+    a.add_reg(10, 1);
+    for &chunk in h400.as_chunks::<4>().0 {
+        let w = u32::from_be_bytes(chunk);
+        a.mov_l_lit(0, w);
+        a.mov_l_store(0, 1);
+        a.add_imm(1, 4);
+        a.maybe_flush_lits();
+    }
+    a.mov_l_lit(1, 0x600);
+    a.add_reg(10, 1);
+    a.mov_l_lit(0, 0x002B_0009); // rte; nop
+    a.mov_l_store(0, 1);
+
+    // Install VBR_PROBE
+    a.ldc_vbr(10);
+    a.maybe_flush_lits();
+
+    // Helper: emit a 4-word fault slot where `set_resume_8` records resume_pc = PR + 8
+    // and after resume records (vec_tag << 16 | EXPEVT), (SPC - slot_pc), TEA (optional)
+    let emit_exc_rec = |a: &mut Asm, names: &mut Vec<String>, prefix: &str, rec_tea: bool, rec_tra: bool, rec_pteh: bool| {
+        // [0x04]=vec_tag, [0x08]=EXPEVT -> pack (vec_tag<<16)|EXPEVT
+        a.mov_l_load_disp(10, 1, 0);
+        a.emit(0x4028); // shll16 r0
+        a.mov_l_load_disp(10, 2, 1);
+        a.or_reg(1, 0);
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(format!("{prefix}_VEC_EXPEVT"));
+
+        // SPC - (resume_pc - 8)
+        a.mov_l_load_disp(10, 4, 0); // SPC
+        a.mov_l_load_disp(10, 0, 1); // resume_pc
+        a.add_imm(1, -8);
+        a.sub_reg(1, 0);
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(format!("{prefix}_SPC_OFF"));
+
+        if rec_tea {
+            a.mov_l_load_disp(10, 3, 0);
+            a.mov_l_store(0, 14);
+            a.add_imm(14, 4);
+            names.push(format!("{prefix}_TEA"));
+        }
+        if rec_tra {
+            a.mov_l_load_disp(10, 6, 0);
+            a.mov_l_store(0, 14);
+            a.add_imm(14, 4);
+            names.push(format!("{prefix}_TRA"));
+        }
+        if rec_pteh {
+            a.mov_l_load_disp(10, 7, 0);
+            a.mov_l_store(0, 14);
+            a.add_imm(14, 4);
+            names.push(format!("{prefix}_PTEH"));
+        }
+        a.maybe_flush_lits();
+    };
+
+    // --- Test 1: TRAPA #0x42 (0xC342) ---
+    a.bsr("set_resume_8");
+    a.nop();
+    a.emit(0xC342); // trapa #0x42
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "TRAPA42", false, true, false);
+
+    // --- Test 2: General Illegal Instruction (0x0000) ---
+    a.bsr("set_resume_8");
+    a.nop();
+    a.emit(0x0000);
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "ILL_0000", false, false, false);
+
+    // --- Test 3: Slot Illegal Instruction (BRA +0; RTS in delay slot) ---
+    a.bsr("set_resume_8");
+    a.nop();
+    a.emit(0xA000); // bra +0
+    a.emit(0x000B); // rts (illegal in delay slot!)
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "SLOT_ILL_RTS", false, false, false);
+
+    // --- Test 4: Slot Illegal Instruction (BRA +0; TRAPA #0x10 in delay slot) ---
+    a.bsr("set_resume_8");
+    a.nop();
+    a.emit(0xA000);
+    a.emit(0xC310); // trapa #0x10 (illegal in delay slot!)
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "SLOT_ILL_TRAPA", false, false, false);
+
+    // --- Test 5: CPU Address Error Read (unaligned MOV.L @r1, r2 at 0xA802_1801) ---
+    a.mov_l_lit(1, 0x0001);
+    a.add_reg(10, 1);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_load(1, 2);
+    a.nop();
+    a.nop();
+    a.nop();
+    // Record TEA - VBR_PROBE so it's address-independent
+    a.mov_l_load_disp(10, 3, 0);
+    a.sub_reg(10, 0);
+    a.mov_l_store_disp(0, 10, 3);
+    emit_exc_rec(&mut a, &mut names, "ADDR_ERR_R32", true, false, false);
+
+    // --- Test 6: CPU Address Error Write (unaligned MOV.L r2, @r1 at VBR_PROBE + 2) ---
+    a.mov_imm(1, 2);
+    a.add_reg(10, 1);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_store(2, 1);
+    a.nop();
+    a.nop();
+    a.nop();
+    a.mov_l_load_disp(10, 3, 0);
+    a.sub_reg(10, 0);
+    a.mov_l_store_disp(0, 10, 3);
+    emit_exc_rec(&mut a, &mut names, "ADDR_ERR_W32", true, false, false);
+
+    // --- Test 7: CPU Address Error in Delay Slot (BRA +0; MOV.L @r1, r2) ---
+    a.mov_imm(1, 1);
+    a.add_reg(10, 1);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.emit(0xA000); // bra +0
+    a.mov_l_load(1, 2);
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "ADDR_ERR_SLOT", false, false, false);
+
+    // --- Ensure MMUCR.AT = 1 for MMU tests (preserve ASID = 0x55 in PTEH for clean checking) ---
+    a.mov_l_lit(0, 0x0000_0055); // PTEH.ASID = 0x55
+    a.mov_l_store_disp(0, 11, 0);
+    // Read current MMUCR; set AT=1, SV=0
+    a.mov_l_load_disp(11, 4, 0);
+    a.mov_l_lit(1, !0x0000_0104u32); // clear SV(bit8) and TI(bit2)
+    a.and_reg(1, 0);
+    a.mov_imm(1, 1);
+    a.or_reg(1, 0); // AT=1
+    a.mov_l_store_disp(0, 11, 4);
+
+    // --- Test 8: UTLB Read Miss (0x040) on unmapped P0 0x0201_0000 ---
+    a.mov_l_lit(1, 0x0201_0000);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_load(1, 2);
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "TLB_RMISS", true, false, true);
+
+    // --- Test 9: UTLB Write Miss (0x060) on unmapped P0 0x0201_0004 ---
+    a.mov_l_lit(1, 0x0201_0004);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_store(2, 1);
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "TLB_WMISS", true, false, true);
+
+    // Compute aligned 128-byte test block inside scratch+0x680..0x7FF so (block & 0xFFF) <= 0xF80
+    // r6_test (stored at VBR_PROBE[0x54]) = P2 addr of test block
+    // r9 = PPN = r6_test & 0x1FFF_F000, r7 = P0 vaddr = 0x0200_0000 | (r6_test & 0x0FFF)
+    a.mov_l_lit(1, 0x700);
+    a.add_reg(10, 1);
+    a.mov_l_lit(0, !0x7Fu32);
+    a.and_reg(0, 1); // r1 = 128B-aligned P2 addr in scratch+0x680..0x700 (never crosses 4KiB!)
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40);
+    a.mov_l_store_disp(1, 2, 5); // VBR_PROBE[0x54] = P2 test block base
+    a.mov_l_lit(0, 0x1FFF_F000);
+    a.mov_reg(1, 9);
+    a.and_reg(0, 9); // r9 = PPN (4 KiB aligned)
+    a.mov_l_lit(0, 0xFFF);
+    a.mov_reg(1, 7);
+    a.and_reg(0, 7);
+    a.mov_l_lit(0, 0x0200_0000);
+    a.or_reg(0, 7); // r7 = P0 vaddr of P2 test block!
+
+    // --- Test 10: Initial Page Write (0x080): UTLB[62] VPN=0x0200_0000 ASID=0x55 V=1 D=0 PR=3 (RW) SZ=4K(01) SH=0 C=0 ---
+    // UTLB[62] addr (0xF600_3E00) = VPN | (0<<9 D) | (1<<8 V) | ASID(0x55)
+    // UTLB[62] data (0xF700_3E00) = PPN | (1<<8 V) | (0<<7 SZ1) | (3<<5 PR) | (1<<4 SZ0) | (0<<3 C) | (0<<2 D) | (0<<1 SH) | 0(WT)
+    a.mov_l_lit(1, 0xF600_3E00);
+    a.mov_l_lit(0, 0x0200_0155); // VPN=0x0200_0000, D=0, V=1, ASID=0x55
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(1, 0xF700_3E00);
+    a.mov_l_lit(0, 0x0000_0170); // V=1, PR=3, SZ=01(4K), C=0, D=0, SH=0
+    a.or_reg(9, 0);
+    a.mov_l_store(0, 1);
+    // Reset PTEH.ASID = 0x55
+    a.mov_l_lit(0, 0x0000_0055);
+    a.mov_l_store_disp(0, 11, 0);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_store(2, 7); // write to D=0 page -> EXPEVT=0x080
+    a.nop();
+    a.nop();
+    a.nop();
+    // Make TEA & PTEH address-independent relative to r7
+    a.mov_l_load_disp(10, 3, 0);
+    a.sub_reg(7, 0);
+    a.mov_l_store_disp(0, 10, 3); // TEA - r7 (expect 0)
+    a.mov_l_load_disp(10, 7, 0);
+    a.mov_l_lit(1, !0x3FFu32);
+    a.and_reg(7, 1);
+    a.sub_reg(1, 0);
+    a.mov_l_store_disp(0, 10, 7); // PTEH - (r7 & !0x3FF) (expect 0x55)
+    emit_exc_rec(&mut a, &mut names, "TLB_INIT_WR", true, false, true);
+
+    // --- Test 11: TLB Write Protection (0x0C0): UTLB[62] PR=0 (Kernel R only), D=1 ---
+    a.mov_l_lit(1, 0xF600_3E00);
+    a.mov_l_lit(0, 0x0200_0355); // D=1, V=1, ASID=0x55
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(1, 0xF700_3E00);
+    a.mov_l_lit(0, 0x0000_0114); // V=1, PR=0, SZ=01(4K), D=1
+    a.or_reg(9, 0);
+    a.mov_l_store(0, 1);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_store(2, 7); // kernel write to PR=0 -> EXPEVT=0x0C0
+    a.nop();
+    a.nop();
+    a.nop();
+    a.mov_l_load_disp(10, 3, 0);
+    a.sub_reg(7, 0);
+    a.mov_l_store_disp(0, 10, 3); // TEA - r7 (expect 0)
+    emit_exc_rec(&mut a, &mut names, "TLB_WPROT_K", true, false, false);
+
+    // --- Test 12: Associative UTLB Write (0xF600_0080) clears V=0 -> next read is TLB Miss (0x040)! ---
+    a.mov_l_lit(1, 0xF600_0080);
+    a.mov_l_lit(0, 0x0200_0055); // VPN=0x0200_0000, D=0, V=0, ASID=0x55
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(1, 0xF600_3E00);
+    a.mov_l_load(1, 0); // read back UTLB[62] addr array (check V bit cleared!)
+    rec(&mut a, &mut names, "ASSOC_UTLB62_ADDR", 0);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_load(7, 2); // should TLB miss (0x040)!
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "ASSOC_RMISS", false, false, false);
+
+    // --- Test 13: MMUCR.SV (bit 8) ignores ASID mismatch when SV=1 ---
+    // Map UTLB[62] with ASID=0xAA, SH=0, V=1, D=1, PR=3, C=0; set PTEH.ASID=0x55
+    a.mov_l_lit(1, 0xF600_3E00);
+    a.mov_l_lit(0, 0x0200_03AA); // D=1, V=1, ASID=0xAA
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(1, 0xF700_3E00);
+    a.mov_l_lit(0, 0x0000_0174); // V=1, PR=3, SZ=01(4K), D=1, SH=0, C=0
+    a.or_reg(9, 0);
+    a.mov_l_store(0, 1);
+    // Write marker 0x1357_2468 via P2 (test block base at VBR_PROBE[0x54])
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40);
+    a.mov_l_load_disp(2, 5, 1);
+    a.mov_l_lit(0, 0x1357_2468);
+    a.mov_l_store(0, 1);
+    // With SV=0 and PTEH.ASID=0x55 -> read 0x0200_0F00 must miss!
+    a.mov_l_lit(0, 0x0000_0055);
+    a.mov_l_store_disp(0, 11, 0);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.mov_l_load(7, 2);
+    a.nop();
+    a.nop();
+    a.nop();
+    emit_exc_rec(&mut a, &mut names, "SV0_ASID_MISMATCH", false, false, false);
+    // Now set MMUCR.SV=1 -> same read must HIT and return 0x1357_2468!
+    a.mov_l_load_disp(11, 4, 0);
+    a.mov_l_lit(1, 0x0000_0100);
+    a.or_reg(1, 0);
+    a.mov_l_store_disp(0, 11, 4);
+    a.mov_l_load(7, 2);
+    rec(&mut a, &mut names, "SV1_ASID_IGNORED_VAL", 2);
+    // Clear MMUCR.SV=0
+    a.mov_l_load_disp(11, 4, 0);
+    a.mov_l_lit(1, !0x0000_0100u32);
+    a.and_reg(1, 0);
+    a.mov_l_store_disp(0, 11, 4);
+
+    // --- Test 14: LDTLB & MMUCR.URC / URB behavior ---
+    // Set MMUCR.URB = 63, URC = 62, AT = 1; load PTEH/PTEL for UTLB[62] and execute LDTLB (0x0038)!
+    a.mov_l_lit(0, (63 << 18) | (62 << 10) | 1);
+    a.mov_l_store_disp(0, 11, 4);
+    a.mov_l_lit(0, 0x0200_0055);
+    a.mov_l_store_disp(0, 11, 0); // PTEH
+    a.mov_l_lit(0, 0x0000_0176); // V=1, PR=3, SZ=01(4K), D=1, SH=1, C=0
+    a.or_reg(9, 0);
+    a.mov_l_store_disp(0, 11, 1); // PTEL
+    a.emit(0x0038); // ldtlb
+    a.mov_l_load_disp(11, 4, 0); // read MMUCR right after LDTLB!
+    a.mov_l_lit(1, 0x00FC_FC00); // mask URB | URC
+    a.and_reg(1, 0);
+    rec(&mut a, &mut names, "MMUCR_AFTER_LDTLB", 0);
+    // Also read UTLB[62] addr array to confirm LDTLB wrote slot 62
+    a.mov_l_lit(1, 0xF600_3E00);
+    a.mov_l_load(1, 0);
+    rec(&mut a, &mut names, "LDTLB_SLOT62_ADDR", 0);
+
+    // --- Test 15: User Mode (SR.MD=0) Privilege Traps ---
+    // Place 2 user-mode test snippets in P2 test block (mapped at P0 `r7` with PR=3, SH=1, C=0):
+    // 15a: `mov.l @r4, r1; nop` with r4 = 0x8800_0000 (P1 read in user mode -> EXPEVT=0x0E0, TEA=0x8800_0000)
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40);
+    a.mov_l_load_disp(2, 5, 1);
+    a.mov_l_lit(0, 0x6142_0009); // mov.l @r4, r1 ; nop
+    a.mov_l_store(0, 1);
+    // Invalidate ITLB entry for 0x0200_0000 first so ITLB refills cleanly
+    a.mov_l_lit(1, 0xF200_0080);
+    a.mov_l_lit(0, 0x0200_0055); // V=0
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(4, 0x8800_0000);
+    a.mov_l_lit(2, !0x4000_0000u32); // clear MD
+    a.mov_reg(8, 3);
+    a.and_reg(2, 3); // r3 = user_sr (MD=0, BL=0, RB=0, IMASK=0xF)
+    a.bsr("set_resume_8");
+    a.nop();
+    a.ldc_spc(7); // SPC = P0 test block
+    a.ldc_ssr(3); // SSR = user_sr (MD=0)
+    a.rte();
+    a.nop();
+    // Record raw VEC|EXPEVT, TEA, and SSR.MD bit (should be 0!)
+    a.mov_l_load_disp(10, 1, 0);
+    a.emit(0x4028); // shll16 r0
+    a.mov_l_load_disp(10, 2, 1);
+    a.or_reg(1, 0);
+    rec(&mut a, &mut names, "USER_P1_READ_EXPEVT", 0);
+    a.mov_l_load_disp(10, 3, 0);
+    rec(&mut a, &mut names, "USER_P1_READ_TEA", 0);
+    a.mov_l_load_disp(10, 5, 0);
+    a.mov_l_lit(1, 0x4000_0000);
+    a.and_reg(1, 0);
+    rec(&mut a, &mut names, "USER_P1_READ_SSR_MD", 0);
+
+    // 15b: User mode executing privileged `SLEEP` (0x001B) -> EXPEVT=0x180
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40);
+    a.mov_l_load_disp(2, 5, 1);
+    a.mov_l_lit(0, 0x001B_0009); // sleep ; nop
+    a.mov_l_store(0, 1);
+    a.bsr("set_resume_8");
+    a.nop();
+    a.ldc_spc(7);
+    a.ldc_ssr(3);
+    a.rte();
+    a.nop();
+    a.mov_l_load_disp(10, 1, 0);
+    a.emit(0x4028); // shll16 r0
+    a.mov_l_load_disp(10, 2, 1);
+    a.or_reg(1, 0);
+    rec(&mut a, &mut names, "USER_SLEEP_EXPEVT", 0);
+
+    // --- Test 16: P0 UTLB Copy-Back (C=1, WT=0) vs Write-Through (C=1, WT=1) ---
+    // Record CCR first
+    a.mov_l_load_disp(11, 7, 0); // 0xFF00_001C CCR
+    rec(&mut a, &mut names, "P0_TEST_CCR", 0);
+    // Map UTLB[62] C=1, WT=0, D=1, PR=3, SH=1, V=1 -> PTEL = PPN | 0x017E
+    a.mov_l_lit(1, 0xF700_3E00);
+    a.mov_l_lit(0, 0x0000_017E); // C=1(8), D=1(4), SH=1(2), WT=0(0)
+    a.or_reg(9, 0);
+    a.mov_l_store(0, 1);
+    // Test address: r5 = r7 + 0x40 (P0), r6 = P2 test block + 0x40 (P2 uncached)
+    a.mov_reg(7, 5);
+    a.add_imm(5, 0x40);
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40);
+    a.mov_l_load_disp(2, 5, 6);
+    a.add_imm(6, 0x40);
+    a.emit(0x0593); // ocbi @r5
+    a.mov_l_lit(0, 0x1111_AAAA);
+    a.mov_l_store(0, 6); // P2 = 0x1111_AAAA
+    a.mov_l_load(5, 0); // P0 read -> warm O-cache line
+    a.mov_l_lit(0, 0x2222_BBBB);
+    a.mov_l_store(0, 5); // P0 write (WT=0!)
+    a.mov_l_load(6, 0); // P2 read BEFORE ocbwb
+    rec(&mut a, &mut names, "P0_WT0_P2_BEFORE_WB", 0);
+    a.emit(0x05A3); // ocbwb @r5
+    a.mov_l_load(6, 0); // P2 read AFTER ocbwb
+    rec(&mut a, &mut names, "P0_WT0_P2_AFTER_WB", 0);
+    a.ocbp(5);
+
+    // Now test WT=1: PTEL = PPN | 0x017F (C=1, D=1, SH=1, WT=1)
+    a.mov_l_lit(1, 0xF700_3E00);
+    a.mov_l_lit(0, 0x0000_017F);
+    a.or_reg(9, 0);
+    a.mov_l_store(0, 1);
+    a.emit(0x0593); // ocbi @r5
+    a.mov_l_lit(0, 0x3333_CCCC);
+    a.mov_l_store(0, 6); // P2 = 0x3333_CCCC
+    a.mov_l_load(5, 0); // P0 read -> warm O-cache line
+    a.mov_l_lit(0, 0x4444_DDDD);
+    a.mov_l_store(0, 5); // P0 write (WT=1!)
+    a.mov_l_load(6, 0); // P2 read BEFORE ocbwb
+    rec(&mut a, &mut names, "P0_WT1_P2_BEFORE_WB", 0);
+    a.ocbp(5);
+
+    // ---- Restore ALL state cleanly ----
+    a.mov_reg(10, 2);
+    a.add_imm(2, 0x40); // r2 = VBR_PROBE + 0x40
+    // Invalidate ITLB entry for 0x0200_0000
+    a.mov_l_lit(1, 0xF200_0080);
+    a.mov_l_lit(0, 0x0200_0055);
+    a.mov_l_store(0, 1);
+    // Restore UTLB[62]
+    a.mov_l_lit(1, 0xF600_3E00);
+    a.mov_l_load_disp(2, 3, 0);
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(1, 0xF700_3E00);
+    a.mov_l_load_disp(2, 4, 0);
+    a.mov_l_store(0, 1);
+    // Restore PTEH, PTEL, MMUCR, VBR, SR
+    a.mov_l_load_disp(2, 0, 0);
+    a.mov_l_store_disp(0, 11, 0);
+    a.mov_l_load_disp(2, 1, 0);
+    a.mov_l_store_disp(0, 11, 1);
+    a.mov_l_load_disp(2, 2, 0);
+    a.mov_l_store_disp(0, 11, 4);
+    a.ldc_vbr(12);
+    a.ldc_sr(13);
+
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+
+    // Subroutine: set_resume_8 (VBR_PROBE[0] = PR + 8, VBR_PROBE[4] = 0)
+    a.label("set_resume_8");
+    a.emit(0x002A); // sts pr, r0
+    a.add_imm(0, 8);
+    a.mov_l_store_disp(0, 10, 0);
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 10, 1);
+    a.rts();
+    a.nop();
+
+    (a.finish(0), names)
+}
+
+/// Probes SH7305 DMAC (0xFE00_8000), SDHI clock-gating (0xA4CF), ADC conversion (0xA461),
+/// and PMU (0xA44C) live against physical silicon. Restores all modified registers cleanly.
+fn build_probe_dmac_periph() -> (Vec<u8>, Vec<String>) {
+    let mut a = Asm::new();
+    let mut names = Vec::new();
+    let rec = |a: &mut Asm, names: &mut Vec<String>, label: &str, reg: u16| {
+        a.mov_l_store(reg, 14);
+        a.add_imm(14, 4);
+        names.push(label.to_string());
+    };
+
+    a.sts_l_pr_push(15);
+    a.mov_l_push(8, 15);
+    a.mov_l_push(9, 15);
+    a.mov_l_push(10, 15);
+    a.mov_l_push(11, 15);
+    a.mov_l_push(12, 15);
+    a.mov_l_push(13, 15);
+    a.mov_l_push(14, 15);
+
+    // r14 = out_buf (P2), r10 = scratch_buf (P2), r9 = physical scratch_buf (29-bit)
+    a.mov_l_lit(0, 0x2000_0000);
+    a.mov_reg(4, 14);
+    a.or_reg(0, 14);
+    a.mov_reg(6, 10);
+    a.or_reg(0, 10);
+    a.mov_l_lit(0, 0x1FFF_FFFF);
+    a.mov_reg(10, 9);
+    a.and_reg(0, 9);
+
+    // r11 = DMAC base (0xFE00_8000); first test DMAC gated OFF (MSTPCR0 bit 21 = 1), then un-gate!
+    a.mov_l_lit(11, 0xFE00_8000);
+    a.mov_l_lit(1, 0xA415_0030); // MSTPCR0
+    a.mov_l_load(1, 8); // r8 = saved MSTPCR0
+    a.mov_l_lit(0, 0x0020_0000);
+    a.or_reg(8, 0);
+    a.mov_l_store(0, 1); // gate DMAC OFF
+    a.mov_l_lit(2, 0xFE00_8028);
+    a.mov_l_load(2, 0);
+    rec(&mut a, &mut names, "DMAC_GATED_TCR0", 0);
+    // Un-gate DMAC (clear MSTPCR0 bit 21)
+    a.mov_l_lit(0, !0x0020_0000u32);
+    a.and_reg(8, 0);
+    a.mov_l_store(0, 1);
+
+    // Save DMAOR (+0x60, 16-bit) and CH0 regs (+0x20..+0x2C) at scratch+0x00..0x14
+    a.mov_l_lit(1, 0xFE00_8060);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    a.mov_l_store_disp(0, 10, 0); // saved DMAOR
+    a.mov_l_lit(1, 0xFE00_8020);
+    for i in 0..4u16 {
+        a.mov_l_load_disp(1, i, 0);
+        a.mov_l_store_disp(0, 10, 1 + i);
+    }
+
+    // Prepare 16-byte source pattern at scratch+0x100 (P2) and zero destination at scratch+0x200 (P2)
+    a.mov_l_lit(2, 0x100);
+    a.add_reg(10, 2); // r2 = src P2
+    a.mov_l_lit(3, 0x200);
+    a.add_reg(10, 3); // r3 = dst P2
+    a.mov_l_lit(0, 0x1122_3344);
+    a.mov_l_store_disp(0, 2, 0);
+    a.mov_l_lit(0, 0x5566_7788);
+    a.mov_l_store_disp(0, 2, 1);
+    a.mov_l_lit(0, 0x99AA_BBCC);
+    a.mov_l_store_disp(0, 2, 2);
+    a.mov_l_lit(0, 0xDDEE_FF00);
+    a.mov_l_store_disp(0, 2, 3);
+    a.mov_imm(0, 0);
+    for i in 0..4u16 {
+        a.mov_l_store_disp(0, 3, i);
+    }
+    a.maybe_flush_lits();
+
+    // 1. Disable DMAOR (DME=0), arm CH0 for 4x 4-byte copy (SM=1, DM=1, TS=2 [4B], RS=4 [auto], DE=1)
+    // CHCR = (1<<14 DM) | (1<<12 SM) | (4<<8 RS=auto) | (2<<3 TS=4B) | 1(DE) = 0x5411
+    a.mov_l_lit(1, 0xFE00_8060);
+    a.mov_imm(0, 0);
+    a.mov_w_store(0, 1); // DMAOR = 0
+    a.mov_l_lit(1, 0xFE00_8020);
+    a.mov_l_lit(0, 0x100);
+    a.add_reg(9, 0);
+    a.mov_l_store_disp(0, 1, 0); // SAR0 = phys(src)
+    a.mov_l_lit(0, 0x200);
+    a.add_reg(9, 0);
+    a.mov_l_store_disp(0, 1, 1); // DAR0 = phys(dst)
+    a.mov_imm(0, 4);
+    a.mov_l_store_disp(0, 1, 2); // TCR0 = 4
+    a.mov_l_lit(0, 0x0000_5411); // DM=1, SM=1, RS=4 (auto), TS=2 (4B), DE=1
+    a.mov_l_store_disp(0, 1, 3); // CHCR0
+    // With DMAOR.DME=0, transfer must NOT have run yet!
+    a.mov_l_load_disp(1, 2, 0);
+    rec(&mut a, &mut names, "DMAC_DME0_TCR", 0);
+    a.mov_l_load_disp(3, 0, 0);
+    rec(&mut a, &mut names, "DMAC_DME0_DST0", 0);
+
+    // 2. Now enable DMAOR.DME=1 (0x0001) -> armed CH0 runs!
+    a.mov_l_lit(5, 0xFE00_8060);
+    a.mov_imm(0, 1);
+    a.mov_w_store(0, 5);
+    // Tiny settle spin for hardware DMA completion (16 bytes takes <20 cycles)
+    a.mov_imm(0, 32);
+    a.label("dmac_wait_1");
+    a.dt(0);
+    a.bf("dmac_wait_1");
+    a.mov_l_load_disp(1, 2, 0);
+    rec(&mut a, &mut names, "DMAC_4B_TCR_AFTER", 0);
+    a.mov_l_load_disp(1, 3, 0);
+    a.mov_imm(5, 3);
+    a.and_reg(5, 0); // mask TE|DE
+    rec(&mut a, &mut names, "DMAC_4B_CHCR_TEDE", 0);
+    a.mov_l_load_disp(1, 0, 0);
+    a.sub_reg(9, 0); // SAR0 - phys_scratch (expect 0x110)
+    rec(&mut a, &mut names, "DMAC_4B_SAR_OFF", 0);
+    a.mov_l_load_disp(1, 1, 0);
+    a.sub_reg(9, 0); // DAR0 - phys_scratch (expect 0x210)
+    rec(&mut a, &mut names, "DMAC_4B_DAR_OFF", 0);
+    a.mov_l_load_disp(3, 0, 0);
+    rec(&mut a, &mut names, "DMAC_4B_DST0", 0);
+    a.mov_l_load_disp(3, 3, 0);
+    rec(&mut a, &mut names, "DMAC_4B_DST3", 0);
+    a.maybe_flush_lits();
+
+    // 3. Test 16-byte burst (TS=3 -> bits 4..3 = 3 -> 0x5419) with count=1 into dst+0x20
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 1, 3); // clear CHCR0
+    a.mov_l_lit(0, 0x100);
+    a.add_reg(9, 0);
+    a.mov_l_store_disp(0, 1, 0); // SAR0 = phys(src)
+    a.mov_l_lit(0, 0x220);
+    a.add_reg(9, 0);
+    a.mov_l_store_disp(0, 1, 1); // DAR0 = phys(dst+0x20)
+    a.mov_imm(0, 1);
+    a.mov_l_store_disp(0, 1, 2); // TCR0 = 1 (1 x 16B)
+    a.mov_l_lit(0, 0x0000_5419); // DM=1, SM=1, RS=4, TS=3 (16B), DE=1
+    a.mov_l_store_disp(0, 1, 3);
+    a.mov_imm(0, 32);
+    a.label("dmac_wait_2");
+    a.dt(0);
+    a.bf("dmac_wait_2");
+    a.mov_l_load_disp(3, 8, 0); // dst+0x20
+    rec(&mut a, &mut names, "DMAC_16B_DST0", 0);
+    a.mov_l_load_disp(3, 11, 0); // dst+0x2C
+    rec(&mut a, &mut names, "DMAC_16B_DST3", 0);
+    a.mov_l_load_disp(1, 0, 0);
+    a.sub_reg(9, 0); // expect 0x110
+    rec(&mut a, &mut names, "DMAC_16B_SAR_OFF", 0);
+
+    // 4. Verify SH7305 CHCR.TE read-1-then-write-0 rule, then run fixed-source fill (SM=0, DM=1, TS=2 [4B], count=2)
+    // First write 0 WITHOUT reading CHCR0 -> TE stays 1!
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 1, 3);
+    a.mov_l_load_disp(1, 3, 0); // now read CHCR0 -> should STILL have TE=1 (0x2)!
+    a.mov_imm(5, 3);
+    a.and_reg(5, 0);
+    rec(&mut a, &mut names, "DMAC_TE_STICKY_UNREAD", 0);
+    // Now that TE=1 was read, writing 0 clears TE!
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 1, 3);
+    a.mov_l_lit(0, 0x104);
+    a.add_reg(9, 0);
+    a.mov_l_store_disp(0, 1, 0); // SAR0 = phys(src+4) -> 0x5566_7788
+    a.mov_l_lit(0, 0x230);
+    a.add_reg(9, 0);
+    a.mov_l_store_disp(0, 1, 1); // DAR0 = phys(dst+0x30)
+    a.mov_imm(0, 2);
+    a.mov_l_store_disp(0, 1, 2); // TCR0 = 2
+    a.mov_l_lit(0, 0x0000_4411); // DM=1, SM=0, RS=4, TS=2 (4B), DE=1
+    a.mov_l_store_disp(0, 1, 3);
+    a.mov_imm(0, 32);
+    a.label("dmac_wait_3");
+    a.dt(0);
+    a.bf("dmac_wait_3");
+    a.mov_l_load_disp(3, 12, 0); // dst+0x30
+    rec(&mut a, &mut names, "DMAC_FIX_DST0", 0);
+    a.mov_l_load_disp(3, 13, 0); // dst+0x34
+    rec(&mut a, &mut names, "DMAC_FIX_DST1", 0);
+    a.mov_l_load_disp(1, 0, 0);
+    a.sub_reg(9, 0); // SAR0 unchanged -> expect 0x104
+    rec(&mut a, &mut names, "DMAC_FIX_SAR_OFF", 0);
+
+    // Restore DMAC CH0 and DMAOR (read CHCR0 first so TE clears cleanly)
+    a.mov_l_load_disp(1, 3, 0);
+    a.mov_imm(0, 0);
+    a.mov_l_store_disp(0, 1, 3);
+    for i in 0..4u16 {
+        a.mov_l_load_disp(10, 1 + i, 0);
+        a.mov_l_store_disp(0, 1, i);
+    }
+    a.mov_l_lit(5, 0xFE00_8060);
+    a.mov_l_load_disp(10, 0, 0);
+    a.mov_w_store(0, 5);
+    // Restore MSTPCR0 (r8)
+    a.mov_l_lit(1, 0xA415_0030);
+    a.mov_l_store(8, 1);
+    a.maybe_flush_lits();
+
+    // 5. SDHI (0xA4CF) clock-gating via MSTPCR2 bit 17 (0x0002_0000)
+    a.mov_l_lit(1, 0xA415_0038); // MSTPCR2
+    a.mov_l_load(1, 12); // r12 = saved MSTPCR2
+    a.mov_l_lit(2, 0xA4CF_0020); // SD_INFO1_MASK
+    // Gate OFF bit 17 -> read must be 0
+    a.mov_l_lit(0, 0x0002_0000);
+    a.or_reg(12, 0);
+    a.mov_l_store(0, 1);
+    a.mov_w_load(2, 0);
+    a.extu_w(0, 0);
+    rec(&mut a, &mut names, "SDHI_GATED_READ", 0);
+    // Gate ON bit 17 = 0 -> write 0x031D & 0x837F, read back!
+    a.mov_l_lit(0, !0x0002_0000u32);
+    a.and_reg(12, 0);
+    a.mov_l_store(0, 1);
+    a.mov_l_lit(0, 0x031D);
+    a.mov_w_store(0, 2);
+    a.mov_w_load(2, 0);
+    a.extu_w(0, 0);
+    rec(&mut a, &mut names, "SDHI_INFO1_MASK_RW", 0);
+    a.mov_l_lit(3, 0xA4CF_0022);
+    a.mov_l_lit(0, 0x837F);
+    a.mov_w_store(0, 3);
+    a.mov_w_load(3, 0);
+    a.extu_w(0, 0);
+    rec(&mut a, &mut names, "SDHI_INFO2_MASK_RW", 0);
+    // Restore MSTPCR2
+    a.mov_l_store(12, 1);
+    a.maybe_flush_lits();
+
+    // 6. ADC (0xA461_0088) single conversion completion flags (ADF=bit15, ADST=bit13)
+    a.mov_l_lit(1, 0xA461_0088);
+    a.mov_w_load(1, 13); // save ADCSR
+    a.mov_l_lit(0, 0x2040); // ADST=1, CKS=1, ch=0
+    a.mov_w_store(0, 1);
+    a.mov_l_lit(2, 20000);
+    a.label("adc_poll");
+    a.mov_w_load(1, 0);
+    a.mov_l_lit(3, 0x8000);
+    a.tst_reg(3, 0);
+    a.bf("adc_done");
+    a.dt(2);
+    a.bf("adc_poll");
+    a.label("adc_done");
+    a.mov_l_lit(3, 0xA000); // mask ADF(0x8000) | ADST(0x2000)
+    a.and_reg(3, 0);
+    rec(&mut a, &mut names, "ADC_DONE_ADF_ADST", 0);
+    a.mov_w_store(13, 1); // restore ADCSR
+
+    // 7. PMU (0xA44C) non-destructive read check
+    a.mov_l_lit(1, 0xA44C_0004);
+    a.mov_w_load(1, 0);
+    a.extu_w(0, 0);
+    rec(&mut a, &mut names, "PMU_0004", 0);
+    a.mov_l_lit(1, 0xA44C_0006);
+    a.mov_b_load(1, 0);
+    a.extu_b(0, 0);
+    rec(&mut a, &mut names, "PMU_0006", 0);
+
+    a.mov_l_load_postinc(15, 14);
+    a.mov_l_load_postinc(15, 13);
+    a.mov_l_load_postinc(15, 12);
+    a.mov_l_load_postinc(15, 11);
+    a.mov_l_load_postinc(15, 10);
+    a.mov_l_load_postinc(15, 9);
+    a.mov_l_load_postinc(15, 8);
+    a.lds_l_pr_pop(15);
+    a.mov_imm(0, 0);
+    a.rts();
+    a.nop();
+    (a.finish(0), names)
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry point
 // ---------------------------------------------------------------------------
 
@@ -3885,8 +6398,74 @@ fn main() {
                     let (code, names) = build_probe_wdt_scif_lcd();
                     run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
                 }
+                "dsp-ops" => {
+                    let (code, names) = build_probe_dsp_ops();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-ops2" => {
+                    let (code, names) = build_probe_dsp_ops2();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-dual-mod" => {
+                    let (code, names) = build_probe_dsp_dual_mod();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-regs" => {
+                    let (code, names) = build_probe_dsp_regs();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-dsr" => {
+                    let (code, names) = build_probe_dsp_dsr();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "dsp-edge" => {
+                    let (code, names) = build_probe_dsp_edge();
+                    run_live_probe(suite, EXEC_FLAG_CATCH_EXC, &code, &names, emu_only);
+                }
+                "mmu-exc" => {
+                    let (code, names) = build_probe_mmu_exc();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "dmac-periph" => {
+                    let (code, names) = build_probe_dmac_periph();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
                 _ => {
-                    eprintln!("Unknown probe suite '{suite}'. Available: cmt-gpio, dsp, dsp-explore, dsp-enc, dsp-disabled, cache, wdt-scif-lcd");
+                    eprintln!("Unknown probe suite '{suite}'. Available: cmt-gpio, dsp, dsp-explore, dsp-enc, dsp-disabled, dsp-ops, cache, wdt-scif-lcd");
+                    process::exit(1);
+                }
+            }
+        }
+        "fuzz" => {
+            let mode = args.get(2).map(String::as_str).unwrap_or("cpu");
+            let batches: usize = args
+                .get(3)
+                .filter(|s| !s.starts_with("--"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10);
+            let seed: u64 = args
+                .get(4)
+                .filter(|s| !s.starts_with("--"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let emu_only = args.iter().any(|a| a == "--emu-only");
+            match mode {
+                "cpu" => run_fuzz_cpu(batches, seed, emu_only),
+                "dsp" => run_fuzz_dsp(batches, seed, emu_only),
+                _ => {
+                    eprintln!("Unknown fuzz mode '{mode}'. Available: cpu, dsp");
                     process::exit(1);
                 }
             }

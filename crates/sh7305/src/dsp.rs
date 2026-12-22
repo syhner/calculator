@@ -10,10 +10,10 @@ use crate::bus::{Bus, BusError};
 
 /// `SR.S` (bit 1): DSP/MAC saturation mode.
 pub const SR_S: u32 = 1 << 1;
-/// `SR.DMY` (bit 10): Y-memory modulo addressing enable.
-pub const SR_DMY: u32 = 1 << 10;
-/// `SR.DMX` (bit 11): X-memory modulo addressing enable.
-pub const SR_DMX: u32 = 1 << 11;
+/// `SR.DMX` (bit 10): X-memory modulo addressing enable (verified on physical SH7305 silicon).
+pub const SR_DMX: u32 = 1 << 10;
+/// `SR.DMY` (bit 11): Y-memory modulo addressing enable (verified on physical SH7305 silicon).
+pub const SR_DMY: u32 = 1 << 11;
 
 /// `DSR` flag bits (verified on SH7305 silicon):
 /// - bit 7 (`0x80`): `GT` (signed > 0)
@@ -97,67 +97,67 @@ impl Dsp {
         self.a1 = hi | (lo as i64);
     }
 
-    /// Reads a 40-bit value from DSP register code (`4=A1G, 5=A1, 6=A0G, 7=A0, 8=X0, 9=X1, A=Y0, B=Y1, C=M0, D=M1`).
+    /// Reads a 40-bit value from DSP register code (verified on physical SH7305 silicon:
+    /// `5=A1, 7=A0, 8=X0, 9=X1, A=Y0, B=Y1, C=M0, D=A1G, E=M1, F=A0G`).
     pub fn read_reg40(&self, code: u8) -> i64 {
         match code & 0xF {
-            0x4 => self.a1g() as i8 as i64,
             0x5 => self.a1,
-            0x6 => self.a0g() as i8 as i64,
             0x7 => self.a0,
             0x8 => self.x0 as i32 as i64,
             0x9 => self.x1 as i32 as i64,
             0xA => self.y0 as i32 as i64,
             0xB => self.y1 as i32 as i64,
             0xC => self.m0 as i32 as i64,
-            0xD => self.m1 as i32 as i64,
+            0xD => self.a1g() as i8 as i64,
+            0xE => self.m1 as i32 as i64,
+            0xF => self.a0g() as i8 as i64,
             _ => 0,
         }
     }
 
     /// Reads a 32-bit value from DSP register code.
-    pub fn read_reg32(&self, code: u8) -> u32 {
+    pub fn read_reg32(&self, code: u8) -> Option<u32> {
         match code & 0xF {
-            0x4 => self.a1g() as i8 as i32 as u32,
-            0x5 => self.a1_lo(),
-            0x6 => self.a0g() as i8 as i32 as u32,
-            0x7 => self.a0_lo(),
-            0x8 => self.x0,
-            0x9 => self.x1,
-            0xA => self.y0,
-            0xB => self.y1,
-            0xC => self.m0,
-            0xD => self.m1,
-            _ => 0,
+            0x5 => Some(self.a1_lo()),
+            0x7 => Some(self.a0_lo()),
+            0x8 => Some(self.x0),
+            0x9 => Some(self.x1),
+            0xA => Some(self.y0),
+            0xB => Some(self.y1),
+            0xC => Some(self.m0),
+            0xD => Some(self.a1g() as i8 as i32 as u32),
+            0xE => Some(self.m1),
+            0xF => Some(self.a0g() as i8 as i32 as u32),
+            _ => None,
         }
     }
 
     /// Writes a 32-bit value to DSP register code (auto sign-extending into guard bits for A0/A1).
     pub fn write_reg32(&mut self, code: u8, val: u32) {
         match code & 0xF {
-            0x4 => self.set_a1g(val as u8),
             0x5 => self.set_a1(val),
-            0x6 => self.set_a0g(val as u8),
             0x7 => self.set_a0(val),
             0x8 => self.x0 = val,
             0x9 => self.x1 = val,
             0xA => self.y0 = val,
             0xB => self.y1 = val,
             0xC => self.m0 = val,
-            0xD => self.m1 = val,
+            0xD => self.set_a1g(val as u8),
+            0xE => self.m1 = val,
+            0xF => self.set_a0g(val as u8),
             _ => {}
         }
     }
 
-    /// Writes a 40-bit result to DSP destination register (with optional `SR.S` 32-bit saturation for A0/A1).
+    /// Writes a 40-bit result to DSP destination register.
+    /// Verified on physical SH7305 silicon: when `SR.S=1` (`saturate`), ALL DSP destinations
+    /// (including `A0`/`A1`) saturate to signed 32-bit `[i32::MIN, i32::MAX]` (sign-extended into guard bits).
     pub fn write_reg40(&mut self, code: u8, val: i64, saturate: bool) {
-        let mut v = Self::sext40(val);
-        if saturate {
-            if v > i32::MAX as i64 {
-                v = i32::MAX as i64;
-            } else if v < i32::MIN as i64 {
-                v = i32::MIN as i64;
-            }
-        }
+        let v = if saturate {
+            val.clamp(i32::MIN as i64, i32::MAX as i64)
+        } else {
+            Self::sext40(val)
+        };
         match code & 0xF {
             0x5 => self.a1 = v,
             0x7 => self.a0 = v,
@@ -166,27 +166,67 @@ impl Dsp {
             0xA => self.y0 = v as u32,
             0xB => self.y1 = v as u32,
             0xC => self.m0 = v as u32,
-            0xD => self.m1 = v as u32,
+            0xE => self.m1 = v as u32,
+            _ => {}
+        }
+    }
+
+    /// Writes an unsigned 32-bit result (zero-extended into guard bits for `A0`/`A1`, used by `PSHL`/`PAND`/`POR`/`PXOR`).
+    pub fn write_reg_u32_zext(&mut self, code: u8, val: u32) {
+        let v = val as u64 as i64;
+        match code & 0xF {
+            0x5 => self.a1 = v,
+            0x7 => self.a0 = v,
+            0x8 => self.x0 = val,
+            0x9 => self.x1 = val,
+            0xA => self.y0 = val,
+            0xB => self.y1 = val,
+            0xC => self.m0 = val,
+            0xE => self.m1 = val,
             _ => {}
         }
     }
 
     /// Updates `DSR` condition flags (`GT`, `Z`, `N`, `V`, `DC`) from a 40-bit ALU result.
-    fn update_dsr(&mut self, res40: i64, carry: bool, overflow: bool) {
-        let s = Self::sext40(res40);
+    /// Verified on physical SH7305 silicon:
+    /// - When `saturated` (`SR.S=1`), `DSR.V` is cleared (`0`) and flags reflect the saturated result
+    /// - Otherwise `V` is signed 32-bit overflow (`!(i32::MIN..=i32::MAX)` or explicit shift overflow),
+    ///   and when `suppress_v` is set (undocumented `PSHA` `Sy[22:21]==0b10`), `V` is forced `0`
+    /// - `set_gt = true` for arithmetic ops; `false` for logic & shift ops (`PAND`/`POR`/`PXOR`/`PSHL`/`PSHA`),
+    ///   which clear BOTH `GT` (`CS=4`) and `GE` (`CS=5`)
+    /// - `force_carry_dc = true` for `PADDC`/`PSUBC` (always writes carry/borrow to `DC`, ignoring `CS`)
+    /// - `CS`: `0=C, 1=N, 2=Z, 3=V, 4=GT, 5=GE (arith GT|Z), 6=0, 7=0`
+    fn update_dsr(
+        &mut self,
+        res40: i64,
+        carry: bool,
+        overflow: bool,
+        set_gt: bool,
+        force_carry_dc: bool,
+        saturated: bool,
+    ) {
+        let (s, v) = if saturated {
+            (res40.clamp(i32::MIN as i64, i32::MAX as i64), false)
+        } else {
+            let v = overflow || !(i32::MIN as i64..=i32::MAX as i64).contains(&res40);
+            (Self::sext40(res40), v)
+        };
         let z = s == 0;
         let n = s < 0;
-        let gt = s > 0;
-        let v = overflow || s > i32::MAX as i64 || s < i32::MIN as i64;
+        let gt = set_gt && s > 0;
         let cs = (self.dsr >> 1) & 0x07;
-        let dc = match cs {
-            0 => carry,
-            1 => n,
-            2 => z,
-            3 => v,
-            4 => gt,
-            5 => !n,
-            _ => carry,
+        let dc = if force_carry_dc {
+            carry
+        } else {
+            match cs {
+                0 => carry,
+                1 => n,
+                2 => z,
+                3 => v,
+                4 => gt,
+                5 => set_gt && (gt || z),
+                _ => false,
+            }
         };
         let mut flags = 0u32;
         if gt {
@@ -273,24 +313,31 @@ impl Dsp {
         }
 
         if is_store {
-            if is_long {
-                bus.write32(addr, self.read_reg32(ds))?;
+            if let Some(val32) = self.read_reg32(ds) {
+                if is_long {
+                    bus.write32(addr, val32)?;
+                } else {
+                    let w = match ds {
+                        0xD => self.a1g() as i8 as i16 as u16,
+                        0xF => self.a0g() as i8 as i16 as u16,
+                        _ => (val32 >> 16) as u16,
+                    };
+                    bus.write16(addr, w)?;
+                }
             } else {
-                let w = match ds {
-                    0x4 => self.a1g() as i8 as i16 as u16,
-                    0x6 => self.a0g() as i8 as i16 as u16,
-                    _ => (self.read_reg32(ds) >> 16) as u16,
-                };
-                bus.write16(addr, w)?;
+                // Unused ds code (0..4, 6): verified NOP on physical SH7305 silicon
+                return Ok(());
             }
+        } else if self.read_reg32(ds).is_none() {
+            return Ok(());
         } else if is_long {
             let v = bus.read32(addr)?;
             self.write_reg32(ds, v);
         } else {
             let w = bus.read16(addr)?;
             match ds {
-                0x4 => self.set_a1g(w as u8),
-                0x6 => self.set_a0g(w as u8),
+                0xD => self.set_a1g(w as u8),
+                0xF => self.set_a0g(w as u8),
                 _ => self.write_reg32(ds, (w as u32) << 16),
             }
         }
@@ -331,14 +378,17 @@ impl Dsp {
             }
         };
 
-        // X transfer
+        // X transfer (SH4AL-DSP X-bus only connects to on-chip XRAM 0xE500_7000..0xE500_8FFF)
         if ix != 0 {
             let addr = r[ax_reg];
+            let in_xram = (0xE500_7000..0xE500_9000).contains(&addr);
             if x_store {
-                let src = if (da & 2) != 0 { self.a1_lo() } else { self.a0_lo() };
-                bus.write16(addr, (src >> 16) as u16)?;
+                if in_xram {
+                    let src = if (da & 2) != 0 { self.a1_lo() } else { self.a0_lo() };
+                    bus.write16(addr, (src >> 16) as u16)?;
+                }
             } else {
-                let w = bus.read16(addr)?;
+                let w = if in_xram { bus.read16(addr)? } else { 0 };
                 if (da & 2) != 0 {
                     self.x1 = (w as u32) << 16;
                 } else {
@@ -355,14 +405,17 @@ impl Dsp {
             }
         }
 
-        // Y transfer
+        // Y transfer (SH4AL-DSP Y-bus only connects to on-chip YRAM 0xE501_7000..0xE501_8FFF)
         if iy != 0 {
             let addr = r[ay_reg];
+            let in_yram = (0xE501_7000..0xE501_9000).contains(&addr);
             if y_store {
-                let src = if (da & 1) != 0 { self.a1_lo() } else { self.a0_lo() };
-                bus.write16(addr, (src >> 16) as u16)?;
+                if in_yram {
+                    let src = if (da & 1) != 0 { self.a1_lo() } else { self.a0_lo() };
+                    bus.write16(addr, (src >> 16) as u16)?;
+                }
             } else {
-                let w = bus.read16(addr)?;
+                let w = if in_yram { bus.read16(addr)? } else { 0 };
                 if (da & 1) != 0 {
                     self.y1 = (w as u32) << 16;
                 } else {
@@ -390,15 +443,24 @@ impl Dsp {
         let sat = (sr & SR_S) != 0;
         let top2 = (op2 >> 14) & 3;
 
-        // 01xx: PMULS / PSUB+PMULS / PADD+PMULS
+        // 01xx: PMULS (0x4xxx) / PSUB+PMULS (0x6xxx) / PADD+PMULS (0x7xxx)
         if top2 == 1 {
             let sub_op = (op2 >> 12) & 3; // 0=PMULS, 2=PSUB+PMULS, 3=PADD+PMULS
+            if sub_op == 1 || (sub_op == 0 && (op2 & 0x00FB) != 0) {
+                return;
+            }
             let ee = ((op2 >> 10) & 3) as u8;
             let ff = ((op2 >> 8) & 3) as u8;
             let xx = ((op2 >> 6) & 3) as u8;
             let yy = ((op2 >> 4) & 3) as u8;
-            let dg = if (op2 & (1 << 2)) != 0 { 0xDu8 } else { 0xCu8 }; // M0 or M1
-            let du = if (op2 & 1) != 0 { 0x7u8 } else { 0x5u8 }; // A0 or A1
+            let dg = if (op2 & (1 << 2)) != 0 { 0xEu8 } else { 0xCu8 }; // M0 or M1
+            // Verified on physical SH7305 silicon: du (bits 1..0) = 0:X0, 1:Y0, 2:A0, 3:A1
+            let du = match op2 & 3 {
+                0 => 0x8u8, // X0
+                1 => 0xAu8, // Y0
+                2 => 0x7u8, // A0
+                _ => 0x5u8, // A1
+            };
 
             // Read all sources before writing destinations (parallel semantics!)
             let se = self.read_se(ee) as i32;
@@ -406,8 +468,10 @@ impl Dsp {
             let sx = self.read_sx(xx);
             let sy = self.read_sy(yy);
 
-            // Signed 16x16 -> 32-bit fractional multiply (shifted left 1, saturating -1*-1 = 0x7FFF_FFFF)
-            let prod = if se == -32768 && sf == -32768 {
+            // Signed 16x16 -> 32-bit fractional multiply (shifted left 1).
+            // Verified on SH7305 silicon: -32768 * -32768 saturates to 0x7FFF_FFFF only when SR.S=1;
+            // when SR.S=0 it wraps to 0x8000_0000.
+            let prod = if sat && se == -32768 && sf == -32768 {
                 0x7FFF_FFFFu32
             } else {
                 ((se * sf) << 1) as u32
@@ -419,13 +483,13 @@ impl Dsp {
                 let res = sx - sy;
                 let borrow = (sx as u32) < (sy as u32);
                 self.write_reg40(du, res, sat);
-                self.update_dsr(res, borrow, false);
+                self.update_dsr(res, borrow, false, true, false, sat);
             } else if sub_op == 3 {
                 // PADD
                 let res = sx + sy;
                 let carry = ((sx as u32) as u64 + (sy as u32) as u64) > 0xFFFF_FFFF;
                 self.write_reg40(du, res, sat);
-                self.update_dsr(res, carry, false);
+                self.update_dsr(res, carry, false, true, false, sat);
             }
             return;
         }
@@ -436,23 +500,63 @@ impl Dsp {
             let is_arith = (op2 & 0x1000) != 0;
             let imm = (((op2 >> 4) & 0x7F) as i8) << 1 >> 1; // 7-bit signed shift (-64..63)
             let src = self.read_reg40(dz);
-            let res = if imm >= 0 {
-                let sh = (imm as u32).min(39);
-                if is_arith {
-                    Self::sext40(src << sh)
+            if is_arith {
+                let (math_res, res40, ovf, carry) = if imm >= 0 {
+                    let sh = imm as u32;
+                    let c = if sh > 0 && sh <= 32 {
+                        (((src as u32) >> (32 - sh)) & 1) != 0
+                    } else {
+                        false
+                    };
+                    let wide = (src as i128) << sh;
+                    let res40 = if sh >= 40 {
+                        0
+                    } else {
+                        Self::sext40(src.wrapping_shl(sh))
+                    };
+                    let ovf = wide < (i32::MIN as i128) || wide > (i32::MAX as i128);
+                    (wide, res40, ovf, c)
                 } else {
-                    ((src as u32) << sh.min(31)) as i32 as i64
+                    let r = (-imm) as u32;
+                    let c = if r <= 40 {
+                        ((src >> (r - 1)) & 1) != 0
+                    } else {
+                        src < 0
+                    };
+                    let r40 = src >> r.min(39);
+                    (r40 as i128, r40, false, c)
+                };
+                if sat {
+                    let clamped = math_res.clamp(i32::MIN as i128, i32::MAX as i128) as i64;
+                    self.write_reg40(dz, clamped, false);
+                    self.update_dsr(clamped, carry, false, false, false, true);
+                } else {
+                    self.write_reg40(dz, res40, false);
+                    self.update_dsr(res40, carry, ovf, false, false, false);
                 }
             } else {
-                let sh = ((-imm) as u32).min(39);
-                if is_arith {
-                    src >> sh
+                let hi = ((src as u32) >> 16) as u16;
+                let (shifted, carry) = if imm >= 0 {
+                    let sh = imm as u32;
+                    let c = if sh > 0 && sh <= 16 {
+                        ((hi >> (16 - sh)) & 1) != 0
+                    } else {
+                        false
+                    };
+                    (if sh >= 16 { 0 } else { hi << sh }, c)
                 } else {
-                    ((src as u32) >> sh.min(31)) as i32 as i64
-                }
-            };
-            self.write_reg40(dz, res, sat);
-            self.update_dsr(res, false, false);
+                    let sh = (-imm) as u32;
+                    let c = if sh > 0 && sh <= 16 {
+                        ((hi >> (sh - 1)) & 1) != 0
+                    } else {
+                        false
+                    };
+                    (if sh >= 16 { 0 } else { hi >> sh }, c)
+                };
+                let u = (shifted as u32) << 16;
+                self.write_reg_u32_zext(dz, u);
+                self.update_dsr(u as i32 as i64, carry, false, false, false, false);
+            }
             return;
         }
 
@@ -468,123 +572,227 @@ impl Dsp {
             if (cond == 2 && !dc) || (cond == 3 && dc) {
                 return;
             }
+            // Verified on physical SH7305 silicon: conditional DCT/DCF instructions never modify DSR.
+            let upd_dsr = cond < 2;
 
             let sx = self.read_sx(xx);
             let sy = self.read_sy(yy);
 
             match op_hi {
-                // 0xB0..0xB3: PADDC (cond=0) / PADD (cond=1..3)
-                0xC => {
-                    let cin = if cond == 0 && dc { 1i64 } else { 0 };
-                    let res = sx + sy + cin;
-                    let sum32 = (sx as u32 as u64) + (sy as u32 as u64) + (cin as u64);
-                    let carry = sum32 > 0xFFFF_FFFF;
-                    self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, carry, false);
-                }
-                // 0xA0..0xA3: PSUBC (cond=0) / PSUB (cond=1..3)
-                0x8 => {
-                    let bin = if cond == 0 && dc { 1i64 } else { 0 };
-                    let res = sx - sy - bin;
-                    let borrow = (sx as u32 as u64) < ((sy as u32 as u64) + (bin as u64));
-                    self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, borrow, false);
-                }
-                // 0x94..0x97: PAND
-                0x5 => {
-                    let res = ((sx as u32) & (sy as u32)) as i32 as i64;
-                    self.write_reg40(dz, res, false);
-                    self.update_dsr(res, false, false);
-                }
-                // 0xA4..0xA7: PXOR
-                0x9 => {
-                    let res = ((sx as u32) ^ (sy as u32)) as i32 as i64;
-                    self.write_reg40(dz, res, false);
-                    self.update_dsr(res, false, false);
-                }
-                // 0xB4..0xB7: POR
-                0xD => {
-                    let res = ((sx as u32) | (sy as u32)) as i32 as i64;
-                    self.write_reg40(dz, res, false);
-                    self.update_dsr(res, false, false);
-                }
-                // 0x8C..0x8F: PCLR
-                0x3 => {
-                    self.write_reg40(dz, 0, false);
-                    self.update_dsr(0, false, false);
-                }
-                // 0x90..0x93: PSHR (arithmetic right shift by 1) / PSHA Sx, Sy, Dz
-                0x4 => {
-                    let res = if cond == 1 {
-                        sx >> 1
-                    } else {
-                        let sh = ((sy >> 16) as i16) as i32;
-                        if sh >= 0 {
-                            Self::sext40(sx << (sh as u32).min(39))
-                        } else {
-                            sx >> ((-sh) as u32).min(39)
+                // 0x80..0x83: PSHL Sx, Sy, Dz (6-bit shift count Sy[21:16]; verified on SH7305 silicon)
+                0x0 => {
+                    let k = ((sy >> 16) & 0x3F) as u32;
+                    let hi = ((sx as u32) >> 16) as u16;
+                    let (shifted, carry) = match k {
+                        0 => (hi, false),
+                        1..=15 => (hi << k, ((hi >> (16 - k)) & 1) != 0),
+                        16 => (0, (hi & 1) != 0),
+                        17..=31 => (0, false),
+                        32..=47 => {
+                            let sign_fill: u16 = if sx < 0 { 0xFFFF } else { 0 };
+                            (sign_fill << (k - 32), false)
+                        }
+                        48 => (0, (hi >> 15) != 0),
+                        _ => {
+                            let r = 64 - k;
+                            (hi >> r, ((hi >> (r - 1)) & 1) != 0)
                         }
                     };
-                    self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, (sx & 1) != 0, false);
+                    let u = (shifted as u32) << 16;
+                    self.write_reg_u32_zext(dz, u);
+                    if upd_dsr {
+                        self.update_dsr(u as i32 as i64, carry, false, false, false, false);
+                    }
                 }
-                // 0x98..0x9B: PINC Sx, Dz (Sx + 0x0001_0000)
-                0x6 => {
-                    let res = sx + 0x0001_0000;
-                    self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, false, false);
-                }
-                // 0x84..0x87: PDEC Sx, Dz (Sx - 0x0001_0000)
+                // 0x84..0x87: PSUB Sy, Sx, Dz (verified on SH7305 silicon: Sy - Sx)
                 0x1 => {
-                    let res = sx - 0x0001_0000;
+                    let res = sy - sx;
+                    let borrow = (sy as u32) < (sx as u32);
                     self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, false, false);
+                    if upd_dsr {
+                        self.update_dsr(res, borrow, false, true, false, sat);
+                    }
                 }
-                // 0x88..0x8B: PABS Sx, Dz
+                // 0x88: PABS Sx, Dz (cond=0) / 0x89..0x8B: PDEC Sx, Dz (upper 16-bit decrement, bits 15..0 cleared)
                 0x2 => {
-                    let res = if sx < 0 { -sx } else { sx };
-                    self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, false, false);
-                }
-                // 0x80..0x83: PSHL Sx, Sy, Dz
-                0x0 => {
-                    let sh = ((sy >> 16) as i16) as i32;
-                    let u = sx as u32;
-                    let res = if sh >= 0 {
-                        (u << (sh as u32).min(31)) as i32 as i64
+                    if cond == 0 {
+                        let neg = sx < 0;
+                        let res = if neg { -sx } else { sx };
+                        self.write_reg40(dz, res, sat);
+                        self.update_dsr(res, neg, false, true, false, sat);
                     } else {
-                        (u >> ((-sh) as u32).min(31)) as i32 as i64
+                        let borrow = ((sx as u32) & 0xFFFF_0000) == 0;
+                        let res = (sx & !0xFFFF) - 0x0001_0000;
+                        self.write_reg40(dz, res, sat);
+                        if upd_dsr {
+                            self.update_dsr(res, borrow, false, true, false, sat);
+                        }
+                    }
+                }
+                // 0x8C..0x8F: PCLR Dz
+                0x3 => {
+                    self.write_reg40(dz, 0, false);
+                    if upd_dsr {
+                        self.update_dsr(0, false, false, true, false, false);
+                    }
+                }
+                // 0x90..0x93: PSHA Sx, Sy, Dz (verified on SH7305 silicon: Sy[22:16] barrel shifter)
+                0x4 => {
+                    let sy7 = ((sy >> 16) & 0x7F) as u32;
+                    let is_rshift = (sy7 & 0x60) == 0x60; // -32..-1
+                    // Undocumented range Sy[22:21]==0b10 (0x40..0x5F): left-shifts by Sy[20:16]
+                    // while suppressing BOTH overflow (DSR.V) and saturation (SR.S).
+                    let ovf_sat_en = (sy7 & 0x60) != 0x40;
+                    let sat_en = sat && ovf_sat_en;
+                    let (math_res, res40, ovf, carry) = if !is_rshift {
+                        // Verified on SH7305 silicon: PSHA left shift count clamps at 32
+                        let s = (sy7 & 0x3F).min(32);
+                        let c = if ovf_sat_en && s > 0 {
+                            (((sx as u32) >> (32 - s)) & 1) != 0
+                        } else {
+                            false
+                        };
+                        let wide = (sx as i128) << s;
+                        let r40 = Self::sext40(sx.wrapping_shl(s));
+                        let ovf = ovf_sat_en
+                            && (wide < (i32::MIN as i128) || wide > (i32::MAX as i128));
+                        (wide, r40, ovf, c)
+                    } else {
+                        let r = 64 - (sy7 & 0x3F);
+                        let c = ((sx >> (r - 1)) & 1) != 0;
+                        let r40 = sx >> r;
+                        (r40 as i128, r40, false, c)
                     };
-                    self.write_reg40(dz, res, false);
-                    self.update_dsr(res, false, false);
+                    if sat_en {
+                        let clamped = math_res.clamp(i32::MIN as i128, i32::MAX as i128) as i64;
+                        self.write_reg40(dz, clamped, false);
+                        if upd_dsr {
+                            self.update_dsr(clamped, carry, false, false, false, true);
+                        }
+                    } else {
+                        self.write_reg40(dz, res40, false);
+                        if upd_dsr {
+                            if ovf_sat_en {
+                                self.update_dsr(res40, carry, ovf, false, false, false);
+                            } else {
+                                // Hardware treats bit 6 (Sy[22]==1) as a right-shift in the flag/sat unit:
+                                // DSR.V = 0, DSR.N = sign(sx), DSR.Z = (res40 == 0).
+                                let z = res40 == 0;
+                                let n = sx < 0;
+                                let cs = (self.dsr >> 1) & 0x07;
+                                let dc = match cs {
+                                    0 => carry,
+                                    1 => n,
+                                    2 => z,
+                                    _ => false,
+                                };
+                                let mut flags = 0u32;
+                                if z {
+                                    flags |= DSR_Z;
+                                }
+                                if n {
+                                    flags |= DSR_N;
+                                }
+                                if dc {
+                                    flags |= DSR_DC;
+                                }
+                                self.dsr = (self.dsr & !0xF1) | flags;
+                            }
+                        }
+                    }
+                }
+                // 0x94..0x97: PAND Sx, Sy, Dz (upper 16-bit AND, bits 15..0 cleared)
+                0x5 => {
+                    let u = ((sx as u32) & (sy as u32)) & 0xFFFF_0000;
+                    self.write_reg_u32_zext(dz, u);
+                    if upd_dsr {
+                        self.update_dsr(u as i32 as i64, false, false, false, false, false);
+                    }
+                }
+                // 0x98..0x9B: PINC Sx, Dz (upper 16-bit increment, bits 15..0 cleared)
+                0x6 => {
+                    let carry = ((sx as u32) & 0xFFFF_0000) == 0xFFFF_0000;
+                    let res = (sx & !0xFFFF) + 0x0001_0000;
+                    self.write_reg40(dz, res, sat);
+                    if upd_dsr {
+                        self.update_dsr(res, carry, false, true, false, sat);
+                    }
                 }
                 // 0x9C..0x9F: PDMSB Sx, Dz
                 0x7 => {
                     let sign = sx < 0;
                     let bits = if sign { !sx } else { sx };
-                    // Count leading bits matching sign in 40-bit value -> shift count in upper word
                     let lz = ((bits as u64) << 24).leading_zeros() as i32;
                     let count = (lz - 9).clamp(-8, 31);
                     let res = (count as i64) << 16;
                     self.write_reg40(dz, res, false);
-                    self.update_dsr(res, false, false);
+                    if upd_dsr {
+                        self.update_dsr(res, false, false, true, false, false);
+                    }
                 }
-                // 0xA8..0xAB: PABS Sy, Dz
+                // 0xA0..0xA3: PSUBC (cond=0) / PSUB (cond=1..3)
+                0x8 => {
+                    let is_c = cond == 0;
+                    let bin = if is_c && dc { 1i64 } else { 0 };
+                    let res = sx - sy - bin;
+                    let borrow = (sx as u32 as u64) < ((sy as u32 as u64) + (bin as u64));
+                    self.write_reg40(dz, res, sat);
+                    if upd_dsr {
+                        self.update_dsr(res, borrow, false, true, is_c, sat);
+                    }
+                }
+                // 0xA4..0xA7: PXOR Sx, Sy, Dz (upper 16-bit XOR, bits 15..0 cleared)
+                0x9 => {
+                    let u = ((sx as u32) ^ (sy as u32)) & 0xFFFF_0000;
+                    self.write_reg_u32_zext(dz, u);
+                    if upd_dsr {
+                        self.update_dsr(u as i32 as i64, false, false, false, false, false);
+                    }
+                }
+                // 0xA8: PABS Sy, Dz (cond=0) / 0xA9..0xAB: PDEC Sy, Dz (upper 16-bit decrement, bits 15..0 cleared)
                 0xA => {
-                    let res = if sy < 0 { -sy } else { sy };
-                    self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, false, false);
+                    if cond == 0 {
+                        let neg = sy < 0;
+                        let res = if neg { -sy } else { sy };
+                        self.write_reg40(dz, res, sat);
+                        self.update_dsr(res, neg, false, true, false, sat);
+                    } else {
+                        let borrow = ((sy as u32) & 0xFFFF_0000) == 0;
+                        let res = (sy & !0xFFFF) - 0x0001_0000;
+                        self.write_reg40(dz, res, sat);
+                        if upd_dsr {
+                            self.update_dsr(res, borrow, false, true, false, sat);
+                        }
+                    }
                 }
-                // 0xB8..0xBB: PINC Sy, Dz
+                // 0xB0..0xB3: PADDC (cond=0) / PADD (cond=1..3)
+                0xC => {
+                    let is_c = cond == 0;
+                    let cin = if is_c && dc { 1i64 } else { 0 };
+                    let res = sx + sy + cin;
+                    let sum32 = (sx as u32 as u64) + (sy as u32 as u64) + (cin as u64);
+                    let carry = sum32 > 0xFFFF_FFFF;
+                    self.write_reg40(dz, res, sat);
+                    if upd_dsr {
+                        self.update_dsr(res, carry, false, true, is_c, sat);
+                    }
+                }
+                // 0xB4..0xB7: POR Sx, Sy, Dz (upper 16-bit OR, bits 15..0 cleared)
+                0xD => {
+                    let u = ((sx as u32) | (sy as u32)) & 0xFFFF_0000;
+                    self.write_reg_u32_zext(dz, u);
+                    if upd_dsr {
+                        self.update_dsr(u as i32 as i64, false, false, false, false, false);
+                    }
+                }
+                // 0xB8..0xBB: PINC Sy, Dz (upper 16-bit increment, bits 15..0 cleared)
                 0xE => {
-                    let res = sy + 0x0001_0000;
+                    let carry = ((sy as u32) & 0xFFFF_0000) == 0xFFFF_0000;
+                    let res = (sy & !0xFFFF) + 0x0001_0000;
                     self.write_reg40(dz, res, sat);
-                    self.update_dsr(res, false, false);
-                }
-                // 0xAC..0xAF: PCOPY Sx, Dz
-                0xB => {
-                    self.write_reg40(dz, sx, sat);
-                    self.update_dsr(sx, false, false);
+                    if upd_dsr {
+                        self.update_dsr(res, carry, false, true, false, sat);
+                    }
                 }
                 // 0xBC..0xBF: PDMSB Sy, Dz
                 0xF => {
@@ -594,38 +802,43 @@ impl Dsp {
                     let count = (lz - 9).clamp(-8, 31);
                     let res = (count as i64) << 16;
                     self.write_reg40(dz, res, false);
-                    self.update_dsr(res, false, false);
+                    if upd_dsr {
+                        self.update_dsr(res, false, false, true, false, false);
+                    }
                 }
                 _ => {}
             }
             return;
         }
 
-        // 11xx: PNEG / PCOPY / PRND / PSWAP
+        // 11xx: PNEG (0xC9..0xCB) / PCOPY (0xD9..0xDB)
         let op_hi = (op2 >> 10) & 0x0F;
+        let cond = (op2 >> 8) & 0x03;
         let xx = ((op2 >> 6) & 3) as u8;
-        let yy = ((op2 >> 4) & 3) as u8;
         let dz = (op2 & 0xF) as u8;
+        let dc = (self.dsr & DSR_DC) != 0;
+        if (cond == 2 && !dc) || (cond == 3 && dc) {
+            return;
+        }
+        let upd_dsr = cond < 2;
         let sx = self.read_sx(xx);
-        let sy = self.read_sy(yy);
         match op_hi {
             0x2 => {
-                // PNEG Sx, Dz
+                // 0xC9..0xCB: PNEG Sx, Dz
                 let res = -sx;
                 self.write_reg40(dz, res, sat);
-                self.update_dsr(res, false, false);
+                if upd_dsr {
+                    self.update_dsr(res, sx != 0, false, true, false, sat);
+                }
             }
-            0x3 => {
-                // PNEG Sy, Dz
-                let res = -sy;
-                self.write_reg40(dz, res, sat);
-                self.update_dsr(res, false, false);
-            }
-            _ => {
-                // PCOPY Sx, Dz fallback
+            0x6 => {
+                // 0xD9..0xDB: PCOPY Sx, Dz
                 self.write_reg40(dz, sx, sat);
-                self.update_dsr(sx, false, false);
+                if upd_dsr {
+                    self.update_dsr(sx, false, false, true, false, sat);
+                }
             }
+            _ => {}
         }
     }
 }
@@ -662,5 +875,55 @@ mod tests {
         dsp.exec_alu(0xB027, 0);
         assert_eq!(dsp.a0_lo(), 0x1000_0001);
         assert_eq!(dsp.dsr & DSR_DC, 0);
+    }
+
+    #[test]
+    fn dsp_silicon_verified_saturation_dsr_and_shifts() {
+        // 1. SR.S=1 saturates ALL destinations (including A0) to 32-bit and clears DSR.V
+        let mut dsp = Dsp {
+            x0: 0x7000_0000,
+            y0: 0x7000_0000,
+            ..Default::default()
+        };
+        dsp.exec_alu(0xB107, SR_S); // PADD X0, Y0, A0
+        assert_eq!(dsp.a0_lo(), 0x7FFF_FFFF);
+        assert_eq!(dsp.a0g(), 0x00);
+        assert_eq!(dsp.dsr & 0xF1, DSR_GT); // V=0 when saturated
+
+        // 2. PADDC/PSUBC always write carry/borrow to DC regardless of DSR.CS
+        dsp.dsr = 5 << 1; // CS=5 (GE)
+        dsp.x0 = 0x0002_0000;
+        dsp.y0 = 0x0001_0000;
+        dsp.exec_alu(0xA007, 0); // PSUBC X0, Y0, A0 -> +0x10000 (GT=1, borrow=0)
+        assert_eq!(dsp.dsr & DSR_DC, 0); // DC=borrow=0 despite CS=5 & GT=1
+
+        // 3. Logic/shift ops clear both GT (CS=4) and GE (CS=5)
+        dsp.dsr = 5 << 1; // CS=5 (GE)
+        dsp.x0 = 0x0003_0000;
+        dsp.y0 = 0xFFF0_0000; // -16 -> shifts to 0 (Z=1)
+        dsp.exec_alu(0x8107, 0); // PSHL X0, Y0, A0
+        assert_eq!(dsp.a0_lo(), 0);
+        assert_eq!(dsp.dsr & 0xF1, DSR_Z); // Z=1, DC=0 despite CS=5
+
+        // 4. PSHA register shift count clamps left shift at 32 (A1G gets low byte)
+        dsp.x0 = 0x0EA3_7F17;
+        dsp.y0 = 0xBBB4_355E; // sy7=0x34 (+52 -> clamped to 32)
+        dsp.exec_alu(0x9105, 0); // PSHA X0, Y0, A1
+        assert_eq!(dsp.a1_lo(), 0x0000_0000);
+        assert_eq!(dsp.a1g(), 0x17);
+        assert_ne!(dsp.dsr & DSR_V, 0);
+
+        // 5. PSHL register undocumented range 0x20..0x2F uses sign fill << (k-32)
+        dsp.x0 = 0x8234_5678;
+        dsp.y0 = 0x0023_0000; // k=0x23 -> 0xFFFF << 3 = 0xFFF8
+        dsp.exec_alu(0x8107, 0);
+        assert_eq!(dsp.a0_lo(), 0xFFF8_0000);
+
+        // 6. PDEC borrow & PINC carry set DC when CS=0
+        dsp.dsr = 0;
+        dsp.x0 = 0x0000_0001;
+        dsp.exec_alu(0x8908, 0); // PDEC X0, X0 -> 0xFFFF_0000, borrow=1
+        assert_eq!(dsp.x0, 0xFFFF_0000);
+        assert_eq!(dsp.dsr & 0xF1, DSR_N | DSR_DC);
     }
 }
