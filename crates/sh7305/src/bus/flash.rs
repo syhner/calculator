@@ -107,6 +107,23 @@ impl Bus {
             0x2E => 0x0000,
             0x2F => 0x0000, // Sector size = 0x0100 * 256 = 64 KiB
             0x30 => 0x0001,
+            // Primary Vendor-Specific Extended Query Table (AMD/Spansion PRI v1.3 at 0x0040)
+            0x40 => b'P' as u16,
+            0x41 => b'R' as u16,
+            0x42 => b'I' as u16,
+            0x43 => b'1' as u16, // Major version '1'
+            0x44 => b'3' as u16, // Minor version '3'
+            0x45 => 0x0010,      // Address sensitive unlock (0=required) + process tech
+            0x46 => 0x0002,      // Erase suspend: Read/Write
+            0x47 => 0x0001,      // Sector protect: 1 sector per group
+            0x48 => 0x0000,      // Temporary sector unprotect: not supported
+            0x49 => 0x0008,      // Sector protect scheme: Advanced Sector Protection
+            0x4A => 0x0000,      // Simultaneous operation: not supported
+            0x4B => 0x0000,      // Burst mode: not supported
+            0x4C => 0x0002,      // Page mode: 8-word page
+            0x4D => 0x00B5,      // ACC supply min: 11.5V
+            0x4E => 0x00C5,      // ACC supply max: 12.5V
+            0x4F => 0x0004,      // Uniform sectors (top/bottom WP)
             _ => 0x0000,
         }
     }
@@ -225,7 +242,11 @@ impl Bus {
         let word_addr = (addr >> 1) & 0x7FF;
 
         if cmd == 0xF0 {
-            self.flash_state = FlashState::ReadArray;
+            // Per S29GL032N datasheet: exiting Unlock Bypass requires 0x90 -> 0x00;
+            // standalone 0xF0 stays in UnlockBypass read mode.
+            if self.flash_state != FlashState::UnlockBypass {
+                self.flash_state = FlashState::ReadArray;
+            }
             return;
         }
 

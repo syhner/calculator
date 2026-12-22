@@ -681,6 +681,8 @@ pub(crate) fn build_probe_dsp_ops2() -> (Vec<u8>, Vec<String>) {
         a.mov_reg(12, 2);
         a.emit(0xF656); // movs.l @r2, a1
         a.mov_imm(0, 0);
+        a.emit(0x400A); // lds r0, mach = 0
+        a.emit(0x401A); // lds r0, macl = 0
         a.emit(0x406A); // dsr = 0
     };
 

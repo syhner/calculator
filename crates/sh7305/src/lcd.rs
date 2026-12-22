@@ -90,9 +90,7 @@ impl Lcd {
             }
             // R2: Analog control / power
             0x02 => {}
-            // R4: Set row / column address
-            // High bit set (0x80..0xBF): row (0..63)
-            // High bit clear (0x00..0x1F or 0x20..0x3F): column byte (0..19)
+            // R4: Set row / column address (verified against Casio OS PG2 ROM: uses 0x80..=0xFF for row)
             0x04 => {
                 if (value & 0x80) != 0 {
                     self.row = value & 0x3F;
@@ -100,7 +98,7 @@ impl Lcd {
                     self.col = (value & 0x1F).min((LCD_RAM_COLS - 1) as u8);
                 }
             }
-            // R6 / R5: Display start line (scroll) or contrast depending on driver
+            // R5: Display start line (scroll): T6K11/PG2 uses 0xC0..=0xFF (0x00..=0x3F is non-scroll control)
             0x05 => {
                 if (value & 0xC0) == 0xC0 {
                     self.start_line = value & 0x3F;
@@ -263,6 +261,7 @@ mod tests {
         lcd.write_data(0x80 | 3);
         lcd.write_data(16);
         lcd.write_select(0x07);
+        assert_eq!(lcd.read_data(), 0x00);
         // Control registers R0..R6/R8 are write-only (read back as 0x00 on real silicon)
         lcd.write_select(0x01);
         assert_eq!(lcd.read_data(), 0x00);

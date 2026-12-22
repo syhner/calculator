@@ -84,9 +84,9 @@ struct RefLine {
 struct IcacheBusRef {
     ram: Vec<u8>,
     icache: [[RefLine; 4]; 2],
-    icache_next: [usize; 2],
+    icache_lru: [[usize; 4]; 2],
     ocache: [[RefLine; 4]; 2],
-    ocache_next: [usize; 2],
+    ocache_lru: [[usize; 4]; 2],
     ice: bool,
     oce: bool,
     wt: bool,
@@ -97,12 +97,21 @@ impl IcacheBusRef {
         Self {
             ram: vec![0; RAM_SIZE],
             icache: Default::default(),
-            icache_next: [0; 2],
+            icache_lru: [[0, 1, 2, 3]; 2],
             ocache: Default::default(),
-            ocache_next: [0; 2],
+            ocache_lru: [[0, 1, 2, 3]; 2],
             ice: true,
             oce: true,
             wt: false,
+        }
+    }
+
+    fn touch_order(ord: &mut [usize; 4], way: usize) {
+        if let Some(pos) = ord.iter().position(|&w| w == way) {
+            for i in pos..3 {
+                ord[i] = ord[i + 1];
+            }
+            ord[3] = way;
         }
     }
 
@@ -138,14 +147,13 @@ impl IcacheBusRef {
         let set = Self::set_idx(paddr);
         let tag = Self::tag(paddr);
         if let Some(w) = Self::find_way(&self.icache, set, tag) {
+            Self::touch_order(&mut self.icache_lru[set], w);
             return w;
         }
         let way = if let Some(empty) = self.icache[set].iter().position(|l| !l.valid) {
             empty
         } else {
-            let w = self.icache_next[set];
-            self.icache_next[set] = (w + 1) & 3;
-            w
+            self.icache_lru[set][0]
         };
         let filled = self.fill_line(paddr & !0x1F);
         self.icache[set][way] = RefLine {
@@ -154,6 +162,7 @@ impl IcacheBusRef {
             tag,
             data: filled,
         };
+        Self::touch_order(&mut self.icache_lru[set], way);
         way
     }
 
@@ -161,14 +170,13 @@ impl IcacheBusRef {
         let set = Self::set_idx(paddr);
         let tag = Self::tag(paddr);
         if let Some(w) = Self::find_way(&self.ocache, set, tag) {
+            Self::touch_order(&mut self.ocache_lru[set], w);
             return w;
         }
         let way = if let Some(empty) = self.ocache[set].iter().position(|l| !l.valid) {
             empty
         } else {
-            let w = self.ocache_next[set];
-            self.ocache_next[set] = (w + 1) & 3;
-            w
+            self.ocache_lru[set][0]
         };
         if self.ocache[set][way].valid && self.ocache[set][way].dirty {
             let victim_paddr = self.ocache[set][way].tag | ((set as u32) << 5);
@@ -182,6 +190,7 @@ impl IcacheBusRef {
             tag,
             data: filled,
         };
+        Self::touch_order(&mut self.ocache_lru[set], way);
         way
     }
 
@@ -218,6 +227,7 @@ impl IcacheBusRef {
             let set = Self::set_idx(paddr);
             let tag = Self::tag(paddr);
             if let Some(way) = Self::find_way(&self.ocache, set, tag) {
+                Self::touch_order(&mut self.ocache_lru[set], way);
                 let off = (paddr & 0x1F) as usize;
                 self.ocache[set][way].data[off..off + 2].copy_from_slice(&bytes);
             }
@@ -281,7 +291,7 @@ impl IcacheBusRef {
                 l.dirty = false;
             }
         }
-        self.icache_next = [0; 2];
+        self.icache_lru = [[0, 1, 2, 3]; 2];
     }
 
     fn inval_ocache_all(&mut self) {
@@ -291,7 +301,7 @@ impl IcacheBusRef {
                 l.dirty = false;
             }
         }
-        self.ocache_next = [0; 2];
+        self.ocache_lru = [[0, 1, 2, 3]; 2];
     }
 }
 

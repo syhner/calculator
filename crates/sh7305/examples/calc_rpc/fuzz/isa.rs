@@ -434,7 +434,7 @@ fn gen_dsp_fuzz_case(rng: &mut Rng) -> DspFuzzCase {
         let yy = (rng.next_usize(4) as u16) << 4;
         let dz = ALU_DZ[rng.next_usize(ALU_DZ.len())];
         let cond = ((rng.next_usize(3) + 1) as u16) << 8; // 1=uncond, 2=DCT, 3=DCF
-        let item = match rng.next_usize(24) {
+        let item = match rng.next_usize(31) {
             0 => (0xF800, Some(0xB000 | xx | yy | dz)), // PADDC
             1 => (0xF800, Some(0xB000 | cond | xx | yy | dz)), // PADD (uncond/DCT/DCF)
             2 => (0xF800, Some(0xA000 | xx | yy | dz)), // PSUBC
@@ -467,18 +467,25 @@ fn gen_dsp_fuzz_case(rng: &mut Rng) -> DspFuzzCase {
                 (0xF800, Some(arith | (sh << 4) | dz))
             }
             22 => {
-                // PMULS (0x4xxx) / PSUB+PMULS (0x6xxx) / PADD+PMULS (0x7xxx)
+                // PMULS (0x4xxx) / PSUB+PMULS (0x6xxx) / PADD+PMULS (0x7xxx) with full 2-bit Dg (M0/M1/A0/A1)
                 let ee = (rng.next_usize(4) as u16) << 10;
                 let ff = (rng.next_usize(4) as u16) << 8;
-                let dg = (rng.next_usize(2) as u16) << 2;
+                let dg = (rng.next_usize(4) as u16) << 2;
                 let du = rng.next_usize(4) as u16;
                 let op2 = match rng.next_usize(3) {
-                    0 => 0x4000 | ee | ff | dg, // pure PMULS: bits 7..3,1..0 = 0
+                    0 => 0x4000 | ee | ff | dg, // pure PMULS: bits 7..4,1..0 = 0
                     1 => 0x6000 | ee | ff | xx | yy | dg | du,
                     _ => 0x7000 | ee | ff | xx | yy | dg | du,
                 };
                 (0xF800, Some(op2))
             }
+            23 => (0xF800, Some(0x8400 | xx | yy)), // PCMP Sx, Sy (dz=0)
+            24 => (0xF800, Some(0x9800 | xx | dz)), // PRND Sx, Dz
+            25 => (0xF800, Some(0xB800 | yy | dz)), // PRND Sy, Dz
+            26 => (0xF800, Some(0x9C00 | cond | xx | 0x0010 | dz)), // PSWAP Sx, Dz (yy=1)
+            27 => (0xF800, Some(0xBC00 | cond | 0x0040 | yy | dz)), // PSWAP Sy, Dz (xx=1)
+            28 => (0xF800, Some(0xE800 | cond | yy | dz)), // PNEG Sy, Dz
+            29 => (0xF800, Some(0xF800 | cond | yy | dz)), // PCOPY Sy, Dz
             _ => {
                 // MOVS.W / MOVS.L load/store via @r2 (r2 = scratch_buf, 4B aligned)
                 let ds = ALU_DZ[rng.next_usize(ALU_DZ.len())];

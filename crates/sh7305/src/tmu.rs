@@ -127,15 +127,18 @@ impl Tmu {
     }
 
     pub fn write16(&mut self, offset: u32, value: u16) {
-        let ch = match offset {
-            0x10 => &mut self.channels[0],
-            0x1C => &mut self.channels[1],
-            0x28 => &mut self.channels[2],
+        let (ch, valid_mask) = match offset {
+            0x10 => (&mut self.channels[0], 0x013Fu16),
+            0x1C => (&mut self.channels[1], 0x013Fu16),
+            0x28 => (&mut self.channels[2], 0x03FFu16),
             _ => return,
         };
+        if (ch.tcr & 7) != (value & 7) {
+            ch.prescale_acc = 0;
+        }
         // UNF (bit 8) can only be cleared by writing 0, not set by software
         let cleared_unf = (ch.tcr & (1 << 8)) & (value & (1 << 8));
-        ch.tcr = (value & !(1 << 8)) | cleared_unf;
+        ch.tcr = (value & (valid_mask & !(1 << 8))) | cleared_unf;
     }
 
     pub fn read32(&self, offset: u32) -> u32 {

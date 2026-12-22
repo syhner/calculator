@@ -200,6 +200,7 @@ fn build_sil_dmac_batch(cases: &[SilDmacCase]) -> Vec<u8> {
                         a.and_reg(8, 0);
                     }
                     a.mov_l_store(0, 13);
+                    a.mov_l_load(13, 0); // SH-4A MSTPCR0 read-back barrier
                 }
                 SilDmacOp::WriteDmaor { dme } => {
                     a.mov_imm(0, if dme { 1 } else { 0 });
@@ -957,12 +958,12 @@ fn build_sil_ctrl_batch(cases: &[SilCtrlCase]) -> Vec<u8> {
                 // and always set a safe RESUME_PC right after the loop in case anything traps!
                 a.mov_l_lit(0, 0x4000_10F0); // MD=1, DSP=1, IMASK=15
                 a.ldc_sr(0);
-                a.mov_imm(1, count as i8);
                 a.mov_imm(2, 0);
-                let total_bytes = (3 + pad_nops + body_len) * 2;
+                let total_bytes = (4 + pad_nops + body_len) * 2;
                 a.mov_imm(0, total_bytes as i8);
                 a.bsr("ctrl_set_resume_r0");
                 a.nop();
+                a.mov_imm(1, count as i8); // reload AFTER ctrl_set_resume_r0 (which clobbers r1!)
                 let ldrs_disp = (1 + pad_nops) as u16;
                 let ldre_disp = (pad_nops + body_len - 1) as u16;
                 a.emit(0x8C00 | ldrs_disp); // LDRS

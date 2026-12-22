@@ -19,6 +19,9 @@ pub fn disassemble(op: u16, pc: u32) -> String {
         0x0028 => "clrmac".into(),
         0x0048 => "clrs".into(),
         0x0058 => "sets".into(),
+        0x0088 => "clrdmxy".into(),
+        0x0098 => "setdmx".into(),
+        0x00C8 => "setdmy".into(),
         0x0019 => "div0u".into(),
         0x00AB => "synco".into(),
         _ => match op >> 12 {
@@ -38,6 +41,7 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                 0x3 => match m {
                     0x0 => format!("bsrf r{n}"),
                     0x2 => format!("braf r{n}"),
+                    0x4 => format!("nop.hint r{n}"),
                     0x6 => format!("movli.l @r{n}, r0"),
                     0x7 => format!("movco.l r0, @r{n}"),
                     0x8 => format!("pref @r{n}"),
@@ -62,7 +66,6 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     0x1 => format!("sts macl, r{n}"),
                     0x2 => format!("sts pr, r{n}"),
                     0x3 => format!("stc sgr, r{n}"),
-                    0x4 => format!("stc tbr, r{n}"),
                     0x6 => format!("sts dsr, r{n}"),
                     0x7 => format!("sts a0, r{n}"),
                     0x8 => format!("sts x0, r{n}"),
@@ -160,11 +163,13 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     0x2E => format!("ldc r{n}, vbr"),
                     0x32 => format!("stc.l sgr, @-r{n}"),
                     0x33 => format!("stc.l ssr, @-r{n}"),
+                    0x34 => format!("setrc/re1 r{n}"),
+                    0x36 => format!("lds.l @r{n}+, sgr"),
                     0x37 => format!("ldc.l @r{n}+, ssr"),
+                    0x3A => format!("lds r{n}, sgr"),
                     0x3E => format!("ldc r{n}, ssr"),
                     0x43 => format!("stc.l spc, @-r{n}"),
                     0x47 => format!("ldc.l @r{n}+, spc"),
-                    0x4A => format!("ldc r{n}, tbr"),
                     0x4E => format!("ldc r{n}, spc"),
                     0x53 => format!("stc.l mod, @-r{n}"),
                     0x57 => format!("ldc.l @r{n}+, mod"),
@@ -198,6 +203,15 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     0xF2 => format!("stc.l dbr, @-r{n}"),
                     0xF6 => format!("ldc.l @r{n}+, dbr"),
                     0xFA => format!("ldc r{n}, dbr"),
+                    0x83 | 0x93 | 0xA3 | 0xB3 | 0xC3 | 0xD3 | 0xE3 | 0xF3 => {
+                        format!("stc.l r{}_bank, @-r{n}", m - 8)
+                    }
+                    0x87 | 0x97 | 0xA7 | 0xB7 | 0xC7 | 0xD7 | 0xE7 | 0xF7 => {
+                        format!("ldc.l @r{n}+, r{}_bank", m - 8)
+                    }
+                    0x8E | 0x9E | 0xAE | 0xBE | 0xCE | 0xDE | 0xEE | 0xFE => {
+                        format!("ldc r{n}, r{}_bank", m - 8)
+                    }
                     _ => format!("op4 0x{op:04X}"),
                 },
             },
@@ -233,6 +247,7 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                     "bt 0x{:08X}",
                     pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
                 ),
+                0xA => format!("setrc/re1 #{d8}"),
                 0xB => format!(
                     "bf 0x{:08X}",
                     pc.wrapping_add(4).wrapping_add((s8 * 2) as u32)
@@ -324,7 +339,50 @@ pub fn disassemble(op: u16, pc: u32) -> String {
                         format!("movs.{sz} {ea}, {dsp_name}")
                     }
                 }
-                0x0 => format!("movxy 0x{op:04X}"),
+                0x0 => {
+                    let ix = (op >> 2) & 3;
+                    let iy = op & 3;
+                    let ax = if (op & (1 << 9)) != 0 { 5 } else { 4 };
+                    let ay = if (op & (1 << 8)) != 0 { 7 } else { 6 };
+                    let da = (op >> 6) & 3;
+                    let x_st = (op & (1 << 5)) != 0;
+                    let y_st = (op & (1 << 4)) != 0;
+                    let x_part = match ix {
+                        0 => "nopx".to_string(),
+                        _ => {
+                            let ea = match ix {
+                                1 => format!("@r{ax}"),
+                                2 => format!("@r{ax}+"),
+                                _ => format!("@r{ax}+r8"),
+                            };
+                            if x_st {
+                                let src = if (da & 2) != 0 { "a1" } else { "a0" };
+                                format!("movx.w {src}, {ea}")
+                            } else {
+                                let dst = if (da & 2) != 0 { "x1" } else { "x0" };
+                                format!("movx.w {ea}, {dst}")
+                            }
+                        }
+                    };
+                    let y_part = match iy {
+                        0 => "nopy".to_string(),
+                        _ => {
+                            let ea = match iy {
+                                1 => format!("@r{ay}"),
+                                2 => format!("@r{ay}+"),
+                                _ => format!("@r{ay}+r9"),
+                            };
+                            if y_st {
+                                let src = if (da & 1) != 0 { "a1" } else { "a0" };
+                                format!("movy.w {src}, {ea}")
+                            } else {
+                                let dst = if (da & 1) != 0 { "y1" } else { "y0" };
+                                format!("movy.w {ea}, {dst}")
+                            }
+                        }
+                    };
+                    format!("{x_part} ; {y_part}")
+                }
                 _ => format!("dsp32 0x{op:04X}"),
             },
             _ => format!(".word 0x{op:04X}"),

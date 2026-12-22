@@ -14,7 +14,7 @@ const INTC_SOURCES: [u32; 8] = [
     0x800, // DMAC0: IPRE[15:12], IMR1.0
     0xBE0, // KEYSC: IPRF[15:12], IMR5.7
     0xA20, // USB:   IPRF[7:4],   IMR9.1
-    0xC00, // SCIF0: IPRG[15:12], IMR? (not masked in is_masked -> always unmasked)
+    0xC00, // SCIF0: IPRG[15:12], IMR5.0
     0xAA0, // RTC PRI: IPRK[15:12], IMR10.1
 ];
 
@@ -37,12 +37,10 @@ struct IntcRef {
 
 impl IntcRef {
     fn new() -> Self {
-        let mut masked = [true; 8];
-        masked[6] = false; // SCIF0 (0xC00) has no IMR bit mapped in Intc::is_masked
         Self {
             pending: [false; 8],
             prio: [0; 8],
-            masked,
+            masked: [true; 8],
         }
     }
 
@@ -102,9 +100,7 @@ impl ReferenceStateMachine for IntcSm {
             IntcTransition::ClearIrq1Req => state.pending[2] = false,
             IntcTransition::SetPriority { src_idx, level } => state.prio[src_idx] = level & 0xF,
             IntcTransition::SetMask { src_idx, masked } => {
-                if src_idx != 6 {
-                    state.masked[src_idx] = masked;
-                }
+                state.masked[src_idx] = masked;
             }
         }
         state
@@ -181,7 +177,7 @@ impl StateMachineTest for IntcSut {
                     3 => (0xA408_0084, 0xA408_00C4, 1 << 0),
                     4 => (0xA408_0094, 0xA408_00D4, 1 << 7),
                     5 => (0xA408_00A4, 0xA408_00E4, 1 << 1),
-                    6 => return state,
+                    6 => (0xA408_0094, 0xA408_00D4, 1 << 0),
                     7 => (0xA408_00A8, 0xA408_00E8, 1 << 1),
                     _ => unreachable!(),
                 };

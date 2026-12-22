@@ -108,7 +108,9 @@ impl DmacRef {
             return;
         }
         let prev = self.channels[ch].chcr;
-        if (prev & 2) != 0 && (val & 2) == 0 {
+        if (prev & 2) == 0 {
+            val &= !2;
+        } else if (val & 2) == 0 {
             if self.channels[ch].te_read {
                 self.channels[ch].te_read = false;
             } else {
@@ -119,9 +121,7 @@ impl DmacRef {
         let de = (val & 1) != 0;
         let te = (val & 2) != 0;
         let ie = (val & 4) != 0;
-        if !te {
-            self.irq_pending[ch] = false;
-        }
+        self.irq_pending[ch] = te && ie;
         if !de || te || (self.dmaor & 0x0007) != 0x0001 {
             return;
         }
@@ -216,12 +216,17 @@ impl ReferenceStateMachine for DmacSm {
                 if !state.gated {
                     let mut v =
                         if dme { 1 } else { 0 } | if nmif { 2 } else { 0 } | if ae { 4 } else { 0 };
-                    if (state.dmaor & 4) != 0 && (v & 4) == 0 {
+                    if (state.dmaor & 4) == 0 {
+                        v &= !4;
+                    } else if (v & 4) == 0 {
                         if state.ae_read {
                             state.ae_read = false;
                         } else {
                             v |= 4;
                         }
+                    }
+                    if (state.dmaor & 2) == 0 {
+                        v &= !2;
                     }
                     state.dmaor = v;
                     if (v & 7) == 1 {

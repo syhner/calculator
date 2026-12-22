@@ -24,6 +24,7 @@ const OFF_BUSWAIT: usize = 0x02;
 const OFF_SYSSTS: usize = 0x04;
 const OFF_DVSTCTR: usize = 0x08;
 const OFF_INTENB0: usize = 0x30;
+const OFF_INTENB1: usize = 0x32;
 const OFF_BRDYENB: usize = 0x36;
 const OFF_NRDYENB: usize = 0x38;
 const OFF_BEMPENB: usize = 0x3A;
@@ -37,7 +38,8 @@ const OFF_DCPMAXP: usize = 0x5E;
 /// `INTSTS0` / `INTENB0` bit masks.
 const INTSTS0_VBINT: u16 = 1 << 15;
 const INTSTS0_VBSTS: u16 = 1 << 7;
-const INTSTS0_W0C_MASK: u16 = 0xF800; // VBINT, RESM, SOFR, DVST, CTRT
+const INTSTS0_W0C_MASK: u16 = 0xF808; // VBINT, RESM, SOFR, DVST, CTRT, VALID
+const INTSTS0_IRQ_MASK: u16 = 0xF800; // VBINT, RESM, SOFR, DVST, CTRT (matching INTENB0 bits 15..11)
 
 #[derive(Clone)]
 pub struct Usb {
@@ -89,6 +91,9 @@ impl Usb {
             if usbe && dprpu {
                 self.regs[OFF_SYSSTS >> 1] = (self.regs[OFF_SYSSTS >> 1] & !3) | 1; // J-state
                 self.regs[OFF_DVSTCTR >> 1] = (self.regs[OFF_DVSTCTR >> 1] & !7) | 2; // Full-Speed
+            } else {
+                self.regs[OFF_SYSSTS >> 1] &= !3;
+                self.regs[OFF_DVSTCTR >> 1] &= !7;
             }
         } else {
             self.regs[OFF_INTSTS0 >> 1] &= !INTSTS0_VBSTS;
@@ -101,7 +106,10 @@ impl Usb {
     pub fn is_irq_pending(&self) -> bool {
         let intenb0 = self.regs[OFF_INTENB0 >> 1];
         let intsts0 = self.regs[OFF_INTSTS0 >> 1];
-        if (intenb0 & intsts0 & INTSTS0_W0C_MASK) != 0 {
+        if (intenb0 & intsts0 & INTSTS0_IRQ_MASK) != 0 {
+            return true;
+        }
+        if (self.regs[OFF_INTENB1 >> 1] & self.regs[OFF_INTSTS1 >> 1]) != 0 {
             return true;
         }
         if (intenb0 & (1 << 8)) != 0
@@ -154,8 +162,12 @@ impl Usb {
                 self.regs[idx] = value & 0x000F;
             }
             OFF_SYSSTS => {} // Read-only line status
+            OFF_DVSTCTR => {
+                // RHST (bits 2..0) is hardware-managed read-only status
+                self.regs[idx] = (value & !0x0007) | (self.regs[idx] & 0x0007);
+            }
             OFF_INTSTS0 => {
-                // W0C for bits 15..11; preserve read-only status bits 10..0
+                // W0C for bits 15..11 and bit 3 (VALID); preserve read-only status bits
                 let cleared = (self.regs[idx] & INTSTS0_W0C_MASK) & value;
                 self.regs[idx] = cleared | (self.regs[idx] & !INTSTS0_W0C_MASK);
             }
@@ -191,13 +203,19 @@ impl Usb {
 
     pub fn read32(&self, offset: u32) -> u32 {
         let hi = self.read16(offset) as u32;
-        let lo = self.read16(offset + 2) as u32;
+        let lo = if offset + 2 < 0x100 {
+            self.read16(offset + 2) as u32
+        } else {
+            0
+        };
         (hi << 16) | lo
     }
 
     pub fn write32(&mut self, offset: u32, value: u32) {
         self.write16(offset, (value >> 16) as u16);
-        self.write16(offset + 2, value as u16);
+        if offset + 2 < 0x100 {
+            self.write16(offset + 2, value as u16);
+        }
     }
 }
 

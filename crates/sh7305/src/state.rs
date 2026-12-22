@@ -355,7 +355,12 @@ impl Machine {
         w.bool(self.cpu.halted);
         w.u64(self.cpu.cycles);
         w.bool(self.cpu.ll_active);
-        w.u8(self.cpu.repeat_arm_delay);
+        w.u8((self.cpu.repeat_arm_delay & 0x7F)
+            | if self.cpu.repeat_rc_clear_pending {
+                0x80
+            } else {
+                0
+            });
         match self.cpu.delayed_target {
             Some(t) => {
                 w.bool(true);
@@ -650,7 +655,9 @@ impl Machine {
         next.cpu.halted = r.bool()?;
         next.cpu.cycles = r.u64()?;
         next.cpu.ll_active = r.bool()?;
-        next.cpu.repeat_arm_delay = r.u8()?;
+        let repeat_meta = r.u8()?;
+        next.cpu.repeat_arm_delay = repeat_meta & 0x7F;
+        next.cpu.repeat_rc_clear_pending = (repeat_meta & 0x80) != 0;
         let has_delay = r.bool()?;
         let delay_val = r.u32()?;
         next.cpu.delayed_target = if has_delay { Some(delay_val) } else { None };
@@ -1045,6 +1052,7 @@ mod tests {
         let mut m1 = Machine::new();
         m1.load_test_rom();
         m1.cpu.repeat_arm_delay = 2;
+        m1.cpu.repeat_rc_clear_pending = true;
         m1.cpu.pending_rte_sr = Some(0x0000_00F0);
         m1.bus.usb.write16(0x00, 0x0411);
         m1.bus.usb.write16(0x30, 0x8000);
@@ -1063,6 +1071,7 @@ mod tests {
         m2.import_state(&blob).unwrap();
 
         assert_eq!(m2.cpu.repeat_arm_delay, 2);
+        assert!(m2.cpu.repeat_rc_clear_pending);
         assert_eq!(m2.cpu.pending_rte_sr, Some(0x0000_00F0));
         assert!(m2.bus.usb.vbus_connected);
         assert_eq!(m2.bus.usb.read16(0x00), 0x0411);

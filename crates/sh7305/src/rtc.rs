@@ -151,18 +151,18 @@ impl Rtc {
 
     fn check_alarm_match(&self) -> bool {
         let fields = [
-            (self.alarm_sec, to_bcd(self.sec)),
-            (self.alarm_min, to_bcd(self.min)),
-            (self.alarm_hour, to_bcd(self.hour)),
-            (self.alarm_weekday, self.weekday),
-            (self.alarm_day, to_bcd(self.day)),
-            (self.alarm_month, to_bcd(self.month)),
+            (self.alarm_sec, 0x7Fu8, to_bcd(self.sec)),
+            (self.alarm_min, 0x7F, to_bcd(self.min)),
+            (self.alarm_hour, 0x3F, to_bcd(self.hour)),
+            (self.alarm_weekday, 0x07, self.weekday),
+            (self.alarm_day, 0x3F, to_bcd(self.day)),
+            (self.alarm_month, 0x1F, to_bcd(self.month)),
         ];
         let mut any_enabled = false;
-        for (alarm, cur) in fields {
+        for (alarm, mask, cur) in fields {
             if (alarm & 0x80) != 0 {
                 any_enabled = true;
-                if (alarm & 0x7F) != cur {
+                if (alarm & mask) != cur {
                     return false;
                 }
             }
@@ -232,10 +232,11 @@ impl Rtc {
             0x18 => self.alarm_day = value,
             0x1A => self.alarm_month = value,
             0x1C => {
-                // CF (bit 7) and AF (bit 0) are cleared by writing 0, not set by software
+                // CF (bit 7) and AF (bit 0) are cleared by writing 0, not set by software.
+                // Writable interrupt-enable bits: CIE (bit 4) and AIE (bit 3) -> mask 0x18.
                 let cf = (self.rcr1 & 0x80) & (value & 0x80);
                 let af = (self.rcr1 & 0x01) & (value & 0x01);
-                self.rcr1 = (value & 0x7E) | cf | af;
+                self.rcr1 = (value & 0x18) | cf | af;
             }
             0x1E => {
                 // Writing 0 to PEF (bit 7) clears it
@@ -272,7 +273,7 @@ impl Rtc {
             let lo = to_bcd((self.year % 100) as u8) as u16;
             (hi << 8) | lo
         } else {
-            self.read8(offset) as u16
+            (self.read8(offset) as u16) << 8
         }
     }
 
@@ -282,7 +283,7 @@ impl Rtc {
             let lo = from_bcd(value as u8) as u16;
             self.year = (hi * 100 + lo).clamp(1900, 9999);
         } else {
-            self.write8(offset, value as u8);
+            self.write8(offset, (value >> 8) as u8);
         }
     }
 }

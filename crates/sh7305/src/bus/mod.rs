@@ -275,7 +275,9 @@ impl Bus {
         self.tra = 0;
         self.expevt = 0;
         self.intevt = 0;
+        self.ptea = 0;
         self.pascr = 0x8000_0082;
+        self.irmcr = 0;
         self.utlb = [TlbEntry::default(); 64];
         self.itlb = [TlbEntry::default(); 4];
         self.ocache.invalidate_all();
@@ -364,9 +366,10 @@ impl Bus {
         }
     }
 
-    /// `OCBI @Rn`: invalidate O-Cache line without write-back (no-op on uncacheable P2/P4/C=0 addresses; verified on SH7305 silicon).
+    /// `OCBI @Rn`: invalidate O-Cache line without write-back (write-type MMU check per SH-4A spec;
+    /// no-op on uncacheable P2/P4/C=0 addresses; verified on SH7305 silicon).
     pub fn ocbi(&mut self, vaddr: u32) -> Result<(), BusError> {
-        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, false)?;
+        let (paddr, cacheable, _) = self.translate_with_attrs(vaddr, true)?;
         if cacheable {
             self.ocache.invalidate_line(paddr);
         }
@@ -669,7 +672,19 @@ impl Bus {
 
     // ---- Physical / P4 dispatch ----
 
+    /// Maps SH-4A Area 7 29-bit physical aliases (`0x1C00_0000..=0x1FFF_FFFF`) to their
+    /// canonical `0xFC00_0000..=0xFFFF_FFFF` internal register/RSRAM addresses.
+    #[inline]
+    fn normalize_area7(addr: u32) -> u32 {
+        if (0x1C00_0000..0x2000_0000).contains(&addr) {
+            addr | 0xE000_0000
+        } else {
+            addr
+        }
+    }
+
     pub(super) fn read8_phys(&mut self, addr: u32) -> u8 {
+        let addr = Self::normalize_area7(addr);
         // Flash ROM (0x0000_0000..0x0040_0000)
         if (addr as usize) < self.flash.len() {
             return self.flash_read8(addr as usize);
@@ -727,12 +742,19 @@ impl Bus {
     }
 
     pub(super) fn read16_phys(&mut self, addr: u32) -> u16 {
+        let addr = Self::normalize_area7(addr);
         if (addr as usize) + 1 < self.flash.len() {
             return self.flash_read16(addr);
         }
         if (0x0800_0000..0x0810_0000).contains(&addr) {
             let i = ((addr - 0x0800_0000) as usize) % self.ram.len();
             return u16::from_be_bytes([self.ram[i], self.ram[(i + 1) % self.ram.len()]]);
+        }
+        if (0x1400_0000..0x1401_0000).contains(&addr) {
+            return self.lcd.read_status() as u16;
+        }
+        if (0x1401_0000..0x1402_0000).contains(&addr) {
+            return self.lcd.read_data() as u16;
         }
         if (0x0400_0000..0x0500_0000).contains(&addr) {
             let p2 = addr | 0xA000_0000;
@@ -772,6 +794,7 @@ impl Bus {
     }
 
     pub(super) fn read32_phys(&mut self, addr: u32) -> u32 {
+        let addr = Self::normalize_area7(addr);
         if (addr as usize) + 3 < self.flash.len() && self.flash_state == FlashState::ReadArray {
             let i = addr as usize;
             return u32::from_be_bytes([
@@ -850,6 +873,7 @@ impl Bus {
     }
 
     pub(super) fn write8_phys(&mut self, addr: u32, value: u8) {
+        let addr = Self::normalize_area7(addr);
         if (addr as usize) < self.flash.len() {
             self.flash_write_cmd(addr, value as u16, 1);
             return;
@@ -905,6 +929,7 @@ impl Bus {
     }
 
     pub(super) fn write16_phys(&mut self, addr: u32, value: u16) {
+        let addr = Self::normalize_area7(addr);
         if (addr as usize) + 1 < self.flash.len() {
             self.flash_write_cmd(addr, value, 2);
             return;
@@ -934,34 +959,16 @@ impl Bus {
             if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
                 return;
             }
-            let aligned = addr & !3;
-            let mut val = value;
             if addr == 0xFE00_8060 {
-                let prev = (self.mmio_fallback.get(&aligned).copied().unwrap_or(0) >> 16) as u16;
-                if (prev & 0x0004) != 0 && (val & 0x0004) == 0 {
-                    if (self.dmac_te_read & 0x40) != 0 {
-                        self.dmac_te_read &= !0x40;
-                    } else {
-                        val |= 0x0004;
-                    }
-                }
+                self.write16_dmaor(value);
+                return;
             }
+            let aligned = addr & !3;
             let entry = self.mmio_fallback.entry(aligned).or_insert(0);
             if (addr & 2) == 0 {
-                *entry = (*entry & 0x0000_FFFF) | ((val as u32) << 16);
+                *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
             } else {
-                *entry = (*entry & 0xFFFF_0000) | (val as u32);
-            }
-            // Enabling DMAOR.DME (0xFE00_8060 bit 0) runs any already-armed DMAC channels
-            if addr == 0xFE00_8060 && (val & 0x0007) == 0x0001 {
-                for chcr_off in [0x2Cu32, 0x3C, 0x4C, 0x5C, 0x7C, 0x8C] {
-                    let chcr_addr = 0xFE00_8000 + chcr_off;
-                    if let Some(&chcr) = self.mmio_fallback.get(&chcr_addr)
-                        && (chcr & 3) == 1
-                    {
-                        self.write32_dmac(chcr_addr, chcr);
-                    }
-                }
+                *entry = (*entry & 0xFFFF_0000) | (value as u32);
             }
             return;
         }
@@ -984,6 +991,7 @@ impl Bus {
     }
 
     pub(super) fn write32_phys(&mut self, addr: u32, value: u32) {
+        let addr = Self::normalize_area7(addr);
         if (0x0800_0000..0x0810_0000).contains(&addr) {
             let i = ((addr - 0x0800_0000) as usize) % self.ram.len();
             let len = self.ram.len();
@@ -1004,14 +1012,16 @@ impl Bus {
             }
             return;
         }
-        if (0xFEC1_0000..0xFEC1_0100).contains(&addr) || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
+        if (0xFEC1_0000..0xFEC1_0100).contains(&addr)
+            || (0xFEC1_5000..0xFEC1_6000).contains(&addr)
+            || (0xFF2F_0000..0xFF2F_0100).contains(&addr)
         {
             self.mmio_fallback.insert(addr, value);
             return;
         }
-        // Memory-mapped I-Cache arrays (0xF000 addr, 0xF100 data)
+        // Memory-mapped I-Cache arrays (0xF000 addr, 0xF100 data; I-Cache has no dirty bit)
         if (0xF000_0000..0xF100_0000).contains(&addr) {
-            self.icache.write_addr_array(addr, value, |_, _| {});
+            self.icache.write_icache_addr_array(addr, value);
             return;
         }
         if (0xF100_0000..0xF200_0000).contains(&addr) {

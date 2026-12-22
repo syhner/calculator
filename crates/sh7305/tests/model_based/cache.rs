@@ -108,7 +108,7 @@ struct CacheBusRef {
     ram: Vec<u8>,
     /// Model 2 sets (set 0 and set 1) × 4 ways.
     sets: [[RefCacheLine; 4]; 2],
-    next_way: [usize; 2],
+    lru: [[usize; 4]; 2],
     oce: bool,
     wt: bool,
 }
@@ -118,9 +118,19 @@ impl CacheBusRef {
         Self {
             ram: vec![0; RAM_SIZE],
             sets: Default::default(),
-            next_way: [0; 2],
+            lru: [[0, 1, 2, 3]; 2],
             oce: true,
             wt: false,
+        }
+    }
+
+    fn touch_lru(&mut self, set: usize, way: usize) {
+        let ord = &mut self.lru[set];
+        if let Some(pos) = ord.iter().position(|&w| w == way) {
+            for i in pos..3 {
+                ord[i] = ord[i + 1];
+            }
+            ord[3] = way;
         }
     }
 
@@ -158,14 +168,13 @@ impl CacheBusRef {
         let set = Self::set_idx(paddr);
         let tag = Self::tag(paddr);
         if let Some(w) = self.find_way(set, tag) {
+            self.touch_lru(set, w);
             return w;
         }
         let way = if let Some(empty) = self.sets[set].iter().position(|l| !l.valid) {
             empty
         } else {
-            let w = self.next_way[set];
-            self.next_way[set] = (w + 1) & 3;
-            w
+            self.lru[set][0]
         };
         if self.sets[set][way].valid && self.sets[set][way].dirty {
             let victim_paddr = self.sets[set][way].tag | ((set as u32) << 5);
@@ -179,6 +188,7 @@ impl CacheBusRef {
             tag,
             data: filled,
         };
+        self.touch_lru(set, way);
         way
     }
 
@@ -213,6 +223,7 @@ impl CacheBusRef {
             let set = Self::set_idx(paddr);
             let tag = Self::tag(paddr);
             if let Some(way) = self.find_way(set, tag) {
+                self.touch_lru(set, way);
                 let off = (paddr & 0x1F) as usize;
                 self.sets[set][way].data[off..off + bytes.len()].copy_from_slice(bytes);
             }
@@ -284,7 +295,7 @@ impl CacheBusRef {
                 l.dirty = false;
             }
         }
-        self.next_way = [0; 2];
+        self.lru = [[0, 1, 2, 3]; 2];
     }
 }
 

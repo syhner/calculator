@@ -418,6 +418,14 @@ impl Asm {
     pub fn mov_b_store_disp_r0(&mut self, rn: u16, disp4: u16) {
         self.emit(0x8000 | (rn << 4) | (disp4 & 0xF));
     }
+    pub fn mov_w_load_disp(&mut self, rm: u16, disp4: u16, rn: u16) {
+        assert_eq!(rn, 0, "MOV.W @(disp, Rm), Rn only supports R0");
+        self.emit(0x8500 | (rm << 4) | (disp4 & 0xF));
+    }
+    pub fn mov_w_store_disp(&mut self, rm: u16, rn: u16, disp4: u16) {
+        assert_eq!(rm, 0, "MOV.W Rm, @(disp, Rn) only supports R0");
+        self.emit(0x8100 | (rn << 4) | (disp4 & 0xF));
+    }
     pub fn mov_w_store_disp_r0(&mut self, rn: u16, disp4: u16) {
         self.emit(0x8100 | (rn << 4) | (disp4 & 0xF));
     }

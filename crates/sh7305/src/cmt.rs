@@ -88,8 +88,11 @@ impl Cmt {
                 continue;
             }
 
-            let target = ch.cmcor as u64;
-            let cur = ch.cmcnt as u64;
+            let is_16bit = (ch.cmcsr & 0x0200) != 0; // CMS (bit 9): 1=16-bit, 0=32-bit
+            let mask: u64 = if is_16bit { 0xFFFF } else { 0xFFFF_FFFF };
+            let wrap: u64 = mask + 1;
+            let target = (ch.cmcor as u64) & mask;
+            let cur = (ch.cmcnt as u64) & mask;
             let free_running = (ch.cmcsr & 0x0100) != 0; // CMM (bit 8): 0=one-shot, 1=free-running
             // Verified on real SH7305 silicon: in one-shot mode (CMM=0), once CMF=1 is set on
             // compare match, CMCNT resets to 0 and halts until CMF is cleared or restarted.
@@ -97,16 +100,21 @@ impl Cmt {
                 continue;
             }
             let next = cur + (ticks as u64);
+            if next > mask {
+                ch.cmcsr |= 0x4000; // OVF
+            }
             if cur <= target && next >= target {
                 ch.cmcsr |= 0x8000; // CMF
+                if target == mask {
+                    ch.cmcsr |= 0x4000; // OVF (verified on SH7305 silicon: matching at 0xFFFF/0xFFFF_FFFF also sets OVF)
+                }
                 if !free_running || target == 0 {
                     ch.cmcnt = 0;
                 } else {
                     ch.cmcnt = ((next - target) % target) as u32;
                 }
-            } else if next > 0xFFFF_FFFF {
-                ch.cmcsr |= 0x4000; // OVF
-                let wrapped = next - 0x1_0000_0000;
+            } else if next > mask {
+                let wrapped = (next - wrap) & mask;
                 if wrapped >= target {
                     ch.cmcsr |= 0x8000; // CMF
                     if !free_running || target == 0 {
@@ -145,6 +153,9 @@ impl Cmt {
             return;
         };
         if reg == 0x00 {
+            if (self.channels[ch].cmcsr & 7) != (value & 7) {
+                self.channels[ch].prescale_acc = 0;
+            }
             // CMF (bit 15) and OVF (bit 14) are write-0-to-clear flags.
             // Verified on real SH7305 silicon: writable low mask is 0x03B7 (bits 6 & 3 read 0).
             let flags = self.channels[ch].cmcsr & (value & 0xC000);
@@ -153,6 +164,10 @@ impl Cmt {
     }
 
     pub fn read32(&self, addr: u32) -> u32 {
+        if addr == 0xA44A_0000 {
+            let v = self.cmstr as u32;
+            return (v << 16) | v;
+        }
         let Some((ch, reg)) = Self::decode(addr) else {
             return 0;
         };
@@ -169,10 +184,15 @@ impl Cmt {
     }
 
     pub fn write32(&mut self, addr: u32, value: u32) {
+        if addr == 0xA44A_0000 {
+            self.write16(addr, (value >> 16) as u16);
+            return;
+        }
         let Some((ch, reg)) = Self::decode(addr) else {
             return;
         };
         match reg {
+            0x00 => self.write16(addr, (value >> 16) as u16),
             0x04 => self.channels[ch].cmcnt = value,
             0x08 => self.channels[ch].cmcor = value,
             _ => {}
@@ -225,5 +245,20 @@ mod tests {
         cmt.tick(100_000);
         assert_eq!(cmt.read32(0xA44A_0064), 0);
         assert_eq!(cmt.read16(0xA44A_0060) & 0x8000, 0);
+
+        // 16-bit counter mode (CMS=1 -> 0x0304, free-running, Pphi/8):
+        // Verified on SH7305 silicon: matching CMCOR=0xFFFE sets CMF only; matching CMCOR=0xFFFF sets CMF|OVF.
+        cmt.write16(0xA44A_0060, 0x0304);
+        cmt.write32(0xA44A_0064, 0xFFFD);
+        cmt.write32(0xA44A_0068, 0xFFFE);
+        cmt.write16(0xA44A_0000, 0x0020);
+        cmt.tick(8);
+        assert_eq!(cmt.read16(0xA44A_0060) & 0xC000, 0x8000); // CMF only
+
+        cmt.write16(0xA44A_0060, 0x0304);
+        cmt.write32(0xA44A_0064, 0xFFFE);
+        cmt.write32(0xA44A_0068, 0xFFFF);
+        cmt.tick(8); // single-tick step to 0xFFFF sets both CMF and OVF
+        assert_eq!(cmt.read16(0xA44A_0060) & 0xC000, 0xC000);
     }
 }

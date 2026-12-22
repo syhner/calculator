@@ -105,8 +105,8 @@ impl Intc {
     fn priority_for(&self, intevt: u32) -> u8 {
         // SH7305 IPR addresses:
         // IPRA = 0xA408_0000: TMU0 (bits 15..12), TMU1 (11..8), TMU2 (7..4)
-        // IPRF = 0xA408_0014: KEYSC (bits 15..12)
-        // IPRK = 0xA408_0034: RTC (bits 15..12)
+        // IPRF = 0xA408_0014: KEYSC (bits 15..12), DMAC4..5/DADERR (11..8), USB (7..4)
+        // IPRK = 0xA408_0028: RTC (bits 15..12)
         // INTPRI00 = 0xA414_0010: IRQ0 (31..28), IRQ1 (27..24)
         match intevt {
             0x400 => ((self.ipr.get(&0xA408_0000).copied().unwrap_or(0) >> 12) & 0xF) as u8,
@@ -119,11 +119,13 @@ impl Intc {
             }
             0x640 => ((self.intpri00() >> 20) & 0xF) as u8,
             0x660 => ((self.intpri00() >> 16) & 0xF) as u8,
-            // DMAC0..5 transfer-end interrupts (SH7305)
+            // DMAC0..5 transfer-end & DADERR interrupts (SH7305)
             0x800 | 0x820 | 0x840 | 0x860 => {
                 ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 12) & 0xF) as u8
             }
-            0xB80 | 0xBA0 => ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 8) & 0xF) as u8,
+            0xB80 | 0xBA0 | 0xBC0 => {
+                ((self.ipr.get(&0xA408_0014).copied().unwrap_or(0) >> 8) & 0xF) as u8
+            }
             // ETMU0..5 priorities (SH7305)
             0x900 => ((self.ipr.get(&0xA408_0010).copied().unwrap_or(0) >> 4) & 0xF) as u8,
             0x9E0 => ((self.ipr.get(&0xA408_0024).copied().unwrap_or(0) >> 12) & 0xF) as u8,
@@ -158,13 +160,14 @@ impl Intc {
             0x620 => (self.intmsk00 & 0x40) != 0,
             0x640 => (self.intmsk00 & 0x20) != 0,
             0x660 => (self.intmsk00 & 0x10) != 0,
-            // DMAC0..5 masks: IMR1 bits 0..3, IMR5 bits 4..5
+            // DMAC0..5 & DADERR masks: IMR1 bits 0..3, IMR5 bits 4..6
             0x800 => (self.imr[1] & (1 << 0)) != 0,
             0x820 => (self.imr[1] & (1 << 1)) != 0,
             0x840 => (self.imr[1] & (1 << 2)) != 0,
             0x860 => (self.imr[1] & (1 << 3)) != 0,
             0xB80 => (self.imr[5] & (1 << 4)) != 0,
             0xBA0 => (self.imr[5] & (1 << 5)) != 0,
+            0xBC0 => (self.imr[5] & (1 << 6)) != 0,
             // ETMU0..5 masks: IMR6.3, IMR5.1, IMR5.2, IMR2.0, IMR6.4, IMR9.0
             0x900 => (self.imr[2] & (1 << 0)) != 0,
             0x9E0 => (self.imr[6] & (1 << 3)) != 0,
@@ -172,14 +175,15 @@ impl Intc {
             0xC40 => (self.imr[5] & (1 << 2)) != 0,
             0xD00 => (self.imr[6] & (1 << 4)) != 0,
             0xFA0 => (self.imr[9] & (1 << 0)) != 0,
-            // IMR5 (0xA408_0094): bit 7 = KEYSC
+            // IMR5 (0xA408_0094): bit 0 = SCIF0, bit 7 = KEYSC
+            0xC00 => (self.imr[5] & (1 << 0)) != 0,
             0xBE0 => (self.imr[5] & (1 << 7)) != 0,
             // IMR9 (0xA408_00A4): bit 1 = USB 2.0 Function (0xA20)
             0xA20 => (self.imr[9] & (1 << 1)) != 0,
-            // IMR10 (0xA408_00A8): bit 0 = ATI (0xA80), bit 1 = PRI (0xAA0), bit 2 = CUI (0xAC0)
-            0xA80 => (self.imr[10] & (1 << 0)) != 0,
+            // IMR10 (0xA408_00A8): bit 2 = ATI (0xA80), bit 1 = PRI (0xAA0), bit 0 = CUI (0xAC0)
+            0xA80 => (self.imr[10] & (1 << 2)) != 0,
             0xAA0 => (self.imr[10] & (1 << 1)) != 0,
-            0xAC0 => (self.imr[10] & (1 << 2)) != 0,
+            0xAC0 => (self.imr[10] & (1 << 0)) != 0,
             _ => false,
         }
     }
@@ -199,10 +203,19 @@ impl Intc {
     pub fn write8(&mut self, addr: u32, value: u8) {
         match addr {
             0xA414_0024 => {
-                // INTREQ00: writing 0 clears bits
+                // INTREQ00: writing 0 clears bits (bits 7..4 = IRQ0..3)
                 self.intreq00 &= value;
+                if (self.intreq00 & 0x80) == 0 {
+                    self.clear(0x600);
+                }
                 if (self.intreq00 & 0x40) == 0 {
                     self.clear(0x620);
+                }
+                if (self.intreq00 & 0x20) == 0 {
+                    self.clear(0x640);
+                }
+                if (self.intreq00 & 0x10) == 0 {
+                    self.clear(0x660);
                 }
             }
             0xA414_0044 => self.intmsk00 = (self.intmsk00 | value) & INTMSK00_VALID_MASK,
@@ -226,37 +239,60 @@ impl Intc {
     }
 
     pub fn read16(&self, addr: u32) -> u16 {
-        if (0xA414_0000..=0xA414_00FF).contains(&addr) {
-            let word = self.ctrl.get(&(addr & !3)).copied().unwrap_or(0);
-            return if (addr & 2) == 0 {
-                (word >> 16) as u16
-            } else {
-                word as u16
-            };
+        match addr {
+            0xA414_0024 => (self.intreq00 as u16) << 8,
+            0xA414_0044 => (self.intmsk00 as u16) << 8,
+            0xA414_0064 => 0,
+            0xA414_0000..=0xA414_00FF => {
+                let word = self.ctrl.get(&(addr & !3)).copied().unwrap_or(0);
+                if (addr & 2) == 0 {
+                    (word >> 16) as u16
+                } else {
+                    word as u16
+                }
+            }
+            _ => self.ipr.get(&addr).copied().unwrap_or(0),
         }
-        self.ipr.get(&addr).copied().unwrap_or(0)
     }
 
     pub fn write16(&mut self, addr: u32, value: u16) {
-        if (0xA414_0000..=0xA414_00FF).contains(&addr) {
-            let aligned = addr & !3;
-            let entry = self.ctrl.entry(aligned).or_insert(0);
-            if (addr & 2) == 0 {
-                *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
-            } else {
-                *entry = (*entry & 0xFFFF_0000) | (value as u32);
+        match addr {
+            0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
+                self.write8(addr, (value >> 8) as u8);
             }
-            return;
+            0xA414_0000..=0xA414_00FF => {
+                let aligned = addr & !3;
+                let entry = self.ctrl.entry(aligned).or_insert(0);
+                if (addr & 2) == 0 {
+                    *entry = (*entry & 0x0000_FFFF) | ((value as u32) << 16);
+                } else {
+                    *entry = (*entry & 0xFFFF_0000) | (value as u32);
+                }
+            }
+            _ => {
+                self.ipr.insert(addr, value);
+            }
         }
-        self.ipr.insert(addr, value);
     }
 
     pub fn read32(&self, addr: u32) -> u32 {
-        self.ctrl.get(&addr).copied().unwrap_or(0)
+        match addr {
+            0xA414_0024 => (self.intreq00 as u32) << 24,
+            0xA414_0044 => (self.intmsk00 as u32) << 24,
+            0xA414_0064 => 0,
+            _ => self.ctrl.get(&addr).copied().unwrap_or(0),
+        }
     }
 
     pub fn write32(&mut self, addr: u32, value: u32) {
-        self.ctrl.insert(addr, value);
+        match addr {
+            0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
+                self.write8(addr, (value >> 24) as u8);
+            }
+            _ => {
+                self.ctrl.insert(addr, value);
+            }
+        }
     }
 }
 

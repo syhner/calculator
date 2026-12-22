@@ -85,10 +85,13 @@ impl Bcd {
                     sum
                 }
             } else {
+                // Verified exhaustively (all 512 nibble pairs × borrow-in) on physical SH7305 silicon:
+                // 4-bit binary subtraction corrects with -6 (mod 16) and borrow=1 whenever diff < 0 OR diff >= 10
+                // (e.g., invalid BCD nibble 0xF - 0x1 = 0xE -> 0x8 with borrow=1).
                 let diff = da - db - c;
-                if diff < 0 {
+                if !(0..10).contains(&diff) {
                     c = 1;
-                    diff + 10
+                    (diff - 6) & 0xF
                 } else {
                     c = 0;
                     diff
@@ -137,6 +140,35 @@ mod tests {
         assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0003);
         bcd.write16(0xA4CB_0010, 7); // add with chain(0) | force(1) -> 5 + 1 + 1 = 7
         assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0007);
+    }
+
+    #[test]
+    fn bcd_exhaustive_1024_nibble_cases_match_live_sh7305_silicon() {
+        // Exact rolling hashes measured on physical fx-9860GII SH7305 silicon (`probe deep-parity2`)
+        // across all 16 x 16 valid+invalid nibbles x carry-in {0, 1} for both sub and add.
+        let mut bcd = Bcd::new();
+        for &(is_add, expected_hash) in &[(0u16, 0x0FBE_FCAE_u32), (1u16, 0x1AF8_F8D4_u32)] {
+            let mut h = 0x811C_9DC5_u32;
+            for da in 0u32..16 {
+                bcd.write32(0xA4CB_0014, da);
+                for db in 0u32..16 {
+                    bcd.write32(0xA4CB_0018, db);
+                    for &cin in &[0u16, 4u16] {
+                        bcd.write16(0xA4CB_0010, is_add | cin);
+                        h = (h ^ bcd.read32(0xA4CB_001C))
+                            .wrapping_add(17)
+                            .rotate_left(1);
+                        h = (h ^ (bcd.read16(0xA4CB_0010) as u32))
+                            .wrapping_add(31)
+                            .rotate_left(1);
+                    }
+                }
+            }
+            assert_eq!(
+                h, expected_hash,
+                "BCD 512-case hash mismatch (is_add={is_add})"
+            );
+        }
     }
 }
 

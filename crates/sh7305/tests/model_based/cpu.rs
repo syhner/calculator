@@ -234,7 +234,15 @@ proptest! {
                     "Repeat loop count mismatch (count={}, body_len={})",
                     count, body_len
                 );
-                prop_assert_eq!(m.cpu.sr & 0x0FFF_000C, 0, "SR.RC and SR.RF must be 0 after repeat loop finishes");
+                // Verified live on SH7305 silicon (repeat-re & lrui-ocache probes):
+                // - SETRC with count == 0 sets RC=0 and RF=(RS==RE ? 3 : 2) without clearing RF.
+                // - SETRC with count >= 1 (RE[0]==0, RF>=2) clears RF and leaves RC=1 upon exit.
+                if count == 0 {
+                    let expected_rf = if body_len == 1 { 0x0C } else { 0x08 };
+                    prop_assert_eq!(m.cpu.sr & 0x0FFF_000C, expected_rf);
+                } else {
+                    prop_assert_eq!(m.cpu.sr & 0x0FFF_000C, 0x0001_0000);
+                }
             }
             CtrlScenario::SleepWakeup { bl, imask, irq_prio } => {
                 // Put SLEEP at code_base, NOP at code_base+2

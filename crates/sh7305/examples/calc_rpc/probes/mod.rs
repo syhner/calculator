@@ -1,6 +1,8 @@
 //! Live silicon-vs-emulator hardware probe runner and suite builders.
 
+pub(crate) mod deep_parity;
 pub(crate) mod dsp;
+pub(crate) mod isa_sweep;
 pub(crate) mod mmu_mbt;
 pub(crate) mod periph;
 
@@ -64,8 +66,10 @@ pub(crate) fn run_live_probe(
     m.cpu.sr = 0x4000_00F0; // privileged, IMASK=15, BL=0
 
     let mut emu_fault: Option<u32> = None;
+    let mut returned = false;
     for _ in 0..5_000_000u64 {
         if m.cpu.pc == ret_sentinel {
+            returned = true;
             break;
         }
         if m.cpu.last_illegal.is_some() {
@@ -76,6 +80,12 @@ pub(crate) fn run_live_probe(
             m.cpu.last_illegal = None;
         }
         m.step_instruction();
+    }
+    if !returned && emu_fault.is_none() {
+        panic!(
+            "Probe '{suite_name}' DID NOT RETURN in emulator (PC=0x{:08X}, SR=0x{:08X}, VBR=0x{:08X}, sleeping={}) — aborting before touching live silicon!",
+            m.cpu.pc, m.cpu.sr, m.cpu.vbr, m.cpu.sleeping
+        );
     }
 
     let mut emu_vals = vec![0u32; names.len()];
@@ -133,12 +143,15 @@ pub(crate) fn run_live_probe(
     );
     let mut matched = 0usize;
     let mut differed = 0usize;
+    let verbose_ok = names.len() <= 80;
     for (i, name) in names.iter().enumerate() {
         let r = real_vals[i];
         let e = emu_vals[i];
         if r == e {
             matched += 1;
-            println!("  OK   [{i:02}] {name:<32} 0x{r:08X}");
+            if verbose_ok {
+                println!("  OK   [{i:02}] {name:<32} 0x{r:08X}");
+            }
         } else {
             differed += 1;
             println!(

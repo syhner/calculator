@@ -155,7 +155,8 @@ impl Bus {
                     self.pteh = (vaddr & 0xFFFF_FC00) | (asid as u32);
                     return Err(BusError::InitialPageWrite { addr: vaddr });
                 }
-                let cb = !entry.wt && (self.ccr & (1 << 1)) == 0;
+                // Per SH-4A spec: when MMUCR.AT == 1, PTEL.WT alone selects copy-back vs write-through.
+                let cb = !entry.wt;
                 return Ok((entry.translate(vaddr), entry.c, cb));
             }
         }
@@ -300,6 +301,12 @@ impl Bus {
                 if e.matches(vpn, asid, single_vm) {
                     e.valid = valid;
                     e.dirty = dirty;
+                }
+            }
+            // Per SH-4A spec: associative UTLB write simultaneously searches ITLB and updates V.
+            for e in &mut self.itlb {
+                if e.matches(vpn, asid, single_vm) {
+                    e.valid = valid;
                 }
             }
         } else {

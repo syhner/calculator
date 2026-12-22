@@ -394,8 +394,14 @@ impl ReferenceStateMachine for NorFlashSm {
                     None => RefFlashMode::UnlockBypass,
                 };
             }
-            FlashTransition::BypassExit | FlashTransition::ResetF0 => {
+            FlashTransition::BypassExit => {
                 state.mode = RefFlashMode::ReadArray;
+            }
+            FlashTransition::ResetF0 => {
+                // Per S29GL032N datasheet: standalone 0xF0 stays in UnlockBypass read mode
+                if state.mode != RefFlashMode::UnlockBypass {
+                    state.mode = RefFlashMode::ReadArray;
+                }
             }
             FlashTransition::TakeDirty => {
                 state.dirty_mask = 0;

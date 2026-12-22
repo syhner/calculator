@@ -101,6 +101,7 @@ impl Keysc {
         if self.manual_scan_rem > 0 {
             if cpu_cycles >= self.manual_scan_rem {
                 self.manual_scan_rem = 0;
+                self.regs[2] &= !0x0800; // Auto-clear KIUMODEREG forced-scan bit
                 self.regs[4] |= 0x0002;
                 self.update_irq();
             } else {
@@ -120,7 +121,7 @@ impl Keysc {
         let interval_cycles = (cpu_hz / 50).max(1);
         self.scan_acc = self.scan_acc.saturating_add(cpu_cycles);
         if self.scan_acc >= interval_cycles {
-            self.scan_acc -= interval_cycles;
+            self.scan_acc %= interval_cycles;
             self.regs[4] |= 0x0002;
             self.update_irq();
         }
@@ -166,10 +167,16 @@ impl Keysc {
         if idx < 6 {
             self.data[idx]
         } else if idx - 6 < self.regs.len() {
-            // KIUSTATEREG (offset 0x12 -> regs[3]): returns 1 (waiting/idle) when KEYSC enabled,
-            // matching real SH7305 silicon probe.
-            if offset == 0x12 && (self.regs[0] & 0x8000) != 0 {
-                1
+            // KIUSTATEREG (offset 0x12 -> regs[3]): read-only; returns 2 while manual scan active,
+            // 1 (waiting/idle) when KEYSC enabled, 0 when disabled (matching SH7305 silicon).
+            if offset == 0x12 {
+                if self.manual_scan_rem > 0 {
+                    2
+                } else if (self.regs[0] & 0x8000) != 0 {
+                    1
+                } else {
+                    0
+                }
             } else {
                 self.regs[idx - 6]
             }
@@ -181,16 +188,25 @@ impl Keysc {
     pub fn write16(&mut self, offset: u32, value: u16) {
         let idx = (offset >> 1) as usize;
         if idx >= 6 && idx - 6 < self.regs.len() {
+            if offset == 0x12 {
+                return; // KIUSTATEREG is read-only
+            }
             if offset == 0x14 {
                 // KIUINTREG: high byte = interrupt enable mask, low byte = write-1-to-clear status flags.
                 let new_flags = (self.regs[4] & 0x00FF) & !(value & 0x00FF);
                 self.regs[4] = (value & 0xFF00) | new_flags;
                 self.update_irq();
             } else {
-                self.regs[idx - 6] = value;
+                // KIUMODEREG (offset 0x10): verified on SH7305 silicon — only bits 11:9 (0x0E00) are writable.
+                let stored = if offset == 0x10 {
+                    value & 0x0E00
+                } else {
+                    value
+                };
+                self.regs[idx - 6] = stored;
                 // KIUMODEREG (offset 0x10): writing 0x0800 while KIUCNTREG.EN (bit 15) is set
                 // initiates a forced key-matrix scan (polled via KIUINTREG bit 1 = 0x02).
-                if offset == 0x10 && (value & 0x0800) != 0 && (self.regs[0] & 0x8000) != 0 {
+                if offset == 0x10 && (stored & 0x0800) != 0 && (self.regs[0] & 0x8000) != 0 {
                     self.manual_scan_rem = 512;
                 }
             }
@@ -207,14 +223,31 @@ impl Keysc {
     }
 
     pub fn write8(&mut self, offset: u32, value: u8) {
-        let aligned = offset & !1;
-        let mut word = self.read16(aligned);
-        if (offset & 1) == 0 {
-            word = (word & 0x00FF) | ((value as u16) << 8);
-        } else {
-            word = (word & 0xFF00) | (value as u16);
+        match offset {
+            // KIUINTREG high byte (interrupt enable mask): do NOT RMW through W1C low byte!
+            0x14 => {
+                self.regs[4] = (self.regs[4] & 0x00FF) | ((value as u16) << 8);
+                self.update_irq();
+            }
+            // KIUINTREG low byte (W1C status flags): preserve enable mask in high byte.
+            0x15 => {
+                self.regs[4] &= !(value as u16);
+                self.update_irq();
+            }
+            // KIUMODEREG low byte is read-only zero (only bits 11:9 are writable).
+            0x11 => {}
+            0x12 | 0x13 => {} // KIUSTATEREG is read-only
+            _ => {
+                let aligned = offset & !1;
+                let mut word = self.read16(aligned);
+                if (offset & 1) == 0 {
+                    word = (word & 0x00FF) | ((value as u16) << 8);
+                } else {
+                    word = (word & 0xFF00) | (value as u16);
+                }
+                self.write16(aligned, word);
+            }
         }
-        self.write16(aligned, word);
     }
 }
 
@@ -268,5 +301,24 @@ mod tests {
         // Scan-complete flag (bit 1) must be set for polling, without firing masked IRQ
         assert_eq!(keysc.read16(0x14) & 0x0002, 0x0002);
         assert!(!keysc.is_irq_pending());
+        // Forced-scan bit (0x0800) auto-clears on completion
+        assert_eq!(keysc.read16(0x10) & 0x0800, 0);
+
+        // Byte write to KIUINTREG high byte (0x14) must NOT wipe pending W1C low-byte flags
+        keysc.write8(0x14, 0x02);
+        assert_eq!(keysc.read16(0x14), 0x0202);
+        assert!(keysc.is_irq_pending());
+
+        // KIUMODEREG (0x10) only exposes writable bits 11:9 (0x0E00); low byte is RAZ/WI
+        keysc.write16(0x10, 0xF7FF);
+        assert_eq!(keysc.read16(0x10), 0x0600);
+        keysc.write8(0x11, 0xFF);
+        assert_eq!(keysc.read16(0x10), 0x0600);
+
+        // KIUSTATEREG (0x12) is read-only and reports 2 during active manual scan, 1 when idle
+        keysc.write16(0x12, 0xFFFF);
+        assert_eq!(keysc.read16(0x12), 1);
+        keysc.write16(0x10, 0x0800);
+        assert_eq!(keysc.read16(0x12), 2);
     }
 }

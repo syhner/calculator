@@ -168,11 +168,7 @@ impl Machine {
         }
 
         self.bus.tick_wdt(cpu_cycles, cpu_hz);
-        if self.bus.scif.is_irq_pending() {
-            self.bus.intc.raise(0xC00); // SCIF0 interrupt
-        } else {
-            self.bus.intc.clear(0xC00);
-        }
+        self.bus.sync_scif_irq();
         if self.bus.usb.is_irq_pending() {
             self.bus.intc.raise(0xA20); // USB 2.0 Function interrupt
         } else {
@@ -193,6 +189,18 @@ impl Machine {
 
     pub fn clear_keys(&mut self) {
         self.bus.keysc.clear_all();
+    }
+
+    /// Updates USB VBUS attachment on both the USB controller and GPIO pin `0xA405_0162` bit 1,
+    /// immediately syncing INTC `0xA20`.
+    pub fn set_usb_vbus(&mut self, connected: bool) {
+        self.bus.usb.set_vbus(connected);
+        self.bus.gpio.set_usb_vbus_pin(connected);
+        if self.bus.usb.is_irq_pending() {
+            self.bus.intc.raise(0xA20);
+        } else {
+            self.bus.intc.clear(0xA20);
+        }
     }
 
     pub fn copy_framebuffer(&self, out: &mut [u8; LCD_HEIGHT * LCD_VISIBLE_COLS]) {
@@ -276,5 +284,36 @@ mod tests {
         m.bus.write32(0xA415_0030, 0).unwrap();
         m.step_cycles(4096);
         assert!(m.bus.read32(0xA44A_0064).unwrap() > 0);
+    }
+
+    #[test]
+    fn usb_vbus_syncs_gpio_pin_and_intc_and_rtc_imr10_bits_match_sh7305() {
+        let mut m = Machine::new();
+        assert_eq!(m.bus.read8(0xA405_0162).unwrap(), 0x08);
+        // Software writes to external board input port 0xA405_0162 must not clobber VBUS pin readback
+        m.bus.write8(0xA405_0162, 0xFF).unwrap();
+        assert_eq!(m.bus.read8(0xA405_0162).unwrap(), 0x08);
+
+        // Enable USB VBSE IRQ and attach VBUS -> updates GPIO pin to 0x0A and raises INTC 0xA20 immediately
+        m.bus.write16(0xA4D8_0000, 0x0411).unwrap();
+        m.bus.write16(0xA4D8_0030, 0x8000).unwrap();
+        m.set_usb_vbus(true);
+        assert_eq!(m.bus.read8(0xA405_0162).unwrap(), 0x0A);
+        assert!(m.bus.intc.pending.contains_key(&0xA20));
+        m.set_usb_vbus(false);
+        assert_eq!(m.bus.read8(0xA405_0162).unwrap(), 0x08);
+
+        // RTC IMR10 mapping on SH7305: bit 2 = ATI (0xA80), bit 1 = PRI (0xAA0), bit 0 = CUI (0xAC0)
+        m.bus.write16(0xA408_0028, 0x5000).unwrap(); // IPRK RTC prio 5
+        m.bus.intc.raise(0xA80);
+        m.bus.intc.raise(0xAC0);
+        assert_eq!(m.bus.intc.highest_pending(0), None);
+        // Unmask bit 0 (CUI) -> only 0xAC0 becomes active
+        m.bus.write8(0xA408_00E8, 0x01).unwrap();
+        assert_eq!(m.bus.intc.highest_pending(0).map(|p| p.intevt), Some(0xAC0));
+        // Mask bit 0, unmask bit 2 (ATI) -> only 0xA80 becomes active
+        m.bus.write8(0xA408_00A8, 0x01).unwrap();
+        m.bus.write8(0xA408_00E8, 0x04).unwrap();
+        assert_eq!(m.bus.intc.highest_pending(0).map(|p| p.intevt), Some(0xA80));
     }
 }

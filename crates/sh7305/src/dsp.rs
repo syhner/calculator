@@ -290,7 +290,7 @@ impl Dsp {
     /// Verified on physical SH7305 silicon:
     /// - `1111_01_AA_DDDD_MM_L_S`
     ///   - `AA` (bits 9..8): `0=R4, 1=R5, 2=R2, 3=R3`
-    ///   - `DDDD` (bits 7..4): `4=A1G, 5=A1, 6=A0G, 7=A0, 8=X0, 9=X1, A=Y0, B=Y1, C=M0, D=M1`
+    ///   - `DDDD` (bits 7..4): `5=A1, 7=A0, 8=X0, 9=X1, A=Y0, B=Y1, C=M0, D=A1G, E=M1, F=A0G`
     ///   - `MM` (bits 3..2): `0=@-As, 1=@As, 2=@As+, 3=@As+R8`
     ///   - `L`  (bit 1): `0=.W (16-bit in upper half), 1=.L (32-bit)`
     ///   - `S`  (bit 0): `0=Load (@As -> Ds), 1=Store (Ds -> @As)`
@@ -380,10 +380,26 @@ impl Dsp {
         let x_store = (op1 & (1 << 5)) != 0;
         let y_store = (op1 & (1 << 4)) != 0;
 
+        // Pre-validate alignment for both X and Y buses so a Y-bus address fault never leaves X half-committed.
+        let x_addr = r[ax_reg];
+        let y_addr = r[ay_reg];
+        let in_xram = ix != 0 && (0xE500_7000..0xE500_9000).contains(&x_addr);
+        let in_yram = iy != 0 && (0xE501_7000..0xE501_9000).contains(&y_addr);
+        if in_xram && (x_addr & 1) != 0 {
+            return Err(BusError::AddressError {
+                addr: x_addr,
+                is_write: x_store,
+            });
+        }
+        if in_yram && (y_addr & 1) != 0 {
+            return Err(BusError::AddressError {
+                addr: y_addr,
+                is_write: y_store,
+            });
+        }
+
         // X transfer (SH4AL-DSP X-bus only connects to on-chip XRAM 0xE500_7000..0xE500_8FFF)
         if ix != 0 {
-            let addr = r[ax_reg];
-            let in_xram = (0xE500_7000..0xE500_9000).contains(&addr);
             if x_store {
                 if in_xram {
                     let src = if (da & 2) != 0 {
@@ -391,10 +407,10 @@ impl Dsp {
                     } else {
                         self.a0_lo()
                     };
-                    bus.write16(addr, (src >> 16) as u16)?;
+                    bus.write16(x_addr, (src >> 16) as u16)?;
                 }
             } else {
-                let w = if in_xram { bus.read16(addr)? } else { 0 };
+                let w = if in_xram { bus.read16(x_addr)? } else { 0 };
                 if (da & 2) != 0 {
                     self.x1 = (w as u32) << 16;
                 } else {
@@ -407,14 +423,12 @@ impl Dsp {
                 _ => 0,
             };
             if delta != 0 {
-                r[ax_reg] = Self::step_modulo_addr(addr, delta, mod_reg, (sr & SR_DMX) != 0);
+                r[ax_reg] = Self::step_modulo_addr(x_addr, delta, mod_reg, (sr & SR_DMX) != 0);
             }
         }
 
         // Y transfer (SH4AL-DSP Y-bus only connects to on-chip YRAM 0xE501_7000..0xE501_8FFF)
         if iy != 0 {
-            let addr = r[ay_reg];
-            let in_yram = (0xE501_7000..0xE501_9000).contains(&addr);
             if y_store {
                 if in_yram {
                     let src = if (da & 1) != 0 {
@@ -422,10 +436,10 @@ impl Dsp {
                     } else {
                         self.a0_lo()
                     };
-                    bus.write16(addr, (src >> 16) as u16)?;
+                    bus.write16(y_addr, (src >> 16) as u16)?;
                 }
             } else {
-                let w = if in_yram { bus.read16(addr)? } else { 0 };
+                let w = if in_yram { bus.read16(y_addr)? } else { 0 };
                 if (da & 1) != 0 {
                     self.y1 = (w as u32) << 16;
                 } else {
@@ -438,7 +452,7 @@ impl Dsp {
                 _ => 0,
             };
             if delta != 0 {
-                r[ay_reg] = Self::step_modulo_addr(addr, delta, mod_reg, (sr & SR_DMY) != 0);
+                r[ay_reg] = Self::step_modulo_addr(y_addr, delta, mod_reg, (sr & SR_DMY) != 0);
             }
         }
 
@@ -447,6 +461,27 @@ impl Dsp {
 
     /// Executes 16-bit DSP ALU/MAC operation word (`op2` of a 32-bit `0xF8xx..0xFFxx` instruction).
     pub fn exec_alu(&mut self, op2: u16, sr: u32) {
+        let src = *self;
+        let mut mach = 0u32;
+        let mut macl = 0u32;
+        self.exec_alu_with_inputs(&src, op2, sr, &mut mach, &mut macl);
+    }
+
+    /// Executes 16-bit DSP ALU/MAC operation word reading all source operands and `DSR.DC`
+    /// from `src` (the pre-XY-transfer snapshot) and writing outputs directly into `self`.
+    ///
+    /// Verified on physical SH7305 silicon: in a parallel `MOVX`/`MOVY` + ALU instruction,
+    /// ALU reads pre-XY-load values, XY store writes pre-ALU `A0`/`A1`, and if both XY load
+    /// and ALU target the same register (`X0`/`X1`/`Y0`/`Y1`), ALU wins when its condition
+    /// holds while XY load wins when a conditional `DCT`/`DCF` is skipped.
+    pub fn exec_alu_with_inputs(
+        &mut self,
+        src: &Dsp,
+        op2: u16,
+        sr: u32,
+        mach: &mut u32,
+        macl: &mut u32,
+    ) {
         if op2 == 0x0000 {
             return; // PNOP
         }
@@ -456,14 +491,20 @@ impl Dsp {
         // 01xx: PMULS (0x4xxx) / PSUB+PMULS (0x6xxx) / PADD+PMULS (0x7xxx)
         if top2 == 1 {
             let sub_op = (op2 >> 12) & 3; // 0=PMULS, 2=PSUB+PMULS, 3=PADD+PMULS
-            if sub_op == 1 || (sub_op == 0 && (op2 & 0x00FB) != 0) {
+            if sub_op == 1 || (sub_op == 0 && (op2 & 0x00F3) != 0) {
                 return;
             }
             let ee = ((op2 >> 10) & 3) as u8;
             let ff = ((op2 >> 8) & 3) as u8;
             let xx = ((op2 >> 6) & 3) as u8;
             let yy = ((op2 >> 4) & 3) as u8;
-            let dg = if (op2 & (1 << 2)) != 0 { 0xEu8 } else { 0xCu8 }; // M0 or M1
+            // Dg (bits 3..2): 0=M0, 1=M1, 2=A0, 3=A1
+            let dg = match (op2 >> 2) & 3 {
+                0 => 0xCu8, // M0
+                1 => 0xEu8, // M1
+                2 => 0x7u8, // A0
+                _ => 0x5u8, // A1
+            };
             // Verified on physical SH7305 silicon: du (bits 1..0) = 0:X0, 1:Y0, 2:A0, 3:A1
             let du = match op2 & 3 {
                 0 => 0x8u8, // X0
@@ -473,20 +514,16 @@ impl Dsp {
             };
 
             // Read all sources before writing destinations (parallel semantics!)
-            let se = self.read_se(ee) as i32;
-            let sf = self.read_sf(ff) as i32;
-            let sx = self.read_sx(xx);
-            let sy = self.read_sy(yy);
+            let se = src.read_se(ee) as i32;
+            let sf = src.read_sf(ff) as i32;
+            let sx = src.read_sx(xx);
+            let sy = src.read_sy(yy);
 
-            // Signed 16x16 -> 32-bit fractional multiply (shifted left 1).
-            // Verified on SH7305 silicon: -32768 * -32768 saturates to 0x7FFF_FFFF only when SR.S=1;
-            // when SR.S=0 it wraps to 0x8000_0000.
-            let prod = if sat && se == -32768 && sf == -32768 {
-                0x7FFF_FFFFu32
-            } else {
-                ((se * sf) << 1) as u32
-            };
-            self.write_reg32(dg, prod);
+            // Signed 16x16 -> 40-bit fractional multiply (shifted left 1).
+            // Verified on SH7305 silicon: -32768 * -32768 << 1 is +0x00_8000_0000 (positive in 40-bit A0/A1,
+            // so A0G/A1G = 0x00 when SR.S=0) and saturates to 0x00_7FFF_FFFF when SR.S=1.
+            let prod40 = ((se as i64) * (sf as i64)) << 1;
+            self.write_reg40(dg, prod40, sat);
 
             if sub_op == 2 {
                 // PSUB
@@ -509,7 +546,8 @@ impl Dsp {
             let dz = (op2 & 0xF) as u8;
             let is_arith = (op2 & 0x1000) != 0;
             let imm = (((op2 >> 4) & 0x7F) as i8) << 1 >> 1; // 7-bit signed shift (-64..63)
-            let src = self.read_reg40(dz);
+            let src_val = src.read_reg40(dz);
+            let src = src_val;
             if is_arith {
                 let (math_res, res40, ovf, carry) = if imm >= 0 {
                     let sh = imm as u32;
@@ -578,15 +616,15 @@ impl Dsp {
             let yy = ((op2 >> 4) & 3) as u8;
             let dz = (op2 & 0xF) as u8;
 
-            let dc = (self.dsr & DSR_DC) != 0;
+            let dc = (src.dsr & DSR_DC) != 0;
             if (cond == 2 && !dc) || (cond == 3 && dc) {
                 return;
             }
             // Verified on physical SH7305 silicon: conditional DCT/DCF instructions never modify DSR.
             let upd_dsr = cond < 2;
 
-            let sx = self.read_sx(xx);
-            let sy = self.read_sy(yy);
+            let sx = src.read_sx(xx);
+            let sy = src.read_sy(yy);
 
             match op_hi {
                 // 0x80..0x83: PSHL Sx, Sy, Dz (6-bit shift count Sy[21:16]; verified on SH7305 silicon)
@@ -614,13 +652,22 @@ impl Dsp {
                         self.update_dsr(u as i32 as i64, carry, false, false, false, false);
                     }
                 }
-                // 0x84..0x87: PSUB Sy, Sx, Dz (verified on SH7305 silicon: Sy - Sx)
+                // 0x84: PCMP Sx, Sy (cond=0, dz=0: Sx - Sy -> DSR only, no write; dz!=0 is NOP on SH7305)
+                // 0x85..0x87: PSUB Sy, Sx, Dz
                 0x1 => {
-                    let res = sy - sx;
-                    let borrow = (sy as u32) < (sx as u32);
-                    self.write_reg40(dz, res, sat);
-                    if upd_dsr {
-                        self.update_dsr(res, borrow, false, true, false, sat);
+                    if cond == 0 {
+                        if dz == 0 {
+                            let res = sx - sy;
+                            let borrow = (sx as u32) < (sy as u32);
+                            self.update_dsr(res, borrow, false, true, false, sat);
+                        }
+                    } else {
+                        let res = sy - sx;
+                        let borrow = (sy as u32) < (sx as u32);
+                        self.write_reg40(dz, res, sat);
+                        if upd_dsr {
+                            self.update_dsr(res, borrow, false, true, false, sat);
+                        }
                     }
                 }
                 // 0x88: PABS Sx, Dz (cond=0) / 0x89..0x8B: PDEC Sx, Dz (upper 16-bit decrement, bits 15..0 cleared)
@@ -735,25 +782,47 @@ impl Dsp {
                         self.update_dsr(u as i32 as i64, false, false, false, false, false);
                     }
                 }
-                // 0x98..0x9B: PINC Sx, Dz (upper 16-bit increment, bits 15..0 cleared)
+                // 0x98: PRND Sx, Dz (cond=0: round to upper 16 bits) / 0x99..0x9B: PINC Sx, Dz
                 0x6 => {
-                    let carry = ((sx as u32) & 0xFFFF_0000) == 0xFFFF_0000;
-                    let res = (sx & !0xFFFF) + 0x0001_0000;
-                    self.write_reg40(dz, res, sat);
-                    if upd_dsr {
+                    if cond == 0 {
+                        let carry = ((sx as u32) as u64 + 0x8000) > 0xFFFF_FFFF;
+                        let res = (sx + 0x8000) & !0xFFFF;
+                        self.write_reg40(dz, res, sat);
                         self.update_dsr(res, carry, false, true, false, sat);
+                    } else {
+                        let carry = ((sx as u32) & 0xFFFF_0000) == 0xFFFF_0000;
+                        let res = (sx & !0xFFFF) + 0x0001_0000;
+                        self.write_reg40(dz, res, sat);
+                        if upd_dsr {
+                            self.update_dsr(res, carry, false, true, false, sat);
+                        }
                     }
                 }
-                // 0x9C..0x9F: PDMSB Sx, Dz
+                // 0x9C..0x9F: PDMSB Sx, Dz (yy=0) / PSWAP Sx, Dz (yy=1, SH4AL-DSP)
                 0x7 => {
-                    let sign = sx < 0;
-                    let bits = if sign { !sx } else { sx };
-                    let lz = ((bits as u64) << 24).leading_zeros() as i32;
-                    let count = (lz - 9).clamp(-8, 31);
-                    let res = (count as i64) << 16;
-                    self.write_reg40(dz, res, false);
-                    if upd_dsr {
-                        self.update_dsr(res, false, false, true, false, false);
+                    if yy == 1 {
+                        let swapped = (sx as u32).rotate_left(16);
+                        self.write_reg32(dz, swapped);
+                        if upd_dsr {
+                            self.update_dsr(
+                                swapped as i32 as i64,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                    } else {
+                        let sign = sx < 0;
+                        let bits = if sign { !sx } else { sx };
+                        let lz = ((bits as u64) << 24).leading_zeros() as i32;
+                        let count = (lz - 9).clamp(-8, 31);
+                        let res = (count as i64) << 16;
+                        self.write_reg40(dz, res, false);
+                        if upd_dsr {
+                            self.update_dsr(res, false, false, true, false, false);
+                        }
                     }
                 }
                 // 0xA0..0xA3: PSUBC (cond=0) / PSUB (cond=1..3)
@@ -811,25 +880,47 @@ impl Dsp {
                         self.update_dsr(u as i32 as i64, false, false, false, false, false);
                     }
                 }
-                // 0xB8..0xBB: PINC Sy, Dz (upper 16-bit increment, bits 15..0 cleared)
+                // 0xB8: PRND Sy, Dz (cond=0: round to upper 16 bits) / 0xB9..0xBB: PINC Sy, Dz
                 0xE => {
-                    let carry = ((sy as u32) & 0xFFFF_0000) == 0xFFFF_0000;
-                    let res = (sy & !0xFFFF) + 0x0001_0000;
-                    self.write_reg40(dz, res, sat);
-                    if upd_dsr {
+                    if cond == 0 {
+                        let carry = ((sy as u32) as u64 + 0x8000) > 0xFFFF_FFFF;
+                        let res = (sy + 0x8000) & !0xFFFF;
+                        self.write_reg40(dz, res, sat);
                         self.update_dsr(res, carry, false, true, false, sat);
+                    } else {
+                        let carry = ((sy as u32) & 0xFFFF_0000) == 0xFFFF_0000;
+                        let res = (sy & !0xFFFF) + 0x0001_0000;
+                        self.write_reg40(dz, res, sat);
+                        if upd_dsr {
+                            self.update_dsr(res, carry, false, true, false, sat);
+                        }
                     }
                 }
-                // 0xBC..0xBF: PDMSB Sy, Dz
+                // 0xBC..0xBF: PDMSB Sy, Dz (xx=0) / PSWAP Sy, Dz (xx=1, SH4AL-DSP)
                 0xF => {
-                    let sign = sy < 0;
-                    let bits = if sign { !sy } else { sy };
-                    let lz = ((bits as u64) << 24).leading_zeros() as i32;
-                    let count = (lz - 9).clamp(-8, 31);
-                    let res = (count as i64) << 16;
-                    self.write_reg40(dz, res, false);
-                    if upd_dsr {
-                        self.update_dsr(res, false, false, true, false, false);
+                    if xx == 1 {
+                        let swapped = (sy as u32).rotate_left(16);
+                        self.write_reg32(dz, swapped);
+                        if upd_dsr {
+                            self.update_dsr(
+                                swapped as i32 as i64,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                    } else {
+                        let sign = sy < 0;
+                        let bits = if sign { !sy } else { sy };
+                        let lz = ((bits as u64) << 24).leading_zeros() as i32;
+                        let count = (lz - 9).clamp(-8, 31);
+                        let res = (count as i64) << 16;
+                        self.write_reg40(dz, res, false);
+                        if upd_dsr {
+                            self.update_dsr(res, false, false, true, false, false);
+                        }
                     }
                 }
                 _ => {}
@@ -837,31 +928,74 @@ impl Dsp {
             return;
         }
 
-        // 11xx: PNEG (0xC9..0xCB) / PCOPY (0xD9..0xDB)
+        // 11xx: PNEG (0xC9..0xCB Sx / 0xE9..0xEB Sy), PCOPY (0xD9..0xDB Sx / 0xF9..0xFB Sy),
+        //       PSTS MACH/MACL (0xCD..0xCF / 0xDD..0xDF), PLDS MACH/MACL (0xED..0xEF / 0xFD..0xFF)
         let op_hi = (op2 >> 10) & 0x0F;
         let cond = (op2 >> 8) & 0x03;
+        if cond == 0 {
+            return;
+        }
         let xx = ((op2 >> 6) & 3) as u8;
+        let yy = ((op2 >> 4) & 3) as u8;
         let dz = (op2 & 0xF) as u8;
-        let dc = (self.dsr & DSR_DC) != 0;
+        let dc = (src.dsr & DSR_DC) != 0;
         if (cond == 2 && !dc) || (cond == 3 && dc) {
             return;
         }
         let upd_dsr = cond < 2;
-        let sx = self.read_sx(xx);
         match op_hi {
             0x2 => {
-                // 0xC9..0xCB: PNEG Sx, Dz
+                // 0xC9..0xCB: PNEG Sx, Dz (borrow is 32-bit `(sx as u32) != 0`, verified on SH7305 silicon)
+                let sx = src.read_sx(xx);
                 let res = -sx;
                 self.write_reg40(dz, res, sat);
                 if upd_dsr {
-                    self.update_dsr(res, sx != 0, false, true, false, sat);
+                    self.update_dsr(res, (sx as u32) != 0, false, true, false, sat);
                 }
+            }
+            0x3 => {
+                // 0xCD..0xCF: PSTS MACH, Dz
+                self.write_reg32(dz, *mach);
             }
             0x6 => {
                 // 0xD9..0xDB: PCOPY Sx, Dz
+                let sx = src.read_sx(xx);
                 self.write_reg40(dz, sx, sat);
                 if upd_dsr {
                     self.update_dsr(sx, false, false, true, false, sat);
+                }
+            }
+            0x7 => {
+                // 0xDD..0xDF: PSTS MACL, Dz
+                self.write_reg32(dz, *macl);
+            }
+            0xA => {
+                // 0xE9..0xEB: PNEG Sy, Dz (borrow is 32-bit `(sy as u32) != 0`)
+                let sy = src.read_sy(yy);
+                let res = -sy;
+                self.write_reg40(dz, res, sat);
+                if upd_dsr {
+                    self.update_dsr(res, (sy as u32) != 0, false, true, false, sat);
+                }
+            }
+            0xB => {
+                // 0xED..0xEF: PLDS Dz, MACH
+                if let Some(v) = src.read_reg32(dz) {
+                    *mach = v;
+                }
+            }
+            0xE => {
+                // 0xF9..0xFB: PCOPY Sy, Dz
+                let sy = src.read_sy(yy);
+                self.write_reg40(dz, sy, sat);
+                if upd_dsr {
+                    self.update_dsr(sy, false, false, true, false, sat);
+                }
+            }
+            0xF => {
+                // 0xFD..0xFF: PLDS Dz, MACL
+                if let Some(v) = src.read_reg32(dz) {
+                    *macl = v;
                 }
             }
             _ => {}
@@ -1114,6 +1248,114 @@ mod tests {
         dsp.x0 = 0x0800_0000; // 3 redundant sign bits below bit 31
         dsp.exec_alu(0x9D07, 0); // PDMSB X0, A0
         assert_eq!(dsp.a0_lo(), 3 << 16);
+    }
+
+    #[test]
+    fn dsp_parallel_conflict_and_extended_alu_ops() {
+        // 1. Parallel XY + ALU conflict priority (verified live on SH7305 silicon):
+        //    Unconditional ALU wins over XY load; false DCF lets XY load win.
+        let mut bus = Bus::new();
+        bus.write32(0xE500_7000, 0x5555_6666).unwrap();
+        let mut dsp = Dsp {
+            x0: 0x0001_0000,
+            y0: 0x0002_0000,
+            dsr: DSR_DC,
+            ..Default::default()
+        };
+        let mut r = [0u32; 16];
+        r[4] = 0xE500_7000;
+        let (mut mach, mut macl) = (0x1234_5678u32, 0x9ABC_DEF0u32);
+
+        // Unconditional PADD X0, Y0, X0 (0xB108) + MOVX.W @R4, X0 (0xF804) -> ALU wins (0x0003_0000)
+        let pre = dsp;
+        dsp.exec_xy_transfer(0xF804, &mut r, 0, 0, &mut bus)
+            .unwrap();
+        dsp.exec_alu_with_inputs(&pre, 0xB108, 0, &mut mach, &mut macl);
+        assert_eq!(dsp.x0, 0x0003_0000);
+
+        // False DCF PADD X0, Y0, X0 (0xB308) with DC=1 + MOVX.W @R4, X0 -> XY load wins (0x5555_0000)
+        dsp.x0 = 0x0001_0000;
+        dsp.dsr = DSR_DC;
+        let pre = dsp;
+        dsp.exec_xy_transfer(0xF804, &mut r, 0, 0, &mut bus)
+            .unwrap();
+        dsp.exec_alu_with_inputs(&pre, 0xB308, 0, &mut mach, &mut macl);
+        assert_eq!(dsp.x0, 0x5555_0000);
+
+        // 2. MOVX+MOVY atomicity: odd YRAM address faults without mutating X0 or R4
+        r[4] = 0xE500_7000;
+        r[6] = 0xE501_7001; // odd YRAM address
+        dsp.x0 = 0xAAAA_BBBB;
+        let err = dsp.exec_xy_transfer(0xF00A, &mut r, 0, 0, &mut bus);
+        assert!(matches!(
+            err,
+            Err(BusError::AddressError {
+                addr: 0xE501_7001,
+                is_write: false
+            })
+        ));
+        assert_eq!(dsp.x0, 0xAAAA_BBBB);
+        assert_eq!(r[4], 0xE500_7000);
+
+        // 3. Extended SH4AL-DSP ALU ops: PMULS -> A0/A1, PCMP, PRND, PSWAP, PNEG Sy, PCOPY Sy, PSTS/PLDS
+        dsp.x0 = 0x4000_0000;
+        dsp.y0 = 0x2000_0000;
+        dsp.a0 = 0;
+        dsp.exec_alu(0x4008, 0); // PMULS X0, Y0, A0 (gg=2 -> A0)
+        assert_eq!(dsp.a0_lo(), 0x1000_0000);
+
+        // Verified on SH7305 silicon: PMULS -32768 * -32768 -> A1 with SR.S=0 is +0x00_8000_0000 (A1G=0x00)
+        dsp.set_a1(0x8000_0000);
+        dsp.exec_alu(0x4F0C, 0); // PMULS A1, A1, A1 (ee=3, ff=3, dg=3)
+        assert_eq!(dsp.a1_lo(), 0x8000_0000);
+        assert_eq!(dsp.a1g(), 0x00);
+
+        // Verified on SH7305 silicon: PNEG borrow (CS=0 -> DC) tests 32-bit low word `(sx as u32) != 0`, not guard bits
+        dsp.set_a0(0x0000_0000);
+        dsp.set_a0g(0x4B);
+        dsp.dsr = DSR_DC; // CS=0, DC=1
+        dsp.exec_alu(0xC98E, SR_S); // PNEG A0, M1
+        assert_eq!(dsp.dsr & DSR_DC, 0);
+
+        dsp.x0 = 0x0005_0000;
+        dsp.y0 = 0x0008_0000;
+        dsp.a0 = 0x1111_2222;
+        dsp.dsr = 0;
+        dsp.exec_alu(0x8407, 0); // dz!=0 is NOP on SH7305 silicon
+        assert_eq!(dsp.dsr, 0);
+        dsp.exec_alu(0x8400, 0); // PCMP X0, Y0 (dz=0) -> updates DSR (N=1), does NOT overwrite A0
+        assert_eq!(dsp.a0_lo(), 0x1111_2222);
+        assert_ne!(dsp.dsr & DSR_N, 0);
+
+        dsp.x0 = 0x0001_8000;
+        dsp.exec_alu(0x9807, 0); // PRND X0, A0 -> 0x0002_0000
+        assert_eq!(dsp.a0_lo(), 0x0002_0000);
+
+        dsp.dsr = 4 << 1; // CS=4 (GT)
+        dsp.x0 = 0x1234_5678;
+        dsp.exec_alu(0x9D17, 0); // PSWAP X0, A0 -> 0x5678_1234 (sets GT & DC on silicon)
+        assert_eq!(dsp.a0_lo(), 0x5678_1234);
+        assert_eq!(dsp.dsr & (DSR_GT | DSR_DC), DSR_GT | DSR_DC);
+
+        dsp.y0 = 0x0003_0000;
+        dsp.exec_alu(0xE907, 0); // PNEG Y0, A0 -> -0x0003_0000
+        assert_eq!(dsp.a0_lo(), 0xFFFD_0000);
+        dsp.exec_alu(0xF907, 0); // PCOPY Y0, A0 -> 0x0003_0000
+        assert_eq!(dsp.a0_lo(), 0x0003_0000);
+
+        let pre = dsp;
+        dsp.exec_alu_with_inputs(&pre, 0xCD07, 0, &mut mach, &mut macl); // PSTS MACH, A0
+        assert_eq!(dsp.a0_lo(), 0x1234_5678);
+        let pre = dsp;
+        dsp.exec_alu_with_inputs(&pre, 0xDD05, 0, &mut mach, &mut macl); // PSTS MACL, A1
+        assert_eq!(dsp.a1_lo(), 0x9ABC_DEF0);
+        dsp.x1 = 0xDEAD_BEEF;
+        let pre = dsp;
+        dsp.exec_alu_with_inputs(&pre, 0xED09, 0, &mut mach, &mut macl); // PLDS X1, MACH
+        assert_eq!(mach, 0xDEAD_BEEF);
+        let pre = dsp;
+        dsp.exec_alu_with_inputs(&pre, 0xFD09, 0, &mut mach, &mut macl); // PLDS X1, MACL
+        assert_eq!(macl, 0xDEAD_BEEF);
     }
 }
 

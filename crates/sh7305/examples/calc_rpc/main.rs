@@ -35,7 +35,9 @@ use asm::Asm;
 use emu_harness::{build_demo_add_snippet, build_demo_fault_snippet, run_emu_test};
 use fuzz::isa::{run_fuzz_cpu, run_fuzz_dsp};
 use fuzz::mbt::{run_fuzz_cache, run_fuzz_ctrl, run_fuzz_dmac};
+use probes::deep_parity::*;
 use probes::dsp::*;
+use probes::isa_sweep::*;
 use probes::mmu_mbt::*;
 use probes::periph::*;
 use probes::run_live_probe;
@@ -310,6 +312,166 @@ fn main() {
                 }
                 "silicon-mbt" => {
                     let (code, names) = build_probe_silicon_mbt();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "sweep-decode-0" => {
+                    let (code, names) = build_sweep_decode_0();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "sweep-decode-4-8" => {
+                    let (code, names) = build_sweep_decode_4_8();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "sweep-decode-f" => {
+                    let (code, names) = build_sweep_decode_f();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "sweep-slot" => {
+                    let (code, names) = build_sweep_slot();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "sweep-user" => {
+                    let (code, names) = build_sweep_user();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "sweep-edges" => {
+                    let (code, names) = build_sweep_edges();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "mystery-ops" => {
+                    let (code, names) = build_probe_mystery_ops();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "mystery-ops2" => {
+                    let (code, names) = build_probe_mystery_ops2();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "repeat-re" => {
+                    let (code, names) = build_probe_repeat_re();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "mmu-cache-deep" => {
+                    let (code, names) = build_probe_mmu_cache_deep();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "periph-deep" => {
+                    let (code, names) = build_probe_periph_deep();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "deep-parity2" => {
+                    let (code, names) = build_probe_deep_parity2();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "lrui-ocache" => {
+                    let (code, names) = build_probe_lrui_ocache();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "parity3" => {
+                    let (code, names) = build_probe_parity3();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "parity4" => {
+                    let (code, names) = build_probe_parity4();
+                    run_live_probe(
+                        suite,
+                        EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,
+                        &code,
+                        &names,
+                        emu_only,
+                    );
+                }
+                "lrui-itlb" => {
+                    let (code, names) = build_probe_lrui_itlb();
                     run_live_probe(
                         suite,
                         EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED,

@@ -12,8 +12,8 @@
 //!
 //! Board-level defaults are calibrated against physical fx-9860GII (Power
 //! Graphic 2, SH7305) hardware:
-//! - Port N (`0xA405_0138`, `PNCR` `0xA405_011C`): bit 4 (`0x10`) = active-low LCD backlight
-//! - Port P (`0xA405_013A`, `PPCR` `0xA405_011E`): bits 2..0 (`0x07`) = hardware ID input straps
+//! - Port N (`0xA405_0138`, `PNCR` `0xA405_0118`): bit 4 (`0x10`) = active-low LCD backlight
+//! - Port P (`0xA405_013A`, `PPCR` `0xA405_011A`): bits 2..0 (`0x07`) = hardware ID input straps
 //! - `0xA405_0162`: bit 1 (`0x02`) = USB VBUS detect (`0x08` unplugged, `0x0A` plugged in)
 //! - `0xA405_01FA`: `0xF5` board status pins
 
@@ -76,6 +76,23 @@ impl Gpio {
         (pndr & 0x10) == 0
     }
 
+    /// Updates external USB VBUS detect pin (`0xA405_0162` bit 1: `0x08` unplugged, `0x0A` plugged in).
+    pub fn set_usb_vbus_pin(&mut self, connected: bool) {
+        let base = self.ext_in8.get(&0xA405_0162).copied().unwrap_or(0x08);
+        let next = if connected { base | 0x02 } else { base & !0x02 };
+        self.ext_in8.insert(0xA405_0162, next);
+        self.out8.insert(0xA405_0162, next);
+    }
+
+    /// Returns true if `addr` is an 8-bit GPIO data port address rather than a 16-bit `PxCR` register.
+    #[inline]
+    fn is_data_port_addr(addr: u32) -> bool {
+        (0xA405_0120..=0xA405_013F).contains(&addr)
+            || (0xA405_0160..=0xA405_017F).contains(&addr)
+            || (0xA405_0190..=0xA405_01CF).contains(&addr)
+            || (0xA405_01F0..=0xA405_01FF).contains(&addr)
+    }
+
     /// Maps standard port data register `0xA405_0120..=0xA405_013E` (even) to its 16-bit `PxCR` (`0xA405_0100..=0x11E`).
     fn ctrl_addr_for_data(addr: u32) -> Option<u32> {
         if (0xA405_0120..=0xA405_013E).contains(&addr) && (addr & 1) == 0 {
@@ -86,49 +103,67 @@ impl Gpio {
     }
 
     pub fn read8(&self, addr: u32) -> u8 {
+        if !Self::is_data_port_addr(addr) {
+            let w = self.ctrl16.get(&(addr & !1)).copied().unwrap_or(0);
+            return if (addr & 1) == 0 {
+                (w >> 8) as u8
+            } else {
+                w as u8
+            };
+        }
         let out = self.out8.get(&addr).copied().unwrap_or(0);
-        if let Some(ctrl_addr) = Self::ctrl_addr_for_data(addr)
-            && let Some(&ext) = self.ext_in8.get(&addr)
-        {
-            let ctrl = self.ctrl16.get(&ctrl_addr).copied().unwrap_or(0);
-            let mut val = 0u8;
-            for pin in 0..8u8 {
-                let mode = (ctrl >> (pin * 2)) & 0x03;
-                let bit = if mode >= 2 {
-                    // Input pin: reflects external board strap/line
-                    (ext >> pin) & 1
-                } else {
-                    (out >> pin) & 1
-                };
-                val |= bit << pin;
+        if let Some(&ext) = self.ext_in8.get(&addr) {
+            if let Some(ctrl_addr) = Self::ctrl_addr_for_data(addr) {
+                let ctrl = self.ctrl16.get(&ctrl_addr).copied().unwrap_or(0);
+                let mut val = 0u8;
+                for pin in 0..8u8 {
+                    let mode = (ctrl >> (pin * 2)) & 0x03;
+                    let bit = if mode >= 2 {
+                        // Input pin: reflects external board strap/line
+                        (ext >> pin) & 1
+                    } else {
+                        (out >> pin) & 1
+                    };
+                    val |= bit << pin;
+                }
+                return val;
             }
-            return val;
+            // Extended board input ports (`0xA405_0162`, `0xA405_01FA`): return external board pins.
+            return ext;
         }
         out
     }
 
     pub fn write8(&mut self, addr: u32, value: u8) {
+        if !Self::is_data_port_addr(addr) {
+            let aligned = addr & !1;
+            let cur = self.ctrl16.get(&aligned).copied().unwrap_or(0);
+            let next = if (addr & 1) == 0 {
+                (cur & 0x00FF) | ((value as u16) << 8)
+            } else {
+                (cur & 0xFF00) | (value as u16)
+            };
+            self.ctrl16.insert(aligned, next);
+            return;
+        }
         self.out8.insert(addr, value);
     }
 
     pub fn read16(&self, addr: u32) -> u16 {
-        if let Some(&v) = self.ctrl16.get(&addr) {
-            return v;
-        }
-        // Reading a data port range as 16-bit returns big-endian pair
-        if (0xA405_0120..=0xA405_013F).contains(&addr)
-            || (0xA405_0160..=0xA405_017F).contains(&addr)
-            || (0xA405_0190..=0xA405_01CF).contains(&addr)
-            || (0xA405_01F0..=0xA405_01FF).contains(&addr)
-        {
+        if Self::is_data_port_addr(addr) {
             let hi = self.read8(addr) as u16;
             let lo = self.read8(addr.wrapping_add(1)) as u16;
             return (hi << 8) | lo;
         }
-        0
+        self.ctrl16.get(&addr).copied().unwrap_or(0)
     }
 
     pub fn write16(&mut self, addr: u32, value: u16) {
+        if Self::is_data_port_addr(addr) {
+            self.write8(addr, (value >> 8) as u8);
+            self.write8(addr.wrapping_add(1), value as u8);
+            return;
+        }
         self.ctrl16.insert(addr, value);
     }
 }

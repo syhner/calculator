@@ -357,6 +357,11 @@ impl ReferenceStateMachine for MmuSm {
                         e.valid = false;
                     }
                 }
+                for e in &mut state.itlb {
+                    if e.matches(vpn, asid, sv) {
+                        e.valid = false;
+                    }
+                }
             }
             MmuTransition::DataAccess { vaddr, is_write } => {
                 match state.expected_data(vaddr, is_write) {
@@ -802,7 +807,9 @@ proptest! {
                         prop_assert!(res.is_ok());
                         let paddr = e.translate(vaddr);
                         // Verify write-through / uncached immediately reaches backing RAM!
-                        let is_copyback = oce && e.c && !e.wt && !ccr_wt;
+                        // Per SH-4A spec: when MMUCR.AT == 1, PTEL.WT alone selects copy-back vs write-through.
+                        let _ = ccr_wt;
+                        let is_copyback = oce && e.c && !e.wt;
                         if !is_copyback {
                             let saved_p = bus.privileged;
                             bus.privileged = true;

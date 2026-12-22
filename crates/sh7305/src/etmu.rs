@@ -56,6 +56,9 @@ impl Etmu {
     /// Advances all running ETMU channels at 32.768 kHz and returns a bitmask
     /// of channels currently asserting an interrupt (`UNF && UNIE`).
     pub fn tick(&mut self, cpu_cycles: u32, cpu_hz: u32) -> u8 {
+        if cpu_hz == 0 {
+            return 0;
+        }
         self.cycle_acc += (cpu_cycles as u64) * ETMU_HZ;
         let hz = cpu_hz as u64;
         let ticks = (self.cycle_acc / hz) as u32;
@@ -65,9 +68,9 @@ impl Etmu {
         for (i, ch) in self.channels.iter_mut().enumerate() {
             if ticks > 0 && (ch.tstr & 1) != 0 {
                 if ticks > ch.tcnt {
-                    let rem = ticks - ch.tcnt - 1;
-                    let period = ch.tcor.saturating_add(1).max(1);
-                    ch.tcnt = ch.tcor.wrapping_sub(rem % period);
+                    let rem = (ticks - ch.tcnt - 1) as u64;
+                    let period = (ch.tcor as u64) + 1;
+                    ch.tcnt = ch.tcor.wrapping_sub((rem % period) as u32);
                     ch.tcr |= 0x02; // UNF
                 } else {
                     ch.tcnt -= ticks;
@@ -158,5 +161,15 @@ mod tests {
         // Clearing UNF clears IRQ
         etmu.write8(0xA44D_009C, 0x01);
         assert_eq!(etmu.tick(0, 58_982_400) & (1 << 3), 0);
+
+        // TCOR = u32::MAX must have exact 2^32 period (no off-by-one u32 saturation) and cpu_hz==0 guard
+        let mut etmu2 = Etmu::new();
+        etmu2.write32(0xA44D_0094, u32::MAX);
+        etmu2.write32(0xA44D_0098, 0);
+        etmu2.write8(0xA44D_0090, 0x01);
+        assert_eq!(etmu2.tick(100, 0), 0);
+        // 1 tick at 32.768 kHz (cpu_hz = 32_768 -> 1 cycle = 1 tick): 0 -> u32::MAX
+        etmu2.tick(1, 32_768);
+        assert_eq!(etmu2.read32(0xA44D_0098), u32::MAX);
     }
 }

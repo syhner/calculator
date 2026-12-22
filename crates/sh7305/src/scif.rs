@@ -179,7 +179,22 @@ impl Scif {
                 self.drain_tx();
                 self.refresh_flags();
             }
-            _ => self.write16(offset & !1, value as u16),
+            _ => {
+                let aligned = offset & !1;
+                let cur = self.read16(aligned);
+                let next = if (offset & 1) == 0 {
+                    // For W0C SCFSR/SCLSR, writing the high byte preserves low-byte flags via 0xFF.
+                    let lo = if aligned == 0x10 || aligned == 0x24 {
+                        0x00FF
+                    } else {
+                        cur & 0x00FF
+                    };
+                    ((value as u16) << 8) | lo
+                } else {
+                    (cur & 0xFF00) | (value as u16)
+                };
+                self.write16(aligned, next);
+            }
         }
     }
 
@@ -193,8 +208,9 @@ impl Scif {
             }
             0x0C => self.write8(0x0C, value as u8),
             0x10 => {
-                // Status flags are write-0-to-clear; live FIFO threshold conditions re-assert.
-                self.scfsr &= value | !0x00F3;
+                // Status flags (ER, TEND, TDFE, BRK, FER, PER, RDF, DR) are write-0-to-clear;
+                // live FIFO threshold conditions re-assert.
+                self.scfsr &= value | !0x00FF;
                 self.refresh_flags();
             }
             0x18 => {

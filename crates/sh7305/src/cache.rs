@@ -14,16 +14,19 @@
 pub const CACHE_SETS: usize = 256;
 pub const CACHE_WAYS: usize = 4;
 pub const CACHE_LINE_BYTES: usize = 32;
+/// Disjoint physical tag bits 28..13 (used to reconstruct line address with 8-bit set index bits 12..5).
 pub const TAG_MASK: u32 = 0x1FFF_E000;
+/// Full SH-4A 19-bit address-array tag bits 28..10 (stored in `0xF000`/`0xF400` metadata; verified on SH7305 silicon).
+pub const ADDR_TAG_MASK: u32 = 0x1FFF_FC00;
 const BIT_VALID: u32 = 1 << 0;
 const BIT_DIRTY: u32 = 1 << 1;
 
 #[derive(Clone)]
 pub struct CacheSet {
-    /// Per-way metadata: `(paddr & TAG_MASK) | (dirty << 1) | valid`.
+    /// Per-way metadata: `(paddr & ADDR_TAG_MASK) | (dirty << 1) | valid`.
     pub(crate) meta: [u32; CACHE_WAYS],
-    /// Replacement way cursor (0..4).
-    pub(crate) next_way: u8,
+    /// 6-bit SH-4A 4-way LRU matrix (verified on physical SH7305 silicon: true 4-way LRU eviction).
+    pub(crate) lru: u8,
     /// 4 ways × 32-byte line payload.
     pub(crate) data: [[u8; CACHE_LINE_BYTES]; CACHE_WAYS],
 }
@@ -32,8 +35,40 @@ impl Default for CacheSet {
     fn default() -> Self {
         Self {
             meta: [0; CACHE_WAYS],
-            next_way: 0,
+            lru: 0,
             data: [[0; CACHE_LINE_BYTES]; CACHE_WAYS],
+        }
+    }
+}
+
+impl CacheSet {
+    /// Updates the 6-bit SH-4A LRU matrix when `way` (0..4) is accessed.
+    #[inline]
+    fn touch_lru(&mut self, way: usize) {
+        let mut l = self.lru & 0x3F;
+        match way & 3 {
+            0 => l &= 0b00_0111,
+            1 => l = (l & 0b11_1001) | 0b10_0000,
+            2 => l = (l & 0b11_1110) | 0b01_0100,
+            _ => l |= 0b00_1011,
+        }
+        self.lru = l;
+    }
+
+    /// Selects the least-recently-used way from the 6-bit SH-4A LRU matrix.
+    #[inline]
+    fn lru_victim(&self) -> usize {
+        let l = self.lru & 0x3F;
+        if (l & 0b11_1000) == 0b11_1000 {
+            0
+        } else if (l & 0b10_0110) == 0b00_0110 {
+            1
+        } else if (l & 0b01_0101) == 0b00_0001 {
+            2
+        } else if (l & 0b00_1011) == 0b00_0000 {
+            3
+        } else {
+            0
         }
     }
 }
@@ -65,7 +100,7 @@ impl Cache {
     pub fn invalidate_all(&mut self) {
         for s in &mut self.sets {
             s.meta = [0; CACHE_WAYS];
-            s.next_way = 0;
+            s.lru = 0;
         }
     }
 
@@ -83,15 +118,13 @@ impl Cache {
         (0..CACHE_WAYS).find(|&way| (meta[way] & (TAG_MASK | BIT_VALID)) == (tag | BIT_VALID))
     }
 
-    /// Picks an invalid way if available, otherwise advances the per-set replacement cursor.
-    fn pick_victim(&mut self, set: usize) -> usize {
-        let s = &mut self.sets[set];
+    /// Picks an invalid way if available, otherwise selects the LRU victim way.
+    fn pick_victim(&self, set: usize) -> usize {
+        let s = &self.sets[set];
         if let Some(way) = (0..CACHE_WAYS).find(|&way| (s.meta[way] & BIT_VALID) == 0) {
             return way;
         }
-        let way = (s.next_way as usize) & (CACHE_WAYS - 1);
-        s.next_way = s.next_way.wrapping_add(1) & (CACHE_WAYS as u8 - 1);
-        way
+        s.lru_victim()
     }
 
     /// Reads 1, 2, or 4 bytes from cache, filling a line on miss (and writing back a dirty victim if needed).
@@ -104,14 +137,15 @@ impl Cache {
             let w = self.pick_victim(set);
             let old = self.sets[set].meta[w];
             if (old & (BIT_VALID | BIT_DIRTY)) == (BIT_VALID | BIT_DIRTY) {
-                let victim_addr = (old & TAG_MASK) | ((set as u32) << 5);
+                let victim_addr = (old & ADDR_TAG_MASK) | (((set as u32) << 5) & 0x03E0);
                 mem.write_line(victim_addr, &self.sets[set].data[w]);
             }
             let line_addr = paddr & !0x1F;
             mem.read_line(line_addr, &mut self.sets[set].data[w]);
-            self.sets[set].meta[w] = tag | BIT_VALID;
+            self.sets[set].meta[w] = (paddr & ADDR_TAG_MASK) | BIT_VALID;
             w
         };
+        self.sets[set].touch_lru(way);
         out.copy_from_slice(&self.sets[set].data[way][off..off + out.len()]);
     }
 
@@ -125,14 +159,15 @@ impl Cache {
             let w = self.pick_victim(set);
             let old = self.sets[set].meta[w];
             if (old & (BIT_VALID | BIT_DIRTY)) == (BIT_VALID | BIT_DIRTY) {
-                let victim_addr = (old & TAG_MASK) | ((set as u32) << 5);
+                let victim_addr = (old & ADDR_TAG_MASK) | (((set as u32) << 5) & 0x03E0);
                 mem.write_line(victim_addr, &self.sets[set].data[w]);
             }
             let line_addr = paddr & !0x1F;
             mem.read_line(line_addr, &mut self.sets[set].data[w]);
-            self.sets[set].meta[w] = tag | BIT_VALID;
+            self.sets[set].meta[w] = (paddr & ADDR_TAG_MASK) | BIT_VALID;
             w
         };
+        self.sets[set].touch_lru(way);
         self.sets[set].data[way][off..off + bytes.len()].copy_from_slice(bytes);
         self.sets[set].meta[way] |= BIT_DIRTY;
     }
@@ -141,19 +176,20 @@ impl Cache {
     pub fn write_through_update(&mut self, paddr: u32, bytes: &[u8]) {
         let (set, tag, off) = Self::split(paddr);
         if let Some(way) = self.find_way(set, tag) {
+            self.sets[set].touch_lru(way);
             self.sets[set].data[way][off..off + bytes.len()].copy_from_slice(bytes);
         }
     }
 
-    /// `OCBI @Rn` / `ICBI @Rn`: invalidates matching line without write-back.
+    /// `OCBI @Rn` / `ICBI @Rn`: invalidates matching line without write-back (preserving stored tag bits).
     pub fn invalidate_line(&mut self, paddr: u32) {
         let (set, tag, _) = Self::split(paddr);
         if let Some(way) = self.find_way(set, tag) {
-            self.sets[set].meta[way] = 0;
+            self.sets[set].meta[way] &= ADDR_TAG_MASK;
         }
     }
 
-    /// `OCBP @Rn`: writes back dirty matching line and invalidates it.
+    /// `OCBP @Rn`: writes back dirty matching line and invalidates it (preserving stored tag bits).
     pub fn purge_line<W>(&mut self, paddr: u32, mut write_line: W)
     where
         W: FnMut(u32, &[u8; CACHE_LINE_BYTES]),
@@ -162,10 +198,10 @@ impl Cache {
         if let Some(way) = self.find_way(set, tag) {
             let m = self.sets[set].meta[way];
             if (m & BIT_DIRTY) != 0 {
-                let line_addr = (m & TAG_MASK) | ((set as u32) << 5);
+                let line_addr = (m & ADDR_TAG_MASK) | (((set as u32) << 5) & 0x03E0);
                 write_line(line_addr, &self.sets[set].data[way]);
             }
-            self.sets[set].meta[way] = 0;
+            self.sets[set].meta[way] = m & ADDR_TAG_MASK;
         }
     }
 
@@ -178,7 +214,7 @@ impl Cache {
         if let Some(way) = self.find_way(set, tag) {
             let m = self.sets[set].meta[way];
             if (m & BIT_DIRTY) != 0 {
-                let line_addr = (m & TAG_MASK) | ((set as u32) << 5);
+                let line_addr = (m & ADDR_TAG_MASK) | (((set as u32) << 5) & 0x03E0);
                 write_line(line_addr, &self.sets[set].data[way]);
                 self.sets[set].meta[way] = m & !BIT_DIRTY;
             }
@@ -194,7 +230,7 @@ impl Cache {
             for way in 0..CACHE_WAYS {
                 let m = s.meta[way];
                 if (m & (BIT_VALID | BIT_DIRTY)) == (BIT_VALID | BIT_DIRTY) {
-                    let line_addr = (m & TAG_MASK) | ((set as u32) << 5);
+                    let line_addr = (m & ADDR_TAG_MASK) | (((set as u32) << 5) & 0x03E0);
                     write_line(line_addr, &s.data[way]);
                 }
             }
@@ -206,6 +242,11 @@ impl Cache {
         let set = ((addr >> 5) & 0xFF) as usize;
         let way = ((addr >> 13) & 0x03) as usize;
         self.sets[set].meta[way]
+    }
+
+    /// Memory-mapped address array write for I-Cache (`0xF000_xxxx`, no `U`/dirty bit).
+    pub fn write_icache_addr_array(&mut self, addr: u32, value: u32) {
+        self.write_addr_array(addr, value & !BIT_DIRTY, |_, _| {});
     }
 
     /// Memory-mapped address array write (supports associative purge when bit 3 = 1).
@@ -221,18 +262,18 @@ impl Cache {
             if let Some(way) = self.find_way(set, tag) {
                 let m = self.sets[set].meta[way];
                 if (m & BIT_DIRTY) != 0 && (new_flags & BIT_DIRTY) == 0 {
-                    let line_addr = (m & TAG_MASK) | ((set as u32) << 5);
+                    let line_addr = (m & ADDR_TAG_MASK) | (((set as u32) << 5) & 0x03E0);
                     write_line(line_addr, &self.sets[set].data[way]);
                 }
                 if (new_flags & BIT_VALID) == 0 {
-                    self.sets[set].meta[way] = 0;
+                    self.sets[set].meta[way] = m & ADDR_TAG_MASK;
                 } else {
-                    self.sets[set].meta[way] = (m & TAG_MASK) | new_flags;
+                    self.sets[set].meta[way] = (m & ADDR_TAG_MASK) | new_flags;
                 }
             }
         } else {
             let way = ((addr >> 13) & 0x03) as usize;
-            self.sets[set].meta[way] = value & (TAG_MASK | BIT_VALID | BIT_DIRTY);
+            self.sets[set].meta[way] = value & (ADDR_TAG_MASK | BIT_VALID | BIT_DIRTY);
         }
     }
 
@@ -305,6 +346,38 @@ mod tests {
         cache.purge_line(0x100, |base, line| mem.write_line(base, line));
         assert_eq!(&mem.0[0x100..0x104], &0xCAFE_BABEu32.to_be_bytes());
     }
+
+    #[test]
+    fn cache_4way_lru_eviction_19bit_tags_and_icache_no_dirty_bit() {
+        let mut cache = Cache::new();
+        let mut mem = VecMem(vec![0; 0x10000]);
+        let mut buf = [0u8; 4];
+
+        // Fill all 4 ways of set 127 (0x0FE0, 0x2FE0, 0x4FE0, 0x6FE0)
+        for k in 0..4u32 {
+            cache.read_bytes(0x0FE0 + k * 0x2000, &mut buf, &mut mem);
+        }
+        // Touch ways 0, 1, 2 so way 3 (0x6FE0) becomes LRU
+        for k in 0..3u32 {
+            cache.read_bytes(0x0FE0 + k * 0x2000, &mut buf, &mut mem);
+        }
+        // Loading 0x8FE0 must evict LRU way 3 (0x6FE0), NOT way 0!
+        cache.read_bytes(0x8FE0, &mut buf, &mut mem);
+        // Verify 19-bit ADDR_TAG_MASK metadata (bits 28..10 = 0x0C00..0x8C00 | V=1)
+        assert_eq!(cache.read_addr_array(0xF400_0FE0), 0x0000_0C01);
+        assert_eq!(cache.read_addr_array(0xF400_2FE0), 0x0000_2C01);
+        assert_eq!(cache.read_addr_array(0xF400_4FE0), 0x0000_4C01);
+        assert_eq!(cache.read_addr_array(0xF400_6FE0), 0x0000_8C01);
+
+        // Invalidation clears V & U while preserving the 19-bit tag
+        cache.invalidate_line(0x8FE0);
+        assert_eq!(cache.read_addr_array(0xF400_6FE0), 0x0000_8C00);
+
+        // I-Cache 0xF000 address array writes never store the dirty (U) bit
+        let mut icache = Cache::new();
+        icache.write_icache_addr_array(0xF000_0000, 0x0800_1C03);
+        assert_eq!(icache.read_addr_array(0xF000_0000), 0x0800_1C01);
+    }
 }
 
 #[cfg(kani)]
@@ -338,11 +411,11 @@ mod kani_proofs {
     }
 
     fn check_set_invariants(s: &CacheSet) {
-        assert!((s.next_way as usize) < CACHE_WAYS);
+        assert!(s.lru < 64);
         for w in 0..CACHE_WAYS {
             let m = s.meta[w];
-            // No garbage bits outside TAG_MASK | BIT_VALID | BIT_DIRTY.
-            assert_eq!(m & !(TAG_MASK | BIT_VALID | BIT_DIRTY), 0);
+            // No garbage bits outside ADDR_TAG_MASK | BIT_VALID | BIT_DIRTY.
+            assert_eq!(m & !(ADDR_TAG_MASK | BIT_VALID | BIT_DIRTY), 0);
             // Dirty implies valid.
             if (m & BIT_DIRTY) != 0 {
                 assert_ne!(m & BIT_VALID, 0);
@@ -394,9 +467,9 @@ mod kani_proofs {
         // Assume an arbitrary valid 4-way CacheSet coherent with 5 aliasing backing lines,
         // execute `op` at ANY aliasing line, and prove structural invariants + coherence hold.
         let mut set0 = CacheSet::default();
-        let next_way: u8 = kani::any();
-        kani::assume((next_way as usize) < CACHE_WAYS);
-        set0.next_way = next_way;
+        let lru: u8 = kani::any();
+        kani::assume(lru < 64);
+        set0.lru = lru;
 
         let mut mem = SmallMem { byte0: [0u8; 5] };
         let mut ref_mem = [0u8; 5];
