@@ -17,21 +17,38 @@
           <span id="rom-badge" class="badge">Test ROM</span>
         </div>
         <div class="toolbar">
-          <label class="btn primary">
-            Load ROM
+          <div class="dropdown" id="load-rom-menu">
+            <button
+              id="btn-load-rom"
+              class="btn primary"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              Load ROM ▾
+            </button>
+            <div id="load-rom-dropdown" class="dropdown-menu hidden" role="menu">
+              <button id="btn-test-rom" class="dropdown-item" type="button" role="menuitem">
+                Test ROM
+              </button>
+              <button
+                id="btn-usb-dump"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Extract ROM directly from a connected fx-9860GII over USB"
+              >
+                Extract ROM (USB)
+              </button>
+              <button id="btn-upload-rom" class="dropdown-item" type="button" role="menuitem">
+                Upload ROM file…
+              </button>
+            </div>
             <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
-          </label>
-          <button
-            id="btn-usb-dump"
-            class="btn"
-            title="Extract ROM directly from a connected fx-9860GII over USB"
-          >
-            Extract ROM (USB)
+          </div>
+          <button id="btn-download-rom" class="btn" title="Download the currently loaded ROM image">
+            Download ROM
           </button>
-          <button id="btn-test-rom" class="btn" title="Switch back to built-in SH-4A test ROM">
-            Test ROM
-          </button>
-          <button id="btn-backlight" class="btn" title="Toggle LCD backlight">Backlight</button>
           <button id="btn-reset" class="btn">Reset</button>
           <button id="btn-debug-toggle" class="btn">Debugger</button>
         </div>
@@ -55,9 +72,6 @@
 
             <div class="keypad-lower" id="keypad-lower"></div>
           </div>
-          <p class="hint">
-            Drop a ROM file, click <strong>Load ROM</strong>, or <strong>Extract ROM (USB)</strong> from your calculator. Press <strong>SHIFT + OPTN</strong> (or <code>s</code> then <code>o</code>) for the backlight.
-          </p>
         </section>
 
         <aside class="debugger hidden" id="debugger-panel">
@@ -143,8 +157,7 @@
         <div class="modal-footer-actions">
           <button id="usb-cancel" class="btn hidden" type="button">Cancel</button>
           <button id="usb-reconnect" class="btn primary hidden" type="button">Reconnect &amp; Stream ROM</button>
-          <button id="usb-download" class="btn primary hidden" type="button">Download .rom</button>
-          <button id="usb-done" class="btn hidden" type="button">Done</button>
+          <button id="usb-done" class="btn primary hidden" type="button">Done</button>
           <button id="usb-start" class="btn primary" type="button">Connect &amp; Extract ROM</button>
         </div>
       </div>

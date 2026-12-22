@@ -14,15 +14,29 @@
   box-sizing: border-box;
 }
 
+html,
+body {
+  height: 100%;
+}
+
 body {
   margin: 0;
   background: radial-gradient(circle at top, #1b2029, var(--bg) 65%);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-  min-height: 100vh;
+}
+
+#app {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .topbar {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -58,7 +72,46 @@ body {
 .toolbar {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+
+.dropdown {
+  position: relative;
+}
+
+.dropdown-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 168px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.dropdown-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.dropdown-item:hover {
+  background: #252b36;
 }
 
 .btn {
@@ -101,24 +154,23 @@ body {
 }
 
 .workspace {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   justify-content: center;
-  align-items: flex-start;
+  align-items: center;
   gap: 24px;
-  padding: 24px 16px 40px;
-  flex-wrap: wrap;
+  padding: 14px 16px;
+  overflow: hidden;
 }
 
 .calc-stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
+  position: relative;
+  flex: 0 0 auto;
 }
 
 .calc-shell {
   width: 392px;
-  max-width: 100%;
   padding: 16px 14px 22px;
   border-radius: 28px 28px 34px 34px;
   background: linear-gradient(180deg, #cfd3d9 0%, #bdc2ca 48%, #a6acb6 100%);
@@ -128,6 +180,7 @@ body {
     0 0 0 4px #181c30,
     inset 0 2px 1px rgba(255, 255, 255, 0.65),
     inset 0 -3px 6px rgba(0, 0, 0, 0.24);
+  transform-origin: top left;
   transition: box-shadow 0.15s, border-color 0.15s;
 }
 
@@ -535,17 +588,12 @@ body {
     inset 0 1px 0 rgba(255, 255, 255, 0.42);
 }
 
-.hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--muted);
-  text-align: center;
-  max-width: 392px;
-}
-
 .debugger {
   width: 440px;
   max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  flex: 0 1 440px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -553,6 +601,13 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+@media (max-width: 720px) {
+  .workspace {
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
 }
 
 .debugger.hidden {

@@ -30,6 +30,37 @@ import {
 // Cap per-frame delta so backgrounded tabs don't cause giant catch-up bursts
 const MAX_FRAME_DT_MS = 50;
 
+/** Scales the calculator shell proportionally to fill the available vertical workspace. */
+function fitCalculator() {
+  const workspace = document.querySelector<HTMLElement>(".workspace");
+  const stage = document.querySelector<HTMLElement>(".calc-stage");
+  const shell = document.getElementById("calc-shell");
+  if (!workspace || !stage || !shell) return;
+
+  const naturalW = shell.offsetWidth;
+  const naturalH = shell.offsetHeight;
+  if (naturalW === 0 || naturalH === 0) return;
+
+  const wsStyle = getComputedStyle(workspace);
+  const padX = Number.parseFloat(wsStyle.paddingLeft) + Number.parseFloat(wsStyle.paddingRight);
+  const padY = Number.parseFloat(wsStyle.paddingTop) + Number.parseFloat(wsStyle.paddingBottom);
+  const gap = Number.parseFloat(wsStyle.columnGap || wsStyle.gap) || 0;
+
+  const dbg = document.getElementById("debugger-panel");
+  const dbgOpen = dbg !== null && !dbg.classList.contains("hidden");
+  const dbgW = dbgOpen && workspace.clientWidth > 720 ? dbg.offsetWidth + gap : 0;
+
+  const availW = Math.max(120, workspace.clientWidth - padX - dbgW);
+  const availH = Math.max(120, workspace.clientHeight - padY);
+
+  const scale = Math.min(availH / naturalH, availW / naturalW);
+  shell.style.transform = `scale(${scale})`;
+  stage.style.width = `${Math.round(naturalW * scale)}px`;
+  stage.style.height = `${Math.round(naturalH * scale)}px`;
+}
+
+fitCalculator();
+
 async function main() {
   await initWasm();
   const emu = new Emulator();
@@ -46,14 +77,11 @@ async function main() {
   const dbgMemAddr = document.getElementById("dbg-mem-addr") as HTMLInputElement;
   const dbgMmio = document.getElementById("dbg-mmio") as HTMLElement;
   const btnPause = document.getElementById("dbg-pause") as HTMLButtonElement;
-  const btnBacklight = document.getElementById("btn-backlight") as HTMLButtonElement;
   const usbModal = document.getElementById("usb-modal") as HTMLDialogElement;
 
   const lcd = new LcdRenderer(canvas);
   let paused = false;
   let debugVisible = false;
-  let manualBacklight = false;
-  let lastHwBacklight = false;
   let lastEffectiveBacklight = false;
   let currentRomName = "rom.bin";
 
@@ -187,13 +215,66 @@ async function main() {
     if (file) void loadRomFile(file);
   });
 
-  // Topbar actions
+  // Topbar actions: Load ROM dropdown (Upload file / Test ROM) & Download ROM
+  const loadRomMenu = document.getElementById("load-rom-menu") as HTMLElement;
+  const btnLoadRom = document.getElementById("btn-load-rom") as HTMLButtonElement;
+  const loadRomDropdown = document.getElementById("load-rom-dropdown") as HTMLElement;
+
+  const setLoadRomMenuOpen = (open: boolean) => {
+    loadRomDropdown.classList.toggle("hidden", !open);
+    btnLoadRom.setAttribute("aria-expanded", String(open));
+  };
+
+  btnLoadRom.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setLoadRomMenuOpen(loadRomDropdown.classList.contains("hidden"));
+  });
+
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (!loadRomMenu.contains(e.target as Node)) {
+        setLoadRomMenuOpen(false);
+      }
+    },
+    { signal: ac.signal },
+  );
+
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape") setLoadRomMenuOpen(false);
+    },
+    { signal: ac.signal },
+  );
+
+  document.getElementById("btn-upload-rom")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    romInput.click();
+  });
+
   document.getElementById("btn-test-rom")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
     emu.load_test_rom();
+    syncRtcFromHost();
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
     refreshLcd(true);
     refreshDebugger();
+  });
+
+  document.getElementById("btn-download-rom")!.addEventListener("click", () => {
+    const bytes = emu.export_flash();
+    const filename = emu.is_using_test_rom() ? "test-rom.rom" : currentRomName;
+    const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
   // USB ROM Extractor modal
@@ -210,13 +291,11 @@ async function main() {
   const btnUsbReconnect = document.getElementById("usb-reconnect") as HTMLButtonElement;
   const btnUsbResume = document.getElementById("usb-resume") as HTMLButtonElement;
   const btnUsbCancel = document.getElementById("usb-cancel") as HTMLButtonElement;
-  const btnUsbDownload = document.getElementById("usb-download") as HTMLButtonElement;
   const btnUsbDone = document.getElementById("usb-done") as HTMLButtonElement;
   const btnUsbClose = document.getElementById("usb-close") as HTMLButtonElement;
 
   let usbAbort: AbortController | null = null;
   let usbPendingInfo: CalcDeviceInfo | undefined;
-  let lastDumpResult: DumpResult | null = null;
 
   function formatBytes(n: number): string {
     if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
@@ -248,7 +327,6 @@ async function main() {
     btnUsbResume.classList.toggle("hidden", mode !== "idle" && mode !== "error");
     btnUsbCancel.classList.toggle("hidden", mode !== "busy" && mode !== "reconnect");
     btnUsbReconnect.classList.toggle("hidden", mode !== "reconnect");
-    btnUsbDownload.classList.toggle("hidden", mode !== "done");
     btnUsbDone.classList.toggle("hidden", mode !== "done");
 
     if (mode === "idle") {
@@ -300,9 +378,8 @@ async function main() {
   }
 
   async function finishDumpStream(result: DumpResult) {
-    lastDumpResult = result;
     await loadRomBytes(result.filename, result.bytes);
-    usbSuccess.textContent = `Loaded ${result.filename} (${formatBytes(result.bytes.length)}, CRC32 ${hexUpper(result.crc32, 8)}) into the emulator and saved locally. You can also download a copy below.`;
+    usbSuccess.textContent = `Loaded ${result.filename} (${formatBytes(result.bytes.length)}, CRC32 ${hexUpper(result.crc32, 8)}) into the emulator and saved locally.`;
     setUsbUiState("done");
   }
 
@@ -330,14 +407,13 @@ async function main() {
   }
 
   document.getElementById("btn-usb-dump")!.addEventListener("click", () => {
-    lastDumpResult = null;
+    setLoadRomMenuOpen(false);
     usbPendingInfo = undefined;
     setUsbUiState("idle");
     usbModal.showModal();
   });
 
   btnUsbStart.addEventListener("click", async () => {
-    lastDumpResult = null;
     usbPendingInfo = undefined;
     let device;
     try {
@@ -440,21 +516,6 @@ async function main() {
     setUsbUiState("idle");
   });
 
-  btnUsbDownload.addEventListener("click", () => {
-    if (!lastDumpResult) return;
-    const blob = new Blob([lastDumpResult.bytes as BlobPart], {
-      type: "application/octet-stream",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = lastDumpResult.filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
-
   const closeUsbModal = () => {
     if (usbAbort) {
       usbAbort.abort();
@@ -472,11 +533,6 @@ async function main() {
     }
   });
 
-  btnBacklight.addEventListener("click", () => {
-    manualBacklight = !lastEffectiveBacklight;
-    syncBacklight(true);
-  });
-
   document.getElementById("btn-reset")!.addEventListener("click", () => {
     emu.reset();
     syncRtcFromHost();
@@ -489,6 +545,7 @@ async function main() {
     debugVisible = !debugVisible;
     dbgPanel.classList.toggle("hidden", !debugVisible);
     (e.currentTarget as HTMLButtonElement).classList.toggle("active", debugVisible);
+    fitCalculator();
     if (debugVisible) refreshDebugger();
   });
 
@@ -603,18 +660,11 @@ async function main() {
   }
 
   function syncBacklight(forceRender = false) {
-    const hwBacklight = emu.is_backlight_on();
-    // If the OS toggled hardware backlight (e.g. SHIFT + OPTN), follow hardware state
-    if (hwBacklight !== lastHwBacklight) {
-      lastHwBacklight = hwBacklight;
-      manualBacklight = false;
-    }
-    const effective = emu.is_lcd_on() && (hwBacklight || manualBacklight);
+    const effective = emu.is_lcd_on() && emu.is_backlight_on();
     if (effective !== lastEffectiveBacklight || forceRender) {
       lastEffectiveBacklight = effective;
       lcd.setBacklight(effective);
       lcdBezel.classList.toggle("backlit", effective);
-      btnBacklight.classList.toggle("active", effective);
       refreshLcd(true);
     }
   }
@@ -686,11 +736,18 @@ async function main() {
     rafId = requestAnimationFrame(frame);
   }
 
+  const workspace = document.querySelector<HTMLElement>(".workspace");
+  const resizeObserver = new ResizeObserver(() => fitCalculator());
+  if (workspace) resizeObserver.observe(workspace);
+  void document.fonts?.ready.then(() => fitCalculator());
+  fitCalculator();
+
   // Prevent duplicate animation loops and key listeners during Vite HMR
   const hot = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;
   hot?.dispose(() => {
     cancelAnimationFrame(rafId);
     clearInterval(persistIntervalId);
+    resizeObserver.disconnect();
     ac.abort();
   });
 
