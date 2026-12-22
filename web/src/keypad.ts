@@ -133,9 +133,25 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+const NAV_ARROW_ROTATION: Record<string, number> = {
+  up: 0,
+  right: 90,
+  down: 180,
+  left: 270,
+};
+
+function renderNavArrowSvg(id: string): string {
+  const deg = NAV_ARROW_ROTATION[id] ?? 0;
+  const transform = deg ? ` transform="rotate(${deg} 6 6)"` : "";
+  return `<svg class="dpad-arrow" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,2.5 10.5,9.5 1.5,9.5"${transform} fill="currentColor" /></svg>`;
+}
+
 function renderKeyButtonHtml(k: CalcKey, extraClass?: string): string {
   const cls = extraClass ? `key key-${k.variant} ${extraClass}` : `key key-${k.variant}`;
   const title = k.pcKeys ? `Shortcut: ${k.pcKeys.join(", ")}` : k.label;
+  if (k.variant === "nav") {
+    return `<button type="button" class="${cls}" data-key-id="${escapeHtml(k.id)}" aria-label="${escapeHtml(k.id)}" title="${escapeHtml(title)}">${renderNavArrowSvg(k.id)}</button>`;
+  }
   return `<button type="button" class="${cls}" data-key-id="${escapeHtml(k.id)}" title="${escapeHtml(title)}">${escapeHtml(k.label)}</button>`;
 }
 

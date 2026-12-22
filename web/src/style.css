@@ -393,21 +393,12 @@ body {
     inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
-.key-nav {
-  background: transparent;
-  font-size: 10px;
-}
-
-/* Circular brushed silver REPLAY rocker (~94px diameter) */
+/* Circular brushed silver REPLAY rocker (96px diameter) */
 .replay-dpad {
+  --dpad-btn: 28px;
   grid-column: 5 / span 2;
   grid-row: 1 / span 2;
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  grid-template-rows: repeat(3, 1fr);
-  align-items: center;
-  justify-items: center;
-  padding: 6px;
+  position: relative;
   border-radius: 50%;
   background: radial-gradient(circle at 38% 30%, #e4e7ec 0%, #c1c6cf 58%, #9fa5b0 100%);
   border: 2px solid #0e1224;
@@ -422,11 +413,16 @@ body {
 }
 
 .replay-center {
-  grid-column: 2;
-  grid-row: 2;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 7.5px;
   font-weight: 800;
   letter-spacing: 0.06em;
+  padding-left: 0.06em;
+  line-height: 1;
   color: #4b5263;
   text-shadow: 0 1px 0 rgba(255, 255, 255, 0.65);
   user-select: none;
@@ -434,18 +430,26 @@ body {
 }
 
 .replay-dpad .key-nav {
-  width: 26px;
-  height: 24px;
+  position: absolute;
+  width: var(--dpad-btn);
+  height: var(--dpad-btn);
+  margin: 0;
   padding: 0;
   border: none;
+  border-radius: 50%;
   background: transparent;
   box-shadow: none;
-  font-size: 11px;
   color: #5b6272;
-  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.65);
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.dpad-arrow {
+  display: block;
+  width: 12px;
+  height: 12px;
+  filter: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.65));
 }
 
 .replay-dpad .key-nav:hover {
@@ -456,28 +460,32 @@ body {
 .replay-dpad .key-nav.pressed {
   transform: scale(0.88);
   color: #151a30;
-  text-shadow: none;
+  filter: none;
+}
+
+.replay-dpad .key-nav:active .dpad-arrow,
+.replay-dpad .key-nav.pressed .dpad-arrow {
   filter: none;
 }
 
 .dpad-up {
-  grid-column: 2;
-  grid-row: 1;
+  top: 1px;
+  left: calc(50% - var(--dpad-btn) / 2);
 }
 
 .dpad-left {
-  grid-column: 1;
-  grid-row: 2;
+  left: 1px;
+  top: calc(50% - var(--dpad-btn) / 2);
 }
 
 .dpad-right {
-  grid-column: 3;
-  grid-row: 2;
+  right: 1px;
+  top: calc(50% - var(--dpad-btn) / 2);
 }
 
 .dpad-down {
-  grid-column: 2;
-  grid-row: 3;
+  bottom: 1px;
+  left: calc(50% - var(--dpad-btn) / 2);
 }
 
 /* Warm off-white sculpted numeric & operator keys (~38px tall) */
