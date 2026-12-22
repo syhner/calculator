@@ -5359,6 +5359,150 @@ fn build_probe_dsp_edge() -> (Vec<u8>, Vec<String>) {
     a.mov_l_store(0, 14);
     a.add_imm(14, 4);
     names.push("SAT_PADD_X0_DSR".to_string());
+    a.maybe_flush_lits();
+
+    // 4. Undocumented PSHA Sy[22:21]==0b10 (0x40..0x5F) DSR flag semantics (N/Z/V/C/DC across bit39 vs bit31 vs sign(sx))
+    a.mov_l_lit(0, 0x0000_1000); // DSP=1, S=0
+    a.or_reg(13, 0);
+    a.ldc_sr(0);
+    let psha_undoc: &[(&str, u32, u32, u32, u16)] = &[
+        // (label, x0, y0, init_dsr, alu_op2: 0x9107=A0, 0x910B=Y1)
+        // res40 = 0xFF_FFFF_8000 (sx>0, bit39=1, bit31=1) -> batch=39 case=0
+        ("PSHA4F_7FFF_Y1_CS5", 0x7FFF_FFFF, 0xF6CF_DA69, 0x0A, 0x910B),
+        // res40 = 0x00_8000_0000 (sx>0, bit39=0, bit31=1) -> bit39 vs bit31
+        ("PSHA41_4000_A0_CS0", 0x4000_0000, 0x0041_0000, 0x00, 0x9107),
+        ("PSHA41_4000_Y1_CS0", 0x4000_0000, 0x0041_0000, 0x00, 0x910B),
+        // res40 = 0x80_0000_0000 (sx>0, bit39=1, lo32=0) -> 40-bit vs 32-bit N & Z
+        ("PSHA50_0080_A0_CS1", 0x0080_0000, 0x0050_0000, 0x02, 0x9107),
+        ("PSHA50_0080_Y1_CS2", 0x0080_0000, 0x0050_0000, 0x04, 0x910B),
+        // res40 = 0x00_8000_0000 (sx<0, bit39=0, bit31=1) -> sx<0 vs bit39 vs bit31
+        ("PSHA48_8080_A0_CS0", 0x8080_0000, 0x0048_0000, 0x00, 0x9107),
+        // res40 = 0x00_0000_0000 (sx<0, shifted out completely) -> Z=1, N=?
+        ("PSHA49_8000_A0_CS0", 0x8000_0000, 0x0049_0000, 0x00, 0x9107),
+        // res40 = 0x01_0000_0000 (sx>0, bit39=0, bit31=0, lo32=0, carry out of bit31=1)
+        ("PSHA42_4000_A0_CS0", 0x4000_0000, 0x0042_0000, 0x00, 0x9107),
+        // sx<0, res40 = 0x80_0000_0000 (s=8 on 0x8000_0000) -> carry out of bit31=1, bit39=1
+        ("PSHA48_8000_A0_CS0", 0x8000_0000, 0x0048_0000, 0x00, 0x9107),
+        // sx<0, res40 = 0x00_8000_0000 > 0 (s=9 on 0x8040_0000) -> bit39=0, bit31=1, sx<0
+        ("PSHA49_8040_A0_CS0", 0x8040_0000, 0x0049_0000, 0x00, 0x9107),
+        // sx<0, sy7=0x5F (s=31), CS=0 -> verify carry=0 even at top of 0x40..0x5F
+        ("PSHA5F_8000_A0_CS0", 0x8000_0001, 0x005F_0000, 0x00, 0x9107),
+        // sx=1, sy7=0x41 (s=1), CS=0 -> verify carry=0
+        ("PSHA41_0001_A0_CS0", 0x0000_0001, 0x0041_0000, 0x00, 0x9107),
+    ];
+    for &(label, x0, y0, init_dsr, op2) in psha_undoc {
+        a.mov_l_lit(0, x0);
+        a.emit(0x408A);
+        a.mov_l_lit(0, y0);
+        a.emit(0x40AA);
+        a.mov_l_lit(0, init_dsr);
+        a.emit(0x406A);
+        a.emit(0xF800);
+        a.emit(op2);
+        a.emit(0x006A); // sts dsr, r0
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(label.to_string());
+        a.maybe_flush_lits();
+    }
+
+    // 4b. Isolate SR.S=1 vs SR.S=0 and A1 guard bits for undocumented PSHA (0x40..0x5F)
+    a.mov_reg(6, 2); // r2 = scratch_buf for movs.l @r2, a1/a1g
+    let psha_undoc_sat: &[(&str, bool, u32, u8, u32)] = &[
+        // (label, sat, a1_lo, a1g, y0)
+        ("PSHA55_A1_SAT1", true, 0xBA3B_AF39, 0x8B, 0x5555_5555),
+        ("PSHA55_A1_SAT0", false, 0xBA3B_AF39, 0x8B, 0x5555_5555),
+        ("PSHA49_8040_SAT1", true, 0x8040_0000, 0xFF, 0x0049_0000),
+        ("PSHA49_8040_SAT0", false, 0x8040_0000, 0xFF, 0x0049_0000),
+        ("PSHA4F_7FFF_SAT1", true, 0x7FFF_FFFF, 0x00, 0xF6CF_DA69),
+        ("PSHA49_8000_SAT1", true, 0x8000_0000, 0xFF, 0x0049_0000),
+        ("PSHA41_4000_SAT1", true, 0x4000_0000, 0x00, 0x0041_0000),
+        ("PSHA49_008040_SAT0", false, 0x8040_0000, 0x00, 0x0049_0000),
+        ("PSHA49_008040_SAT1", true, 0x8040_0000, 0x00, 0x0049_0000),
+        // Sweep sy8 bit 7 (0x5B vs 0xDB, 0x4F vs 0xCF, 0x55 vs 0xD5) + A0=5A:12F5B577 (seed=1337 batch=7 case=1)
+        ("PSHA_10DB_SAT1", true, 0x12F5_B577, 0x5A, 0x10DB_EDEE),
+        ("PSHA_005B_SAT1", true, 0x12F5_B577, 0x5A, 0x005B_0000),
+        ("PSHA_00DB_SAT1", true, 0x12F5_B577, 0x5A, 0x00DB_0000),
+        ("PSHA_0055_SAT1", true, 0x12F5_B577, 0x5A, 0x0055_0000),
+        ("PSHA_00D5_SAT1", true, 0x12F5_B577, 0x5A, 0x00D5_0000),
+        ("PSHA_004F_SAT1", true, 0x7FFF_FFFF, 0x00, 0x004F_0000),
+        ("PSHA_00CF_SAT1", true, 0x7FFF_FFFF, 0x00, 0x00CF_0000),
+        ("PSHA_005F_SAT1", true, 0x12F5_B577, 0x5A, 0x005F_0000),
+        ("PSHA_00DF_SAT1", true, 0x12F5_B577, 0x5A, 0x00DF_0000),
+        ("PSHA_10DB_SAT0", false, 0x12F5_B577, 0x5A, 0x10DB_EDEE),
+        // Sweep sy7 = 0x56..=0x5B with sat=1 and sat=0 to find exact hardware boundary!
+        ("PSHA_56_S1", true, 0x12F5_B577, 0x5A, 0x0056_0000),
+        ("PSHA_57_S1", true, 0x12F5_B577, 0x5A, 0x0057_0000),
+        ("PSHA_58_S1", true, 0x12F5_B577, 0x5A, 0x0058_0000),
+        ("PSHA_59_S1", true, 0x12F5_B577, 0x5A, 0x0059_0000),
+        ("PSHA_5A_S1", true, 0x12F5_B577, 0x5A, 0x005A_0000),
+        ("PSHA_56_S0", false, 0x12F5_B577, 0x5A, 0x0056_0000),
+        ("PSHA_57_S0", false, 0x12F5_B577, 0x5A, 0x0057_0000),
+        ("PSHA_58_S0", false, 0x12F5_B577, 0x5A, 0x0058_0000),
+        ("PSHA_59_S0", false, 0x12F5_B577, 0x5A, 0x0059_0000),
+        ("PSHA_5A_S0", false, 0x12F5_B577, 0x5A, 0x005A_0000),
+        // Also check negative sx with sy7 = 0x58, 0x5B, 0x5F and sat=0/1, and CS=0 carry!
+        ("PSHA_58_NEG_S1", true, 0xBA3B_AF39, 0x8B, 0x0058_0000),
+        ("PSHA_5B_NEG_S1", true, 0xBA3B_AF39, 0x8B, 0x005B_0000),
+        ("PSHA_5B_POS1_S1", true, 0x0000_0001, 0x00, 0x005B_0000),
+        ("PSHA_5B_POS1_S0", false, 0x0000_0001, 0x00, 0x005B_0000),
+        // Why did PSHA5F_8000_A0_CS0 (X0=0x8000_0001, sy7=0x5F, dz=A0) have DSR_V=0?
+        // Test A1=FF:8000_0001, A1=00:0000_0010, A1=00:0000_0020, A1=00:4000_0000 with sy7=0x59 and 0x5F!
+        ("PSHA_5F_8001_S0", false, 0x8000_0001, 0xFF, 0x005F_0000),
+        ("PSHA_5F_8001_S1", true, 0x8000_0001, 0xFF, 0x005F_0000),
+        ("PSHA_5F_0010_S0", false, 0x0000_0010, 0x00, 0x005F_0000),
+        ("PSHA_5F_0010_S1", true, 0x0000_0010, 0x00, 0x005F_0000),
+        ("PSHA_59_0040_S0", false, 0x0000_0040, 0x00, 0x0059_0000),
+        ("PSHA_59_0040_S1", true, 0x0000_0040, 0x00, 0x0059_0000),
+        ("PSHA_59_0080_S0", false, 0x0000_0080, 0x00, 0x0059_0000),
+        ("PSHA_59_0080_S1", true, 0x0000_0080, 0x00, 0x0059_0000),
+        ("PSHA_59_4000_S0", false, 0x4000_0000, 0x00, 0x0059_0000),
+        ("PSHA_59_4000_S1", true, 0x4000_0000, 0x00, 0x0059_0000),
+        ("PSHA_58_4000_S0", false, 0x4000_0000, 0x00, 0x0058_0000),
+        ("PSHA_58_4000_S1", true, 0x4000_0000, 0x00, 0x0058_0000),
+        // Falsifiable prediction test: A1 = 0x02_0000_0000 -> r = 32 - (sy7 & 0x1F)
+        // 0x5F (r=1 -> 0x01_0000_0000 > i32::MAX): SAT & V=1
+        // 0x5E (r=2 -> 0x00_8000_0000 > i32::MAX): SAT & V=1
+        // 0x5D (r=3 -> 0x00_4000_0000 <= i32::MAX): NO SAT & V=0
+        ("PSHA_5F_G02_S1", true, 0x0000_0001, 0x02, 0x005F_0000),
+        ("PSHA_5F_G02_S0", false, 0x0000_0001, 0x02, 0x005F_0000),
+        ("PSHA_5E_G02_S1", true, 0x0000_0001, 0x02, 0x005E_0000),
+        ("PSHA_5E_G02_S0", false, 0x0000_0001, 0x02, 0x005E_0000),
+        ("PSHA_5D_G02_S1", true, 0x0000_0001, 0x02, 0x005D_0000),
+        ("PSHA_5D_G02_S0", false, 0x0000_0001, 0x02, 0x005D_0000),
+        // Boundary s=0 (sy7=0x40) with A1=0x5A_12F5_B577: r=32 (NO SAT/V) vs r=0 (SAT/V)?
+        ("PSHA_40_G5A_S1", true, 0x12F5_B577, 0x5A, 0x0040_0000),
+        ("PSHA_40_G5A_S0", false, 0x12F5_B577, 0x5A, 0x0040_0000),
+    ];
+    for &(label, sat_flag, a1_lo, a1g, y0) in psha_undoc_sat {
+        a.mov_l_lit(0, !0x0000_0002u32);
+        a.mov_reg(13, 1);
+        a.and_reg(0, 1);
+        a.mov_l_lit(0, if sat_flag { 0x0000_1002 } else { 0x0000_1000 });
+        a.or_reg(1, 0);
+        a.ldc_sr(0);
+        a.mov_l_lit(0, a1_lo);
+        a.mov_l_store(0, 2);
+        a.emit(0xF656); // movs.l @r2, a1
+        a.mov_l_lit(0, a1g as u32);
+        a.mov_l_store(0, 2);
+        a.emit(0xF6D6); // movs.l @r2, a1g
+        a.mov_l_lit(0, y0);
+        a.emit(0x40AA); // y0
+        a.mov_l_lit(0, 0x0A); // CS=5
+        a.emit(0x406A);
+        a.emit(0xF800);
+        a.emit(0x91CB); // PSHA A1, Y0, Y1 (xx=3, yy=0, dz=B)
+        a.emit(0x00BA); // sts y1, r0
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(format!("{label}_RES"));
+        a.emit(0x006A); // sts dsr, r0
+        a.mov_l_store(0, 14);
+        a.add_imm(14, 4);
+        names.push(label.to_string());
+        a.maybe_flush_lits();
+    }
 
     a.ldc_sr(13);
     a.mov_l_load_postinc(15, 14);

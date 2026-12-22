@@ -640,63 +640,80 @@ impl Dsp {
                 0x4 => {
                     let sy7 = ((sy >> 16) & 0x7F) as u32;
                     let is_rshift = (sy7 & 0x60) == 0x60; // -32..-1
-                    // Undocumented range Sy[22:21]==0b10 (0x40..0x5F): left-shifts by Sy[20:16]
-                    // while suppressing BOTH overflow (DSR.V) and saturation (SR.S).
-                    let ovf_sat_en = (sy7 & 0x60) != 0x40;
-                    let sat_en = sat && ovf_sat_en;
-                    let (math_res, res40, ovf, carry) = if !is_rshift {
-                        // Verified on SH7305 silicon: PSHA left shift count clamps at 32
-                        let s = (sy7 & 0x3F).min(32);
-                        let c = if ovf_sat_en && s > 0 {
-                            (((sx as u32) >> (32 - s)) & 1) != 0
+                    // Undocumented range Sy[22:21]==0b10 (0x40..0x5F), verified on SH7305 silicon:
+                    // the barrel shifter left-shifts by s = sy7 & 0x1F, while the overflow/saturation
+                    // unit only inspects Sy[22]==1 and checks right-shift overflow on `sx >> (32 - s)`.
+                    if (sy7 & 0x60) == 0x40 {
+                        let s = sy7 & 0x1F;
+                        let r = 32 - s;
+                        let res40 = Self::sext40(sx.wrapping_shl(s));
+                        let ovf = !(i32::MIN as i64..=i32::MAX as i64).contains(&(sx >> r));
+                        let out = if sat && ovf {
+                            if sx < 0 {
+                                i32::MIN as i64
+                            } else {
+                                i32::MAX as i64
+                            }
                         } else {
-                            false
+                            res40
                         };
-                        let wide = (sx as i128) << s;
-                        let r40 = Self::sext40(sx.wrapping_shl(s));
-                        let ovf = ovf_sat_en
-                            && (wide < (i32::MIN as i128) || wide > (i32::MAX as i128));
-                        (wide, r40, ovf, c)
-                    } else {
-                        let r = 64 - (sy7 & 0x3F);
-                        let c = ((sx >> (r - 1)) & 1) != 0;
-                        let r40 = sx >> r;
-                        (r40 as i128, r40, false, c)
-                    };
-                    if sat_en {
-                        let clamped = math_res.clamp(i32::MIN as i128, i32::MAX as i128) as i64;
-                        self.write_reg40(dz, clamped, false);
+                        self.write_reg40(dz, out, false);
                         if upd_dsr {
-                            self.update_dsr(clamped, carry, false, false, false, true);
+                            let z = out == 0;
+                            let n = if sat { sx < 0 } else { out < 0 };
+                            let v = !sat && ovf;
+                            let cs = (self.dsr >> 1) & 0x07;
+                            let dc = match cs {
+                                1 => n,
+                                2 => z,
+                                3 => v,
+                                _ => false,
+                            };
+                            let mut flags = 0u32;
+                            if z {
+                                flags |= DSR_Z;
+                            }
+                            if n {
+                                flags |= DSR_N;
+                            }
+                            if v {
+                                flags |= DSR_V;
+                            }
+                            if dc {
+                                flags |= DSR_DC;
+                            }
+                            self.dsr = (self.dsr & !0xF1) | flags;
                         }
                     } else {
-                        self.write_reg40(dz, res40, false);
-                        if upd_dsr {
-                            if ovf_sat_en {
-                                self.update_dsr(res40, carry, ovf, false, false, false);
+                        let (math_res, res40, ovf, carry) = if !is_rshift {
+                            // Verified on SH7305 silicon: PSHA left shift count clamps at 32
+                            let s = (sy7 & 0x3F).min(32);
+                            let c = if s > 0 {
+                                (((sx as u32) >> (32 - s)) & 1) != 0
                             } else {
-                                // Hardware treats bit 6 (Sy[22]==1) as a right-shift in the flag/sat unit:
-                                // DSR.V = 0, DSR.N = sign(sx), DSR.Z = (res40 == 0).
-                                let z = res40 == 0;
-                                let n = sx < 0;
-                                let cs = (self.dsr >> 1) & 0x07;
-                                let dc = match cs {
-                                    0 => carry,
-                                    1 => n,
-                                    2 => z,
-                                    _ => false,
-                                };
-                                let mut flags = 0u32;
-                                if z {
-                                    flags |= DSR_Z;
-                                }
-                                if n {
-                                    flags |= DSR_N;
-                                }
-                                if dc {
-                                    flags |= DSR_DC;
-                                }
-                                self.dsr = (self.dsr & !0xF1) | flags;
+                                false
+                            };
+                            let wide = (sx as i128) << s;
+                            let r40 = Self::sext40(sx.wrapping_shl(s));
+                            let ovf = wide < (i32::MIN as i128) || wide > (i32::MAX as i128);
+                            (wide, r40, ovf, c)
+                        } else {
+                            let r = 64 - (sy7 & 0x3F);
+                            let c = ((sx >> (r - 1)) & 1) != 0;
+                            let r40 = sx >> r;
+                            (r40 as i128, r40, false, c)
+                        };
+                        if sat {
+                            let clamped =
+                                math_res.clamp(i32::MIN as i128, i32::MAX as i128) as i64;
+                            self.write_reg40(dz, clamped, false);
+                            if upd_dsr {
+                                self.update_dsr(clamped, carry, false, false, false, true);
+                            }
+                        } else {
+                            self.write_reg40(dz, res40, false);
+                            if upd_dsr {
+                                self.update_dsr(res40, carry, ovf, false, false, false);
                             }
                         }
                     }
@@ -1032,6 +1049,48 @@ mod tests {
         assert_eq!(dsp.a0_lo(), 0x0000_0000);
         assert_eq!(dsp.a0g(), 0x04); // NOT saturated to 0x7FFF_FFFF!
         assert_eq!(dsp.dsr & DSR_V, 0); // V suppressed
+
+        // Undocumented PSHA Sy[22:21]==0b10 DSR.N depends on SR.S:
+        // SR.S=0 -> res40 < 0; SR.S=1 -> sx < 0 (even when res40 wraps sign or shifts to 0).
+        dsp.x0 = 0x7FFF_FFFF; // sx > 0
+        dsp.y0 = 0xF6CF_DA69; // sy7 = 0x4F (s=15) -> res40 = 0xFF_FFFF_8000 (< 0)
+        dsp.dsr = 0x0A;
+        dsp.exec_alu(0x910B, 0); // SR.S=0 -> N=1 from res40 < 0
+        assert_eq!(dsp.dsr, 0x2A);
+        dsp.dsr = 0x0A;
+        dsp.exec_alu(0x910B, SR_S); // SR.S=1 -> N=0 from sx < 0
+        assert_eq!(dsp.dsr, 0x0A);
+
+        dsp.x0 = 0x8000_0000; // sx < 0
+        dsp.y0 = 0x0049_0000; // sy7 = 0x49 (s=9) -> res40 = 0
+        dsp.dsr = 0;
+        dsp.exec_alu(0x9107, 0); // SR.S=0 -> Z=1, N=0
+        assert_eq!(dsp.dsr & 0xF1, DSR_Z);
+        dsp.dsr = 0;
+        dsp.exec_alu(0x9107, SR_S); // SR.S=1 -> Z=1 AND N=1
+        assert_eq!(dsp.dsr & 0xF1, DSR_Z | DSR_N);
+
+        // Undocumented PSHA Sy[22:21]==0b10 overflow/saturation unit checks `sx >> (32 - s)`:
+        // A1 = 0x02_0000_0001 overflows i32 after >> 2 (sy7=0x5E) but fits after >> 3 (sy7=0x5D).
+        dsp.set_a1(0x0000_0001);
+        dsp.set_a1g(0x02);
+        dsp.y0 = 0x005E_0000; // s=30, r=2 -> (sx >> 2) = 0x00_8000_0000 > i32::MAX
+        dsp.dsr = 0;
+        dsp.exec_alu(0x91CB, SR_S); // PSHA A1, Y0, Y1 with SR.S=1 -> saturates!
+        assert_eq!(dsp.y1, 0x7FFF_FFFF);
+        assert_eq!(dsp.dsr & DSR_V, 0);
+        dsp.dsr = 0;
+        dsp.exec_alu(0x91CB, 0); // SR.S=0 -> left-shifted output + DSR.V=1
+        assert_eq!(dsp.y1, 0x4000_0000);
+        assert_eq!(dsp.dsr & DSR_V, DSR_V);
+
+        dsp.y0 = 0x005D_0000; // s=29, r=3 -> (sx >> 3) = 0x00_4000_0000 <= i32::MAX
+        dsp.dsr = 0;
+        dsp.exec_alu(0x91CB, SR_S); // no overflow -> no saturation
+        assert_eq!(dsp.y1, 0x2000_0000);
+        dsp.dsr = 0;
+        dsp.exec_alu(0x91CB, 0);
+        assert_eq!(dsp.dsr & DSR_V, 0);
 
         // Logic ops (POR) zero-extend into guard bits even when bit 31 is set
         dsp.a0 = -1;
