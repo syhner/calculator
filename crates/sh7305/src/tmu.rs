@@ -81,9 +81,9 @@ impl Tmu {
             if (self.tstr & (1 << i)) != 0
                 && let Some(div) = ch.divider()
             {
-                ch.prescale_acc += pphi_cycles;
-                let ticks = ch.prescale_acc / div;
-                ch.prescale_acc %= div;
+                let acc = (ch.prescale_acc as u64) + (pphi_cycles as u64);
+                let ticks = (acc / (div as u64)) as u32;
+                ch.prescale_acc = (acc % (div as u64)) as u32;
 
                 if ticks > 0 {
                     if ticks > ch.tcnt {

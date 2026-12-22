@@ -8,9 +8,131 @@
 use std::collections::BTreeMap;
 
 use crate::Machine;
+use crate::bus::TlbEntry;
+use crate::cpg::MAX_CPU_HZ;
+use crate::cpu::{SR_RF_MASK, SR_VALID_MASK};
+use crate::dsp::Dsp;
+use crate::intc::{IMR_VALID_MASK, INTMSK00_VALID_MASK};
+use crate::lcd::{LCD_HEIGHT, LCD_RAM_COLS};
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
 const VERSION: u32 = 5;
+const MAX_WDT_ACC: u64 = MAX_CPU_HZ * 8192;
+
+fn validate_header(r: &mut Reader<'_>) -> Result<(), &'static str> {
+    if r.take(8)? != MAGIC {
+        return Err("invalid savestate magic");
+    }
+    if r.u32()? != VERSION {
+        return Err("unsupported savestate version");
+    }
+    Ok(())
+}
+
+fn validate_cpu_dsp(sr: u32, a0: i64, a1: i64) -> Result<(), &'static str> {
+    if (sr & !(SR_VALID_MASK | SR_RF_MASK)) != 0 {
+        return Err("invalid cpu sr");
+    }
+    if a0 != Dsp::sext40(a0) || a1 != Dsp::sext40(a1) {
+        return Err("invalid dsp accumulator");
+    }
+    Ok(())
+}
+
+fn validate_tlb_entry(e: &TlbEntry) -> Result<(), &'static str> {
+    if e.size > 3 || e.pr > 3 || (e.vpn & 0x3FF) != 0 || (e.ppn & !0x1FFF_FC00) != 0 {
+        return Err("invalid tlb entry");
+    }
+    Ok(())
+}
+
+fn validate_lcd(
+    reg_sel: u8,
+    row: u8,
+    col: u8,
+    start_line: u8,
+    contrast: u8,
+) -> Result<(), &'static str> {
+    if reg_sel >= 16
+        || (row as usize) >= LCD_HEIGHT
+        || (col as usize) >= LCD_RAM_COLS
+        || (start_line as usize) >= LCD_HEIGHT
+        || contrast >= 64
+    {
+        return Err("invalid lcd state");
+    }
+    Ok(())
+}
+
+fn validate_intc_masks(imr: &[u8; 13], intmsk00: u8) -> Result<(), &'static str> {
+    for i in 0..13 {
+        if (imr[i] & !IMR_VALID_MASK[i]) != 0 {
+            return Err("invalid intc imr");
+        }
+    }
+    if (intmsk00 & !INTMSK00_VALID_MASK) != 0 {
+        return Err("invalid intc intmsk00");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_rtc(
+    r64cnt: u8,
+    sec: u8,
+    min: u8,
+    hour: u8,
+    weekday: u8,
+    day: u8,
+    month: u8,
+    year: u16,
+    cycle_acc: u64,
+) -> Result<(), &'static str> {
+    if r64cnt > 127
+        || sec >= 60
+        || min >= 60
+        || hour >= 24
+        || weekday >= 7
+        || !(1..=31).contains(&day)
+        || !(1..=12).contains(&month)
+        || !(1900..=9999).contains(&year)
+        || cycle_acc >= MAX_CPU_HZ
+    {
+        return Err("invalid rtc state");
+    }
+    Ok(())
+}
+
+fn validate_timer_accs(
+    pphi_acc: u64,
+    etmu_acc: u64,
+    wdt_acc: u64,
+    tmu_tstr: u8,
+    tmu_accs: [u32; 3],
+    etmu_tstrs: [u8; 6],
+    cmt_accs: [u32; 6],
+) -> Result<(), &'static str> {
+    if pphi_acc >= MAX_CPU_HZ || etmu_acc >= MAX_CPU_HZ || wdt_acc >= MAX_WDT_ACC {
+        return Err("invalid cycle accumulator");
+    }
+    if tmu_tstr > 0x07 || tmu_accs.iter().any(|&a| a >= 1024) {
+        return Err("invalid tmu state");
+    }
+    if etmu_tstrs.iter().any(|&t| t > 1) {
+        return Err("invalid etmu state");
+    }
+    if cmt_accs.iter().any(|&a| a >= 128) {
+        return Err("invalid cmt state");
+    }
+    Ok(())
+}
+
+fn validate_bcd_carry(carry: i32) -> Result<(), &'static str> {
+    if carry != 0 && carry != 1 {
+        return Err("invalid bcd carry");
+    }
+    Ok(())
+}
 
 struct Writer(Vec<u8>);
 
@@ -378,12 +500,7 @@ impl Machine {
     /// On error, the existing machine state is left untouched.
     pub fn import_state(&mut self, data: &[u8]) -> Result<(), &'static str> {
         let mut r = Reader::new(data);
-        if r.take(8)? != MAGIC {
-            return Err("invalid savestate magic");
-        }
-        if r.u32()? != VERSION {
-            return Err("unsupported savestate version");
-        }
+        validate_header(&mut r)?;
 
         let mut next = self.clone();
         next.pphi_acc = r.u64()?;
@@ -412,6 +529,7 @@ impl Machine {
         next.cpu.macl = r.u32()?;
         next.cpu.dsp.a0 = r.u64()? as i64;
         next.cpu.dsp.a1 = r.u64()? as i64;
+        validate_cpu_dsp(next.cpu.sr, next.cpu.dsp.a0, next.cpu.dsp.a1)?;
         next.cpu.dsp.x0 = r.u32()?;
         next.cpu.dsp.x1 = r.u32()?;
         next.cpu.dsp.y0 = r.u32()?;
@@ -473,6 +591,7 @@ impl Machine {
             e.pr = r.u8()?;
             e.c = r.bool()?;
             e.wt = r.bool()?;
+            validate_tlb_entry(e)?;
         }
         for e in &mut next.bus.itlb {
             e.vpn = r.u32()?;
@@ -485,6 +604,7 @@ impl Machine {
             e.pr = r.u8()?;
             e.c = r.bool()?;
             e.wt = r.bool()?;
+            validate_tlb_entry(e)?;
         }
 
         // GPIO/PFC
@@ -547,6 +667,13 @@ impl Machine {
         next.bus.lcd.regs.copy_from_slice(r.take(16)?);
         let _ = r.u8()?; // reserved
         next.bus.lcd.contrast = r.u8()?;
+        validate_lcd(
+            next.bus.lcd.reg_sel,
+            next.bus.lcd.row,
+            next.bus.lcd.col,
+            next.bus.lcd.start_line,
+            next.bus.lcd.contrast,
+        )?;
         next.bus.lcd.dirty = true;
 
         // KEYSC (release any previously pressed keys so nothing sticks)
@@ -601,6 +728,7 @@ impl Machine {
         next.bus.intc.imr.copy_from_slice(r.take(13)?);
         next.bus.intc.intreq00 = r.u8()?;
         next.bus.intc.intmsk00 = r.u8()?;
+        validate_intc_masks(&next.bus.intc.imr, next.bus.intc.intmsk00)?;
         let ctrl_len = r.u32()? as usize;
         if ctrl_len > 1024 {
             return Err("invalid intc ctrl length");
@@ -643,6 +771,17 @@ impl Machine {
         next.bus.rtc.rcr1 = r.u8()?;
         next.bus.rtc.rcr2 = r.u8()?;
         next.bus.rtc.cycle_acc = r.u64()?;
+        validate_rtc(
+            next.bus.rtc.r64cnt,
+            next.bus.rtc.sec,
+            next.bus.rtc.min,
+            next.bus.rtc.hour,
+            next.bus.rtc.weekday,
+            next.bus.rtc.day,
+            next.bus.rtc.month,
+            next.bus.rtc.year,
+            next.bus.rtc.cycle_acc,
+        )?;
 
         // BCD
         next.bus.bcd.fascr = r.u16()?;
@@ -650,6 +789,7 @@ impl Machine {
         next.bus.bcd.fassrb = r.u32()?;
         next.bus.bcd.fasdr = r.u32()?;
         next.bus.bcd.carry = r.i32()?;
+        validate_bcd_carry(next.bus.bcd.carry)?;
 
         // CPG & WDT
         next.bus.cpg.frqcr = r.u32()?;
@@ -672,6 +812,33 @@ impl Machine {
         next.bus.wdt_cnt = r.u8()?;
         next.bus.wdt_csr = r.u8()?;
         next.bus.wdt_acc = r.u64()?;
+        validate_timer_accs(
+            next.pphi_acc,
+            next.bus.etmu.cycle_acc,
+            next.bus.wdt_acc,
+            next.bus.tmu.tstr,
+            [
+                next.bus.tmu.channels[0].prescale_acc,
+                next.bus.tmu.channels[1].prescale_acc,
+                next.bus.tmu.channels[2].prescale_acc,
+            ],
+            [
+                next.bus.etmu.channels[0].tstr,
+                next.bus.etmu.channels[1].tstr,
+                next.bus.etmu.channels[2].tstr,
+                next.bus.etmu.channels[3].tstr,
+                next.bus.etmu.channels[4].tstr,
+                next.bus.etmu.channels[5].tstr,
+            ],
+            [
+                next.bus.cmt.channels[0].prescale_acc,
+                next.bus.cmt.channels[1].prescale_acc,
+                next.bus.cmt.channels[2].prescale_acc,
+                next.bus.cmt.channels[3].prescale_acc,
+                next.bus.cmt.channels[4].prescale_acc,
+                next.bus.cmt.channels[5].prescale_acc,
+            ],
+        )?;
 
         // SCIF0
         next.bus.scif.scsmr = r.u16()?;
@@ -713,6 +880,9 @@ impl Machine {
             *reg = r.u16()?;
         }
         next.bus.dmac_te_read = r.u8()?;
+        if r.pos != data.len() {
+            return Err("trailing savestate bytes");
+        }
 
         // Invalidate caches so restored RAM is coherent
         next.bus.ocache.invalidate_all();
@@ -790,5 +960,351 @@ mod tests {
         assert_eq!(m2.bus.pmu_mode, 0x05);
         assert_eq!(m2.bus.sdhi_regs[0x10], 0x031D);
         assert_eq!(m2.bus.dmac_te_read, 0x15);
+    }
+
+    #[test]
+    fn import_state_rejects_corrupted_fields_and_leaves_machine_untouched() {
+        let mut src = Machine::new();
+        src.load_test_rom();
+        let valid_blob = src.export_state();
+
+        let mut dst = Machine::new();
+        dst.load_test_rom();
+        dst.cpu.pc = 0x1234_5678;
+
+        // 1. Trailing garbage byte is rejected
+        let mut trailing = valid_blob.clone();
+        trailing.push(0x00);
+        assert_eq!(dst.import_state(&trailing), Err("trailing savestate bytes"));
+        assert_eq!(dst.cpu.pc, 0x1234_5678);
+
+        // 2. Non-canonical 40-bit DSP accumulator (i64::MIN) is rejected
+        // Offset: 8 (magic) + 4 (ver) + 8 (pphi_acc) + 16*4 (r) + 8*4 (r_bank) + 15*4 (sys regs) = 176
+        let mut bad_dsp = valid_blob.clone();
+        bad_dsp[176..184].copy_from_slice(&(i64::MIN as u64).to_le_bytes());
+        assert_eq!(dst.import_state(&bad_dsp), Err("invalid dsp accumulator"));
+        assert_eq!(dst.cpu.pc, 0x1234_5678);
+
+        // 3. Out-of-bounds pphi_acc is rejected
+        let mut bad_acc = valid_blob.clone();
+        bad_acc[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(dst.import_state(&bad_acc), Err("invalid cycle accumulator"));
+        assert_eq!(dst.cpu.pc, 0x1234_5678);
+
+        // 4. Truncated blob is rejected
+        assert!(
+            dst.import_state(&valid_blob[..valid_blob.len() - 1])
+                .is_err()
+        );
+        assert_eq!(dst.cpu.pc, 0x1234_5678);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::cmt::Cmt;
+    use crate::cpg::{CRYSTAL_HZ, MAX_PPHI_HZ};
+    use crate::etmu::Etmu;
+    use crate::lcd::{LCD_VISIBLE_COLS, Lcd};
+    use crate::rtc::Rtc;
+    use crate::tmu::Tmu;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_reader_arbitrary_bytes_no_panic_or_overflow() {
+        let buf: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut r = Reader::new(&buf[..len]);
+
+        // Arbitrary sequence of reads (including huge `take(n)` near usize::MAX) never panics.
+        for _ in 0..4 {
+            let kind: u8 = kani::any();
+            kani::assume(kind < 7);
+            match kind {
+                0 => {
+                    let _ = r.u8();
+                }
+                1 => {
+                    let _ = r.bool();
+                }
+                2 => {
+                    let _ = r.u16();
+                }
+                3 => {
+                    let _ = r.u32();
+                }
+                4 => {
+                    let _ = r.i32();
+                }
+                5 => {
+                    let _ = r.u64();
+                }
+                _ => {
+                    let n: usize = kani::any();
+                    let prev_pos = r.pos;
+                    match r.take(n) {
+                        Ok(slice) => {
+                            assert_eq!(slice.len(), n);
+                            assert_eq!(r.pos, prev_pos + n);
+                        }
+                        Err(_) => {
+                            assert_eq!(r.pos, prev_pos);
+                        }
+                    }
+                }
+            }
+            assert!(r.pos <= len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_header_rejects_bad_magic_or_version() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut r = Reader::new(&buf[..len]);
+        if validate_header(&mut r).is_ok() {
+            assert!(len >= 12);
+            assert_eq!(&buf[0..8], MAGIC);
+            assert_eq!(
+                u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+                VERSION
+            );
+            assert_eq!(r.pos, 12);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_validated_lcd_never_panics_and_preserves_bounds() {
+        let reg_sel: u8 = kani::any();
+        let row: u8 = kani::any();
+        let col: u8 = kani::any();
+        let counter_mode: u8 = kani::any();
+        let display_on: bool = kani::any();
+        let start_line: u8 = kani::any();
+        let contrast: u8 = kani::any();
+
+        if validate_lcd(reg_sel, row, col, start_line, contrast).is_err() {
+            return;
+        }
+
+        let mut lcd = Lcd::new();
+        lcd.reg_sel = reg_sel;
+        lcd.row = row;
+        lcd.col = col;
+        lcd.counter_mode = counter_mode;
+        lcd.display_on = display_on;
+        lcd.start_line = start_line;
+        lcd.contrast = contrast;
+
+        // Every LCD operation on a validated imported state is panic-free and preserves bounds.
+        let op: u8 = kani::any();
+        kani::assume(op < 5);
+        match op {
+            0 => lcd.write_select(kani::any()),
+            1 => lcd.write_data(kani::any()),
+            2 => {
+                let _ = lcd.read_data();
+            }
+            3 => {
+                let x: usize = kani::any();
+                let y: usize = kani::any();
+                let _ = lcd.pixel(x, y);
+            }
+            _ => {
+                let _ = lcd.read_status();
+            }
+        }
+
+        assert!(lcd.reg_sel < 16);
+        assert!((lcd.row as usize) < LCD_HEIGHT);
+        assert!((lcd.col as usize) < LCD_RAM_COLS);
+        assert!((lcd.start_line as usize) < LCD_HEIGHT);
+        assert!(lcd.contrast < 64);
+        let _ = LCD_VISIBLE_COLS;
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn verify_validated_rtc_never_overflows() {
+        let r64cnt: u8 = kani::any();
+        let sub256: u8 = kani::any();
+        let sec: u8 = kani::any();
+        let min: u8 = kani::any();
+        let hour: u8 = kani::any();
+        let weekday: u8 = kani::any();
+        let day: u8 = kani::any();
+        let month: u8 = kani::any();
+        let year: u16 = kani::any();
+        let cycle_acc: u64 = kani::any();
+
+        if validate_rtc(r64cnt, sec, min, hour, weekday, day, month, year, cycle_acc).is_err() {
+            return;
+        }
+
+        let mut rtc = Rtc::new();
+        rtc.r64cnt = r64cnt;
+        rtc.sub256 = sub256;
+        rtc.sec = sec;
+        rtc.min = min;
+        rtc.hour = hour;
+        rtc.weekday = weekday;
+        rtc.day = day;
+        rtc.month = month;
+        rtc.year = year;
+        rtc.cycle_acc = cycle_acc;
+        rtc.rcr1 = kani::any();
+        rtc.rcr2 = kani::any();
+
+        // Tick with bounded cycles (<= 4096, matching Machine::step_cycles) at a valid CPU frequency
+        // where at most 2 sub-second ticks occur in one step (avoids unbounded loop unwinding).
+        let cycles: u32 = kani::any();
+        let cpu_hz: u32 = kani::any();
+        kani::assume(cycles <= 4096);
+        kani::assume((CRYSTAL_HZ as u32..=MAX_CPU_HZ as u32).contains(&cpu_hz));
+        kani::assume(rtc.cycle_acc + (cycles as u64) * 256 < (cpu_hz as u64) * 2);
+
+        let _ = rtc.tick(cycles, cpu_hz);
+        let _ = rtc.read8(kani::any());
+        let _ = rtc.read16(0x0E);
+
+        assert!(rtc.r64cnt <= 127);
+        assert!(rtc.sec < 60);
+        assert!(rtc.min < 60);
+        assert!(rtc.hour < 24);
+        assert!(rtc.weekday < 7);
+        assert!((1..=31).contains(&rtc.day));
+        assert!((1..=12).contains(&rtc.month));
+        assert!((1900..=9999).contains(&rtc.year));
+        assert!(rtc.cycle_acc < MAX_CPU_HZ);
+        if (rtc.rcr2 & 0x01) != 0 {
+            assert!(rtc.cycle_acc < cpu_hz as u64);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_validated_timers_and_accumulators_never_overflow() {
+        let pphi_acc: u64 = kani::any();
+        let etmu_acc: u64 = kani::any();
+        let wdt_acc: u64 = kani::any();
+        let tmu_tstr: u8 = kani::any();
+        let tmu_accs: [u32; 3] = kani::any();
+        let etmu_tstrs: [u8; 6] = kani::any();
+        let cmt_accs: [u32; 6] = kani::any();
+
+        if validate_timer_accs(
+            pphi_acc, etmu_acc, wdt_acc, tmu_tstr, tmu_accs, etmu_tstrs, cmt_accs,
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let cpu_cycles: u32 = kani::any();
+        let cpu_hz: u32 = kani::any();
+        let pphi_hz: u32 = kani::any();
+        kani::assume(cpu_cycles <= 4096);
+        kani::assume((CRYSTAL_HZ as u32..=MAX_CPU_HZ as u32).contains(&cpu_hz));
+        kani::assume((CRYSTAL_HZ as u32..=MAX_PPHI_HZ as u32).contains(&pphi_hz));
+
+        // 1. Machine pphi accumulator math never overflows u64.
+        let pphi_total = pphi_acc + (cpu_cycles as u64) * (pphi_hz as u64);
+        let pphi_ticks = (pphi_total / (cpu_hz as u64)) as u32;
+        let next_pphi_acc = pphi_total % (cpu_hz as u64);
+        assert!(next_pphi_acc < cpu_hz as u64);
+
+        // 2. TMU tick on validated state never overflows u32/u64.
+        let mut tmu = Tmu::new();
+        tmu.tstr = tmu_tstr;
+        for i in 0..3 {
+            tmu.channels[i].tcor = kani::any();
+            tmu.channels[i].tcnt = kani::any();
+            tmu.channels[i].tcr = kani::any();
+            tmu.channels[i].prescale_acc = tmu_accs[i];
+        }
+        let _ = tmu.tick(pphi_ticks, pphi_hz);
+        for i in 0..3 {
+            assert!(tmu.channels[i].prescale_acc < 1024);
+        }
+
+        // 3. ETMU tick on validated state never overflows.
+        let mut etmu = Etmu::new();
+        etmu.cycle_acc = etmu_acc;
+        for i in 0..6 {
+            etmu.channels[i].tstr = etmu_tstrs[i];
+            etmu.channels[i].tcor = kani::any();
+            etmu.channels[i].tcnt = kani::any();
+            etmu.channels[i].tcr = kani::any();
+        }
+        let _ = etmu.tick(cpu_cycles, cpu_hz);
+        assert!(etmu.cycle_acc < cpu_hz as u64);
+
+        // 4. CMT tick on validated state never overflows.
+        let mut cmt = Cmt::new();
+        cmt.cmstr = kani::any();
+        for i in 0..6 {
+            cmt.channels[i].cmcsr = kani::any();
+            cmt.channels[i].cmcnt = kani::any();
+            cmt.channels[i].cmcor = kani::any();
+            cmt.channels[i].prescale_acc = cmt_accs[i];
+        }
+        cmt.tick(pphi_ticks);
+        for i in 0..6 {
+            assert!(cmt.channels[i].prescale_acc < 128);
+        }
+
+        // 5. WDT accumulator math never overflows u64.
+        let wdt_total = wdt_acc + (cpu_cycles as u64) * 32_768;
+        assert!(wdt_total >= wdt_acc);
+    }
+
+    #[kani::proof]
+    fn verify_validated_cpu_dsp_tlb_intc_bcd_canonical() {
+        let sr: u32 = kani::any();
+        let a0: i64 = kani::any();
+        let a1: i64 = kani::any();
+        if validate_cpu_dsp(sr, a0, a1).is_ok() {
+            assert_eq!(sr & !(SR_VALID_MASK | SR_RF_MASK), 0);
+            assert_eq!(a0, Dsp::sext40(a0));
+            assert_eq!(a1, Dsp::sext40(a1));
+            // Negating canonical 40-bit accumulators never overflows i64.
+            let _ = -a0;
+            let _ = -a1;
+        }
+
+        let e = TlbEntry {
+            vpn: kani::any(),
+            asid: kani::any(),
+            valid: kani::any(),
+            shared: kani::any(),
+            ppn: kani::any(),
+            size: kani::any(),
+            dirty: kani::any(),
+            pr: kani::any(),
+            c: kani::any(),
+            wt: kani::any(),
+        };
+        if validate_tlb_entry(&e).is_ok() {
+            assert!(e.size <= 3);
+            assert!(e.pr <= 3);
+            assert_eq!(e.vpn & 0x3FF, 0);
+            assert_eq!(e.ppn & !0x1FFF_FC00, 0);
+        }
+
+        let imr: [u8; 13] = kani::any();
+        let intmsk00: u8 = kani::any();
+        if validate_intc_masks(&imr, intmsk00).is_ok() {
+            for i in 0..13 {
+                assert_eq!(imr[i] & !IMR_VALID_MASK[i], 0);
+            }
+            assert_eq!(intmsk00 & !INTMSK00_VALID_MASK, 0);
+        }
+
+        let carry: i32 = kani::any();
+        if validate_bcd_carry(carry).is_ok() {
+            assert!(carry == 0 || carry == 1);
+        }
     }
 }

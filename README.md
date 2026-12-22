@@ -15,6 +15,7 @@ No proprietary ROMs, fonts, icons, or branding are included. Load a ROM dumped f
 ```bash
 nix develop
 cargo test --workspace
+cargo kani -p sh7305 --lib --output-format=terse --jobs 4
 
 cd web
 npm install

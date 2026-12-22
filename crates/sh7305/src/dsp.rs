@@ -351,6 +351,18 @@ impl Dsp {
         Ok(())
     }
 
+    /// Computes next X/Y address with SH4AL-DSP modulo addressing (`MOD[31:16]=ME`, `MOD[15:0]=MS`).
+    #[inline]
+    pub fn step_modulo_addr(addr: u32, delta: u32, mod_reg: u32, modulo: bool) -> u32 {
+        let mod_start = mod_reg & 0xFFFF;
+        let mod_end = (mod_reg >> 16) & 0xFFFF;
+        if modulo && (addr & 0xFFFF) == mod_end {
+            (addr & 0xFFFF_0000) | mod_start
+        } else {
+            addr.wrapping_add(delta)
+        }
+    }
+
     /// Executes X/Y parallel memory transfer word (`0xF000..0xF3FF` or `0xF800..0xFFFF`).
     pub fn exec_xy_transfer(
         &mut self,
@@ -367,16 +379,6 @@ impl Dsp {
         let da = ((op1 >> 6) & 3) as u8;
         let x_store = (op1 & (1 << 5)) != 0;
         let y_store = (op1 & (1 << 4)) != 0;
-
-        let mod_start = mod_reg & 0xFFFF;
-        let mod_end = (mod_reg >> 16) & 0xFFFF;
-        let step_addr = |addr: u32, delta: u32, modulo: bool| -> u32 {
-            if modulo && (addr & 0xFFFF) == mod_end {
-                (addr & 0xFFFF_0000) | mod_start
-            } else {
-                addr.wrapping_add(delta)
-            }
-        };
 
         // X transfer (SH4AL-DSP X-bus only connects to on-chip XRAM 0xE500_7000..0xE500_8FFF)
         if ix != 0 {
@@ -405,7 +407,7 @@ impl Dsp {
                 _ => 0,
             };
             if delta != 0 {
-                r[ax_reg] = step_addr(addr, delta, (sr & SR_DMX) != 0);
+                r[ax_reg] = Self::step_modulo_addr(addr, delta, mod_reg, (sr & SR_DMX) != 0);
             }
         }
 
@@ -436,7 +438,7 @@ impl Dsp {
                 _ => 0,
             };
             if delta != 0 {
-                r[ay_reg] = step_addr(addr, delta, (sr & SR_DMY) != 0);
+                r[ay_reg] = Self::step_modulo_addr(addr, delta, mod_reg, (sr & SR_DMY) != 0);
             }
         }
 
@@ -1112,5 +1114,138 @@ mod tests {
         dsp.x0 = 0x0800_0000; // 3 redundant sign bits below bit 31
         dsp.exec_alu(0x9D07, 0); // PDMSB X0, A0
         assert_eq!(dsp.a0_lo(), 3 << 16);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const MIN_40: i64 = -(1i64 << 39);
+    const MAX_40: i64 = (1i64 << 39) - 1;
+
+    fn any_canonical_dsp() -> Dsp {
+        let a0 = Dsp::sext40(kani::any());
+        let a1 = Dsp::sext40(kani::any());
+        Dsp {
+            a0,
+            a1,
+            x0: kani::any(),
+            x1: kani::any(),
+            y0: kani::any(),
+            y1: kani::any(),
+            m0: kani::any(),
+            m1: kani::any(),
+            dsr: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn verify_sext40_bounds_and_idempotence() {
+        let v: i64 = kani::any();
+        let s = Dsp::sext40(v);
+        assert!((MIN_40..=MAX_40).contains(&s));
+        assert_eq!(Dsp::sext40(s), s);
+        assert_eq!((s as u64) & 0xFF_FFFF_FFFF, (v as u64) & 0xFF_FFFF_FFFF);
+    }
+
+    #[kani::proof]
+    fn verify_acc_guard_roundtrip_and_sign_ext() {
+        let mut dsp = Dsp::default();
+        let lo: u32 = kani::any();
+        let g: u8 = kani::any();
+
+        dsp.set_a0(lo);
+        assert_eq!(dsp.a0_lo(), lo);
+        assert_eq!(dsp.a0g(), if (lo as i32) < 0 { 0xFF } else { 0x00 });
+        assert_eq!(dsp.a0, Dsp::sext40(dsp.a0));
+
+        dsp.set_a0g(g);
+        assert_eq!(dsp.a0_lo(), lo);
+        assert_eq!(dsp.a0g(), g);
+        assert_eq!(dsp.a0, Dsp::sext40(dsp.a0));
+
+        dsp.set_a1(lo);
+        assert_eq!(dsp.a1_lo(), lo);
+        assert_eq!(dsp.a1g(), if (lo as i32) < 0 { 0xFF } else { 0x00 });
+        dsp.set_a1g(g);
+        assert_eq!(dsp.a1_lo(), lo);
+        assert_eq!(dsp.a1g(), g);
+        assert_eq!(dsp.a1, Dsp::sext40(dsp.a1));
+    }
+
+    #[kani::proof]
+    fn verify_write_reg40_saturation_and_40bit_invariant() {
+        let mut dsp = any_canonical_dsp();
+        let code: u8 = kani::any();
+        let val: i64 = kani::any();
+        let sat: bool = kani::any();
+
+        dsp.write_reg40(code, val, sat);
+
+        assert_eq!(dsp.a0, Dsp::sext40(dsp.a0));
+        assert_eq!(dsp.a1, Dsp::sext40(dsp.a1));
+
+        if sat {
+            match code & 0xF {
+                0x5 => {
+                    assert!((i32::MIN as i64..=i32::MAX as i64).contains(&dsp.a1));
+                    assert_eq!(dsp.a1, dsp.a1_lo() as i32 as i64);
+                }
+                0x7 => {
+                    assert!((i32::MIN as i64..=i32::MAX as i64).contains(&dsp.a0));
+                    assert_eq!(dsp.a0, dsp.a0_lo() as i32 as i64);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_exec_alu_all_opcodes_safe_and_preserves_invariants() {
+        let mut dsp = any_canonical_dsp();
+        let old_dsr = dsp.dsr;
+        let op2: u16 = kani::any();
+        let sr: u32 = kani::any();
+
+        dsp.exec_alu(op2, sr);
+
+        // Accumulators remain canonical 40-bit signed values for every opcode and operand.
+        assert_eq!(dsp.a0, Dsp::sext40(dsp.a0));
+        assert_eq!(dsp.a1, Dsp::sext40(dsp.a1));
+
+        // Reserved/CS bits outside 0xF1 in DSR are never modified.
+        assert_eq!(dsp.dsr & !0xF1, old_dsr & !0xF1);
+
+        // Conditional DCT/DCF instructions (top2 >= 2, cond >= 2) never modify DSR.
+        let top2 = (op2 >> 14) & 3;
+        let cond = (op2 >> 8) & 3;
+        if top2 >= 2 && cond >= 2 {
+            assert_eq!(dsp.dsr, old_dsr);
+        }
+
+        // Whenever DSR is updated in saturation mode (SR.S=1), DSR.V is always 0.
+        if (sr & SR_S) != 0 && dsp.dsr != old_dsr {
+            assert_eq!(dsp.dsr & DSR_V, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_modulo_addressing_bounds() {
+        let addr: u32 = kani::any();
+        let delta: u32 = kani::any();
+        let mod_reg: u32 = kani::any();
+        let modulo: bool = kani::any();
+
+        let next = Dsp::step_modulo_addr(addr, delta, mod_reg, modulo);
+        let mod_start = mod_reg & 0xFFFF;
+        let mod_end = (mod_reg >> 16) & 0xFFFF;
+
+        if modulo && (addr & 0xFFFF) == mod_end {
+            assert_eq!(next & 0xFFFF_0000, addr & 0xFFFF_0000);
+            assert_eq!(next & 0xFFFF, mod_start);
+        } else {
+            assert_eq!(next, addr.wrapping_add(delta));
+        }
     }
 }

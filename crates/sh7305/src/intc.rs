@@ -35,11 +35,11 @@ impl Default for Intc {
 }
 
 /// Implemented mask bitmasks for `IMR0..IMR12` on SH7305 (unimplemented bits read as 0).
-const IMR_VALID_MASK: [u8; 13] = [
+pub(crate) const IMR_VALID_MASK: [u8; 13] = [
     0xFF, 0xFF, 0xFF, 0xFF, 0x70, 0xF7, 0xFF, 0xFF, 0xFF, 0xFF, 0x17, 0xFF, 0xFF,
 ];
 /// Implemented external IRQ mask bits in `INTMSK00` (bits 7..4 = IRQ0..3).
-const INTMSK00_VALID_MASK: u8 = 0xF0;
+pub(crate) const INTMSK00_VALID_MASK: u8 = 0xF0;
 
 impl Intc {
     pub fn new() -> Self {
@@ -66,19 +66,33 @@ impl Intc {
         self.pending.remove(&intevt);
     }
 
-    /// Returns the highest-priority unmasked pending interrupt strictly greater than `imask`.
-    pub fn highest_pending(&self, imask: u8) -> Option<PendingIrq> {
+    /// Pure priority arbitration fold: selects the highest-priority unmasked interrupt
+    /// strictly greater than `imask` (first candidate wins on equal priority).
+    #[inline]
+    fn arbitrate_irqs<I>(candidates: I, imask: u8) -> Option<PendingIrq>
+    where
+        I: IntoIterator<Item = (u32, u8, bool)>,
+    {
         let mut best: Option<PendingIrq> = None;
-        for &intevt in self.pending.keys() {
-            if self.is_masked(intevt) {
+        for (intevt, level, masked) in candidates {
+            if masked {
                 continue;
             }
-            let level = self.priority_for(intevt);
             if level > imask && best.is_none_or(|b| level > b.level) {
                 best = Some(PendingIrq { intevt, level });
             }
         }
         best
+    }
+
+    /// Returns the highest-priority unmasked pending interrupt strictly greater than `imask`.
+    pub fn highest_pending(&self, imask: u8) -> Option<PendingIrq> {
+        Self::arbitrate_irqs(
+            self.pending
+                .keys()
+                .map(|&intevt| (intevt, self.priority_for(intevt), self.is_masked(intevt))),
+            imask,
+        )
     }
 
     /// Signals external IRQ1 (bit 6 = 0x40 in INTREQ00, used by AC/ON wakeup).
@@ -281,5 +295,110 @@ mod tests {
         );
         intc.write8(0xA414_0024, 0x00); // clear INTREQ00
         assert_eq!(intc.highest_pending(10), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_imr_writes_enforce_valid_masks_and_no_panic() {
+        let mut intc = Intc::new();
+        let addr: u32 = kani::any();
+        let val: u8 = kani::any();
+
+        intc.write8(addr, val);
+        let _ = intc.read8(addr);
+
+        for i in 0..13 {
+            assert_eq!(intc.imr[i] & !IMR_VALID_MASK[i], 0);
+        }
+        assert_eq!(intc.intmsk00 & !INTMSK00_VALID_MASK, 0);
+    }
+
+    #[kani::proof]
+    fn verify_imr_mask_set_clear_and_readback() {
+        let mut intc = Intc::new();
+        // Every implemented IMR bit starts masked (1) after reset.
+        let known_irqs: [u32; 22] = [
+            0x400, 0x420, 0x440, 0x600, 0x620, 0x640, 0x660, 0x800, 0x820, 0x840, 0x860, 0xB80,
+            0xBA0, 0x900, 0x9E0, 0xC20, 0xC40, 0xD00, 0xFA0, 0xBE0, 0xA20, 0xA80,
+        ];
+        let idx: usize = kani::any();
+        kani::assume(idx < known_irqs.len());
+        assert!(intc.is_masked(known_irqs[idx]));
+
+        // Clearing all IMR/INTMSK00 bits via IMCR/INTMSKCLR unmasks every known IRQ.
+        for i in 0..13u32 {
+            intc.write8(0xA408_00C0 + i * 4, 0xFF);
+        }
+        intc.write8(0xA414_0064, 0xFF);
+        assert!(!intc.is_masked(known_irqs[idx]));
+
+        // Setting all IMR/INTMSK00 bits back re-masks every known IRQ and keeps invalid bits 0.
+        for i in 0..13u32 {
+            intc.write8(0xA408_0080 + i * 4, 0xFF);
+            assert_eq!(intc.read8(0xA408_0080 + i * 4), IMR_VALID_MASK[i as usize]);
+        }
+        intc.write8(0xA414_0044, 0xFF);
+        assert_eq!(intc.read8(0xA414_0044), INTMSK00_VALID_MASK);
+        assert!(intc.is_masked(known_irqs[idx]));
+    }
+
+    #[kani::proof]
+    fn verify_intc_priority_arbitration_totality() {
+        // Verify arbitration across 6 symbolic pending sources in ascending INTEVT order
+        // (matching BTreeMap::keys() iteration order in highest_pending).
+        let evts: [u32; 6] = [0x400, 0x420, 0x620, 0xA20, 0xA80, 0xBE0];
+        let mut levels = [0u8; 6];
+        let mut masked = [false; 6];
+        let mut candidates = [(0u32, 0u8, false); 6];
+        for i in 0..6 {
+            let lvl: u8 = kani::any();
+            kani::assume(lvl <= 15);
+            let m: bool = kani::any();
+            levels[i] = lvl;
+            masked[i] = m;
+            candidates[i] = (evts[i], lvl, m);
+        }
+
+        let imask: u8 = kani::any();
+        kani::assume(imask <= 15);
+        let got = Intc::arbitrate_irqs(candidates, imask);
+
+        // IMASK == 15 masks every maskable interrupt (max priority is 15, requires strict >).
+        if imask == 15 {
+            assert!(got.is_none());
+        }
+
+        match got {
+            Some(best) => {
+                assert!(best.level > imask && best.level <= 15);
+                let mut found = false;
+                for i in 0..6 {
+                    if evts[i] == best.intevt {
+                        assert!(!masked[i]);
+                        assert_eq!(levels[i], best.level);
+                        found = true;
+                    }
+                    if !masked[i] {
+                        assert!(best.level >= levels[i]);
+                        // Deterministic tie-breaking: smallest INTEVT wins equal max priority.
+                        if levels[i] == best.level {
+                            assert!(best.intevt <= evts[i]);
+                        }
+                    }
+                }
+                assert!(found);
+            }
+            None => {
+                for i in 0..6 {
+                    if !masked[i] {
+                        assert!(levels[i] <= imask);
+                    }
+                }
+            }
+        }
     }
 }

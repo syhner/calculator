@@ -7,7 +7,7 @@
 pub const LCD_WIDTH: usize = 128;
 pub const LCD_HEIGHT: usize = 64;
 pub const LCD_VISIBLE_COLS: usize = LCD_WIDTH / 8; // 16 bytes per row
-const LCD_RAM_COLS: usize = 20; // T6K11 internal RAM is 160x64 (20 bytes/row)
+pub(crate) const LCD_RAM_COLS: usize = 20; // T6K11 internal RAM is 160x64 (20 bytes/row)
 
 #[derive(Clone)]
 pub struct Lcd {

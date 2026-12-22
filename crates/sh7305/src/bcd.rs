@@ -139,3 +139,136 @@ mod tests {
         assert_eq!(bcd.read32(0xA4CB_001C), 0x0000_0007);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn is_valid_bcd(v: u32) -> bool {
+        let mut i = 0;
+        while i < 8 {
+            if ((v >> (i * 4)) & 0xF) > 9 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[kani::proof]
+    fn verify_bcd_add_matches_decimal() {
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        kani::assume(is_valid_bcd(a) && is_valid_bcd(b));
+
+        let prev_carry: bool = kani::any();
+        let chain: bool = kani::any();
+        let force_c: bool = kani::any();
+        let extra_bits: u16 = kani::any();
+
+        let cmd = (extra_bits & 0xFFF8)
+            | 0x01
+            | if chain { 0x02 } else { 0 }
+            | if force_c { 0x04 } else { 0 };
+
+        let mut bcd = Bcd::new();
+        bcd.carry = if prev_carry { 1 } else { 0 };
+        bcd.write32(0xA4CB_0014, a);
+        bcd.write32(0xA4CB_0018, b);
+        bcd.write16(0xA4CB_0010, cmd);
+
+        let res = bcd.read32(0xA4CB_001C);
+        assert!(is_valid_bcd(res));
+        assert!(bcd.carry == 0 || bcd.carry == 1);
+
+        // Positional base-10 carry recurrence across all 8 digits (telescopes to
+        // dec(res) + 10^8 * carry_out == dec(a) + dec(b) + cin).
+        let cin = if (chain && prev_carry) || force_c {
+            1u32
+        } else {
+            0u32
+        };
+        let mut c = cin;
+        let mut i = 0;
+        while i < 8 {
+            let da = (a >> (i * 4)) & 0xF;
+            let db = (b >> (i * 4)) & 0xF;
+            let dr = (res >> (i * 4)) & 0xF;
+            let sum = da + db + c;
+            let next_c = if sum >= 10 { 1 } else { 0 };
+            assert!(dr <= 9);
+            assert_eq!(dr + next_c * 10, sum);
+            c = next_c;
+            i += 1;
+        }
+        assert_eq!(bcd.carry as u32, c);
+
+        let fascr = bcd.read16(0xA4CB_0010);
+        assert_eq!(fascr & 0x0FFF, cmd & 0x0FFF);
+        assert_eq!((fascr & 0x1000) != 0, bcd.carry != 0);
+        assert_eq!(fascr & 0xE000, 0);
+    }
+
+    #[kani::proof]
+    fn verify_bcd_sub_matches_decimal() {
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        kani::assume(is_valid_bcd(a) && is_valid_bcd(b));
+
+        let prev_carry: bool = kani::any();
+        let chain: bool = kani::any();
+        let force_c: bool = kani::any();
+        let extra_bits: u16 = kani::any();
+
+        let cmd =
+            (extra_bits & 0xFFF8) | if chain { 0x02 } else { 0 } | if force_c { 0x04 } else { 0 };
+
+        let mut bcd = Bcd::new();
+        bcd.carry = if prev_carry { 1 } else { 0 };
+        bcd.write32(0xA4CB_0014, a);
+        bcd.write32(0xA4CB_0018, b);
+        bcd.write16(0xA4CB_0010, cmd);
+
+        let res = bcd.read32(0xA4CB_001C);
+        assert!(is_valid_bcd(res));
+        assert!(bcd.carry == 0 || bcd.carry == 1);
+
+        // Positional base-10 borrow recurrence across all 8 digits (telescopes to
+        // dec(res) + dec(b) + bin == dec(a) + 10^8 * borrow_out).
+        let bin = if (chain && prev_carry) || force_c {
+            1u32
+        } else {
+            0u32
+        };
+        let mut c = bin;
+        let mut i = 0;
+        while i < 8 {
+            let da = (a >> (i * 4)) & 0xF;
+            let db = (b >> (i * 4)) & 0xF;
+            let dr = (res >> (i * 4)) & 0xF;
+            let next_c = if da < db + c { 1 } else { 0 };
+            assert!(dr <= 9);
+            assert_eq!(dr + db + c, da + next_c * 10);
+            c = next_c;
+            i += 1;
+        }
+        assert_eq!(bcd.carry as u32, c);
+
+        let fascr = bcd.read16(0xA4CB_0010);
+        assert_eq!(fascr & 0x0FFF, cmd & 0x0FFF);
+        assert_eq!((fascr & 0x1000) != 0, bcd.carry != 0);
+        assert_eq!(fascr & 0xE000, 0);
+    }
+
+    #[kani::proof]
+    fn verify_bcd_arbitrary_inputs_no_panic() {
+        let mut bcd = Bcd::new();
+        bcd.carry = kani::any();
+        bcd.write32(0xA4CB_0014, kani::any());
+        bcd.write32(0xA4CB_0018, kani::any());
+        let cmd: u16 = kani::any();
+        bcd.write16(0xA4CB_0010, cmd);
+        assert!(bcd.carry == 0 || bcd.carry == 1);
+        assert_eq!((bcd.read16(0xA4CB_0010) & 0x1000) != 0, bcd.carry != 0);
+    }
+}

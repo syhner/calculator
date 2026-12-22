@@ -10,3 +10,6 @@ description = "Clean-room SH-4A (SH7305) hardware emulator core for monochrome g
 [dev-dependencies]
 proptest = "1"
 proptest-state-machine = "0.9"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

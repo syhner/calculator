@@ -392,16 +392,22 @@ impl Bus {
     /// Increments `MMUCR.URC` (bits 15..10) on UTLB access, wrapping to 0 when reaching `URB`
     /// (if `URB > 0`) or 64. Verified on physical SH7305 silicon: `LDTLB` itself does NOT
     /// modify `URC` — UTLB accesses increment `URC` instead.
+    /// Pure UTLB `MMUCR.URC` increment step (bits 15..10), wrapping to 0 at `URB` (if > 0) or 64.
     #[inline]
-    fn tick_utlb_urc(&mut self) {
-        let urc = (self.mmucr >> 10) & 0x3F;
-        let urb = (self.mmucr >> 18) & 0x3F;
+    fn next_utlb_urc(mmucr: u32) -> u32 {
+        let urc = (mmucr >> 10) & 0x3F;
+        let urb = (mmucr >> 18) & 0x3F;
         let next = if urb > 0 && urc + 1 >= urb {
             0
         } else {
             (urc + 1) & 0x3F
         };
-        self.mmucr = (self.mmucr & !(0x3F << 10)) | (next << 10);
+        (mmucr & !(0x3F << 10)) | (next << 10)
+    }
+
+    #[inline]
+    fn tick_utlb_urc(&mut self) {
+        self.mmucr = Self::next_utlb_urc(self.mmucr);
     }
 
     pub fn ldtlb(&mut self) {
@@ -613,21 +619,23 @@ impl Bus {
         }
     }
 
-    /// Updates the SH-4A 6-bit ITLB LRU matrix (`MMUCR[31:26]`) when `way` (0..4) is accessed.
-    fn touch_itlb_lru(&mut self, way: usize) {
-        let mut lrui = (self.mmucr >> 26) & 0x3F;
+    /// Updates a 6-bit SH-4A ITLB LRU matrix (`MMUCR[31:26]`) when `way` (0..4) is accessed.
+    #[inline]
+    fn update_itlb_lrui(mut lrui: u32, way: usize) -> u32 {
+        lrui &= 0x3F;
         match way & 3 {
             0 => lrui &= 0b00_0111,
             1 => lrui = (lrui & 0b11_1001) | 0b10_0000,
             2 => lrui = (lrui & 0b11_1110) | 0b01_0100,
             _ => lrui |= 0b00_1011,
         }
-        self.mmucr = (self.mmucr & !(0x3F << 26)) | (lrui << 26);
+        lrui
     }
 
-    /// Selects the ITLB replacement victim using `MMUCR.LRUI` (`[31:26]`).
-    fn itlb_lru_victim(&self) -> usize {
-        let lrui = (self.mmucr >> 26) & 0x3F;
+    /// Selects the ITLB replacement victim from a 6-bit `MMUCR.LRUI` matrix.
+    #[inline]
+    fn pick_itlb_lru_victim(lrui: u32) -> usize {
+        let lrui = lrui & 0x3F;
         if (lrui & 0b11_1000) == 0b11_1000 {
             0
         } else if (lrui & 0b10_0110) == 0b00_0110 {
@@ -639,6 +647,17 @@ impl Bus {
         } else {
             0
         }
+    }
+
+    /// Updates the SH-4A 6-bit ITLB LRU matrix (`MMUCR[31:26]`) when `way` (0..4) is accessed.
+    fn touch_itlb_lru(&mut self, way: usize) {
+        let lrui = Self::update_itlb_lrui(self.mmucr >> 26, way);
+        self.mmucr = (self.mmucr & !(0x3F << 26)) | (lrui << 26);
+    }
+
+    /// Selects the ITLB replacement victim using `MMUCR.LRUI` (`[31:26]`).
+    fn itlb_lru_victim(&self) -> usize {
+        Self::pick_itlb_lru_victim(self.mmucr >> 26)
     }
 
     /// Instruction fetch: uses the 4-entry ITLB (refilled from UTLB on miss, updating `MMUCR.LRUI`)
@@ -2650,5 +2669,154 @@ mod tests {
         assert_eq!(bus.read16(0xA452_0000).unwrap(), 0);
         assert_eq!(bus.read8(0xA452_0004).unwrap(), 0);
         assert_eq!(bus.read16(0xA452_0004).unwrap(), 0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_tlb_entry() -> TlbEntry {
+        TlbEntry {
+            vpn: kani::any(),
+            asid: kani::any(),
+            valid: kani::any(),
+            shared: kani::any(),
+            ppn: kani::any(),
+            size: kani::any(),
+            dirty: kani::any(),
+            pr: kani::any(),
+            c: kani::any(),
+            wt: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn verify_tlb_page_mask_asid_and_translate() {
+        let entry = any_tlb_entry();
+        let vaddr: u32 = kani::any();
+        let asid: u8 = kani::any();
+        let single_vm: bool = kani::any();
+
+        let mask = entry.page_mask();
+        // Page mask must be one of the 4 SH-4A page sizes (1K, 4K, 64K, 1M) with contiguous bits.
+        let expected_mask = match entry.size & 3 {
+            0 => 0xFFFF_FC00,
+            1 => 0xFFFF_F000,
+            2 => 0xFFFF_0000,
+            _ => 0xFFF0_0000,
+        };
+        assert_eq!(mask, expected_mask);
+        assert_eq!((!mask).wrapping_add(1) & !mask, 0); // !mask is 2^k - 1
+
+        // Translation preserves intra-page offset and substitutes PPN above the mask.
+        let paddr = entry.translate(vaddr);
+        assert_eq!(paddr & !mask, vaddr & !mask);
+        assert_eq!(paddr & mask, entry.ppn & mask);
+
+        // Matching requires valid bit, ASID/SH/SV agreement, and VPN match under page_mask.
+        let matched = entry.matches(vaddr, asid, single_vm);
+        if !entry.valid {
+            assert!(!matched);
+        }
+        if !single_vm && !entry.shared && entry.asid != asid {
+            assert!(!matched);
+        }
+        if matched {
+            assert!(entry.valid);
+            assert!(single_vm || entry.shared || entry.asid == asid);
+            assert_eq!(entry.vpn & mask, vaddr & mask);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_tlb_privilege_monotonicity() {
+        let entry = any_tlb_entry();
+        let is_write: bool = kani::any();
+        let privileged: bool = kani::any();
+
+        // Privilege monotonicity: anything allowed in user mode is also allowed in kernel mode.
+        if entry.allows(is_write, false) {
+            assert!(entry.allows(is_write, true));
+        }
+        // Write implies read: write permission always implies read permission at the same privilege.
+        if entry.allows(true, privileged) {
+            assert!(entry.allows(false, privileged));
+        }
+        // PR bits 1..0: PR < 2 forbids user mode; even PR forbids writes.
+        if (entry.pr & 3) < 2 {
+            assert!(!entry.allows(is_write, false));
+        }
+        if (entry.pr & 1) == 0 {
+            assert!(!entry.allows(true, privileged));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_itlb_lru_matrix_exact_recency() {
+        // Any 6-bit LRUI value always yields a valid way index 0..4.
+        let raw_lrui: u32 = kani::any();
+        assert!(Bus::pick_itlb_lru_victim(raw_lrui) < 4);
+
+        // Starting from the canonical LRU order [0, 1, 2, 3] (0=LRU, 3=MRU) reached by
+        // touching 0, 1, 2, 3 in order, verify the 6-bit LRUI matrix matches exact LRU
+        // across any sequence of 5 symbolic way accesses.
+        let mut lrui = 0u32;
+        let mut order: [usize; 4] = [0, 1, 2, 3];
+        for w in 0..4 {
+            lrui = Bus::update_itlb_lrui(lrui, w);
+        }
+        assert_eq!(Bus::pick_itlb_lru_victim(lrui), order[0]);
+
+        for _ in 0..5 {
+            let way: usize = kani::any();
+            kani::assume(way < 4);
+            lrui = Bus::update_itlb_lrui(lrui, way);
+
+            // Move `way` to MRU position (index 3) in the reference recency queue.
+            let pos = if order[0] == way {
+                0
+            } else if order[1] == way {
+                1
+            } else if order[2] == way {
+                2
+            } else {
+                3
+            };
+            for i in pos..3 {
+                order[i] = order[i + 1];
+            }
+            order[3] = way;
+
+            let victim = Bus::pick_itlb_lru_victim(lrui);
+            assert_eq!(victim, order[0]);
+            assert_ne!(victim, way);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_utlb_urc_increment_and_wrap() {
+        let mmucr: u32 = kani::any();
+        let next = Bus::next_utlb_urc(mmucr);
+
+        // Only bits 15..10 (URC) may change.
+        assert_eq!(next & !(0x3F << 10), mmucr & !(0x3F << 10));
+
+        let urc = (mmucr >> 10) & 0x3F;
+        let urb = (mmucr >> 18) & 0x3F;
+        let next_urc = (next >> 10) & 0x3F;
+        assert!(next_urc < 64);
+
+        if urb == 0 {
+            assert_eq!(next_urc, (urc + 1) & 0x3F);
+        } else {
+            assert!(next_urc < urb);
+            if urc + 1 >= urb {
+                assert_eq!(next_urc, 0);
+            } else {
+                assert_eq!(next_urc, urc + 1);
+            }
+        }
     }
 }

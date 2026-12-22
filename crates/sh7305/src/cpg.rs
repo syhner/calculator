@@ -25,6 +25,12 @@ pub const CRYSTAL_HZ: u64 = 32_768;
 /// Default fx-9860GII SH7305 stock CPU frequency: 29.4912 MHz.
 pub const DEFAULT_CPU_HZ: u32 = 29_491_200;
 
+/// Upper clamp bound for emulated CPU (`Iphi`) clock frequency.
+pub(crate) const MAX_CPU_HZ: u64 = 400_000_000;
+
+/// Upper clamp bound for emulated peripheral (`Pphi`) clock frequency.
+pub(crate) const MAX_PPHI_HZ: u64 = 200_000_000;
+
 #[derive(Clone)]
 pub struct Cpg {
     pub(crate) frqcr: u32,
@@ -92,14 +98,14 @@ impl Cpg {
     pub fn cpu_hz(&self) -> u32 {
         let ifc = (self.frqcr >> 20) & 0xF;
         let hz = self.pll_hz() / Self::divider(ifc);
-        hz.clamp(CRYSTAL_HZ, 400_000_000) as u32
+        hz.clamp(CRYSTAL_HZ, MAX_CPU_HZ) as u32
     }
 
     /// Current peripheral clock (`Pphi`) in Hz.
     pub fn pphi_hz(&self) -> u32 {
         let pfc = self.frqcr & 0xF;
         let hz = self.pll_hz() / Self::divider(pfc);
-        hz.clamp(CRYSTAL_HZ, 200_000_000) as u32
+        hz.clamp(CRYSTAL_HZ, MAX_PPHI_HZ) as u32
     }
 
     pub fn read32(&self, addr: u32) -> u32 {

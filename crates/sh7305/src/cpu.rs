@@ -16,7 +16,7 @@ pub const SR_BL: u32 = 1 << 28;
 pub const SR_RB: u32 = 1 << 29;
 pub const SR_MD: u32 = 1 << 30;
 // Verified on real fx-9860GII SH7305 silicon (SH4AL-DSP: 12-bit RC, DSP/DMY/DMX, no FPU FD):
-const SR_VALID_MASK: u32 = 0x7FFF_1FF3;
+pub(crate) const SR_VALID_MASK: u32 = 0x7FFF_1FF3;
 
 pub const RESET_PC: u32 = 0xA000_0000;
 pub const RESET_SR: u32 = SR_MD | SR_RB | SR_BL | SR_IMASK_MASK; // 0x7000_00F0
@@ -720,22 +720,11 @@ impl Cpu {
                     } else {
                         self.r[m]
                     };
-                    let a = bus.read32(addr_n)? as i32 as i64;
-                    let b = bus.read32(addr_m)? as i32 as i64;
+                    let a = bus.read32(addr_n)? as i32;
+                    let b = bus.read32(addr_m)? as i32;
                     self.r[n] = self.r[n].wrapping_add(4);
                     self.r[m] = self.r[m].wrapping_add(4);
-                    let mac = (((self.mach as u64) << 32) | (self.macl as u64)) as i64;
-                    let prod = a * b;
-                    let res = if (self.sr & SR_S) != 0 {
-                        const MIN_48: i64 = -(1i64 << 47);
-                        const MAX_48: i64 = (1i64 << 47) - 1;
-                        let sum = (mac as i128) + (prod as i128);
-                        sum.clamp(MIN_48 as i128, MAX_48 as i128) as i64
-                    } else {
-                        mac.wrapping_add(prod)
-                    };
-                    self.mach = ((res as u64) >> 32) as u32;
-                    self.macl = res as u32;
+                    self.mac_l_acc(a, b);
                 }
                 _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
             },
@@ -774,14 +763,7 @@ impl Cpu {
                 self.r[n] = addr;
             }
             // DIV0S Rm, Rn
-            0x7 => {
-                let q = (self.r[n] & 0x8000_0000) != 0;
-                let mb = (self.r[m] & 0x8000_0000) != 0;
-                self.sr = (self.sr & !(SR_Q | SR_M | SR_T))
-                    | if q { SR_Q } else { 0 }
-                    | if mb { SR_M } else { 0 }
-                    | if q != mb { SR_T } else { 0 };
-            }
+            0x7 => self.div0s(n, m),
             // TST Rm, Rn
             0x8 => self.set_t((self.r[n] & self.r[m]) == 0),
             // AND Rm, Rn
@@ -838,50 +820,152 @@ impl Cpu {
             0x4 => self.div1(n, m),                    // DIV1
             0x5 => {
                 // DMULU.L Rm, Rn
-                let prod = (self.r[n] as u64) * (self.r[m] as u64);
-                self.mach = (prod >> 32) as u32;
-                self.macl = prod as u32;
+                self.dmulu_l(n, m);
             }
             0x6 => self.set_t(self.r[n] > self.r[m]), // CMP/HI
             0x7 => self.set_t((self.r[n] as i32) > (self.r[m] as i32)), // CMP/GT
             0x8 => self.r[n] = self.r[n].wrapping_sub(self.r[m]), // SUB
-            0xA => {
-                // SUBC Rm, Rn
-                let borrow = if self.t_bit() { 1u64 } else { 0u64 };
-                let rn = self.r[n] as u64;
-                let rm = self.r[m] as u64;
-                let res = rn.wrapping_sub(rm).wrapping_sub(borrow);
-                self.r[n] = res as u32;
-                self.set_t(rn < rm + borrow);
-            }
-            0xB => {
-                // SUBV Rm, Rn
-                let (res, overflow) = (self.r[n] as i32).overflowing_sub(self.r[m] as i32);
-                self.r[n] = res as u32;
-                self.set_t(overflow);
-            }
+            0xA => self.subc(n, m),                   // SUBC Rm, Rn
+            0xB => self.subv(n, m),                   // SUBV Rm, Rn
             0xC => self.r[n] = self.r[n].wrapping_add(self.r[m]), // ADD
             0xD => {
                 // DMULS.L Rm, Rn
-                let prod = ((self.r[n] as i32) as i64) * ((self.r[m] as i32) as i64);
-                self.mach = ((prod as u64) >> 32) as u32;
-                self.macl = prod as u32;
+                self.dmuls_l(n, m);
             }
-            0xE => {
-                // ADDC Rm, Rn
-                let carry = if self.t_bit() { 1u64 } else { 0u64 };
-                let sum = (self.r[n] as u64) + (self.r[m] as u64) + carry;
-                self.r[n] = sum as u32;
-                self.set_t((sum >> 32) != 0);
-            }
-            0xF => {
-                // ADDV Rm, Rn
-                let (res, overflow) = (self.r[n] as i32).overflowing_add(self.r[m] as i32);
-                self.r[n] = res as u32;
-                self.set_t(overflow);
-            }
+            0xE => self.addc(n, m), // ADDC Rm, Rn
+            0xF => self.addv(n, m), // ADDV Rm, Rn
             _ => self.illegal(pc, op, in_delay_slot, bus, jump_immediate),
         }
+    }
+
+    #[inline]
+    fn div0s(&mut self, n: usize, m: usize) {
+        let q = (self.r[n] & 0x8000_0000) != 0;
+        let mb = (self.r[m] & 0x8000_0000) != 0;
+        self.sr = (self.sr & !(SR_Q | SR_M | SR_T))
+            | if q { SR_Q } else { 0 }
+            | if mb { SR_M } else { 0 }
+            | if q != mb { SR_T } else { 0 };
+    }
+
+    #[inline]
+    fn addc(&mut self, n: usize, m: usize) {
+        let carry = if self.t_bit() { 1u64 } else { 0u64 };
+        let sum = (self.r[n] as u64) + (self.r[m] as u64) + carry;
+        self.r[n] = sum as u32;
+        self.set_t((sum >> 32) != 0);
+    }
+
+    #[inline]
+    fn subc(&mut self, n: usize, m: usize) {
+        let borrow = if self.t_bit() { 1u64 } else { 0u64 };
+        let rn = self.r[n] as u64;
+        let rm = self.r[m] as u64;
+        let res = rn.wrapping_sub(rm).wrapping_sub(borrow);
+        self.r[n] = res as u32;
+        self.set_t(rn < rm + borrow);
+    }
+
+    #[inline]
+    fn addv(&mut self, n: usize, m: usize) {
+        let (res, overflow) = (self.r[n] as i32).overflowing_add(self.r[m] as i32);
+        self.r[n] = res as u32;
+        self.set_t(overflow);
+    }
+
+    #[inline]
+    fn subv(&mut self, n: usize, m: usize) {
+        let (res, overflow) = (self.r[n] as i32).overflowing_sub(self.r[m] as i32);
+        self.r[n] = res as u32;
+        self.set_t(overflow);
+    }
+
+    #[inline]
+    fn dmulu_l(&mut self, n: usize, m: usize) {
+        let prod = (self.r[n] as u64) * (self.r[m] as u64);
+        self.mach = (prod >> 32) as u32;
+        self.macl = prod as u32;
+    }
+
+    #[inline]
+    fn dmuls_l(&mut self, n: usize, m: usize) {
+        let prod = ((self.r[n] as i32) as i64) * ((self.r[m] as i32) as i64);
+        self.mach = ((prod as u64) >> 32) as u32;
+        self.macl = prod as u32;
+    }
+
+    #[inline]
+    fn shad(&mut self, n: usize, m: usize) {
+        let s = self.r[m] as i32;
+        self.r[n] = if s >= 0 {
+            self.r[n] << (s & 0x1F)
+        } else if (s & 0x1F) == 0 {
+            if (self.r[n] & 0x8000_0000) != 0 {
+                0xFFFF_FFFF
+            } else {
+                0
+            }
+        } else {
+            ((self.r[n] as i32) >> ((!s & 0x1F) + 1)) as u32
+        };
+    }
+
+    #[inline]
+    fn shld(&mut self, n: usize, m: usize) {
+        let s = self.r[m] as i32;
+        self.r[n] = if s >= 0 {
+            self.r[n] << (s & 0x1F)
+        } else if (s & 0x1F) == 0 {
+            0
+        } else {
+            self.r[n] >> ((!s & 0x1F) + 1)
+        };
+    }
+
+    #[inline]
+    fn rotcl(&mut self, n: usize) {
+        let bit = (self.r[n] & 0x8000_0000) != 0;
+        let old_t = self.t_bit();
+        self.r[n] = (self.r[n] << 1) | if old_t { 1 } else { 0 };
+        self.set_t(bit);
+    }
+
+    #[inline]
+    fn mac_w_acc(&mut self, a: i16, b: i16) {
+        let prod = (a as i64) * (b as i64);
+        if (self.sr & SR_S) != 0 {
+            let sum = (self.macl as i32 as i64) + prod;
+            if sum > i32::MAX as i64 {
+                self.macl = i32::MAX as u32;
+                self.mach = 1;
+            } else if sum < i32::MIN as i64 {
+                self.macl = i32::MIN as u32;
+                self.mach = 1;
+            } else {
+                self.macl = sum as i32 as u32;
+            }
+        } else {
+            let mac = (((self.mach as u64) << 32) | (self.macl as u64)) as i64;
+            let res = mac.wrapping_add(prod);
+            self.mach = ((res as u64) >> 32) as u32;
+            self.macl = res as u32;
+        }
+    }
+
+    #[inline]
+    fn mac_l_acc(&mut self, a: i32, b: i32) {
+        let mac = (((self.mach as u64) << 32) | (self.macl as u64)) as i64;
+        let prod = (a as i64) * (b as i64);
+        let res = if (self.sr & SR_S) != 0 {
+            const MIN_48: i64 = -(1i64 << 47);
+            const MAX_48: i64 = (1i64 << 47) - 1;
+            let sum = (mac as i128) + (prod as i128);
+            sum.clamp(MIN_48 as i128, MAX_48 as i128) as i64
+        } else {
+            mac.wrapping_add(prod)
+        };
+        self.mach = ((res as u64) >> 32) as u32;
+        self.macl = res as u32;
     }
 
     /// Exact SH-4 1-bit non-restoring division step (`DIV1 Rm, Rn`).
@@ -939,30 +1023,12 @@ impl Cpu {
         match op & 0xF {
             0xC => {
                 // SHAD Rm, Rn (arithmetic dynamic shift)
-                let s = self.r[m] as i32;
-                self.r[n] = if s >= 0 {
-                    self.r[n] << (s & 0x1F)
-                } else if (s & 0x1F) == 0 {
-                    if (self.r[n] & 0x8000_0000) != 0 {
-                        0xFFFF_FFFF
-                    } else {
-                        0
-                    }
-                } else {
-                    ((self.r[n] as i32) >> ((!s & 0x1F) + 1)) as u32
-                };
+                self.shad(n, m);
                 return Ok(());
             }
             0xD => {
                 // SHLD Rm, Rn (logical dynamic shift)
-                let s = self.r[m] as i32;
-                self.r[n] = if s >= 0 {
-                    self.r[n] << (s & 0x1F)
-                } else if (s & 0x1F) == 0 {
-                    0
-                } else {
-                    self.r[n] >> ((!s & 0x1F) + 1)
-                };
+                self.shld(n, m);
                 return Ok(());
             }
             0xF => {
@@ -973,28 +1039,11 @@ impl Cpu {
                 } else {
                     self.r[m]
                 };
-                let a = bus.read16(addr_n)? as i16 as i64;
-                let b = bus.read16(addr_m)? as i16 as i64;
+                let a = bus.read16(addr_n)? as i16;
+                let b = bus.read16(addr_m)? as i16;
                 self.r[n] = self.r[n].wrapping_add(2);
                 self.r[m] = self.r[m].wrapping_add(2);
-                let prod = a * b;
-                if (self.sr & SR_S) != 0 {
-                    let sum = (self.macl as i32 as i64) + prod;
-                    if sum > i32::MAX as i64 {
-                        self.macl = i32::MAX as u32;
-                        self.mach = 1;
-                    } else if sum < i32::MIN as i64 {
-                        self.macl = i32::MIN as u32;
-                        self.mach = 1;
-                    } else {
-                        self.macl = sum as i32 as u32;
-                    }
-                } else {
-                    let mac = (((self.mach as u64) << 32) | (self.macl as u64)) as i64;
-                    let res = mac.wrapping_add(prod);
-                    self.mach = ((res as u64) >> 32) as u32;
-                    self.macl = res as u32;
-                }
+                self.mac_w_acc(a, b);
                 return Ok(());
             }
             _ => {}
@@ -1040,13 +1089,7 @@ impl Cpu {
                 self.set_t((self.r[n] & 1) != 0);
                 self.r[n] = ((self.r[n] as i32) >> 1) as u32;
             }
-            0x24 => {
-                // ROTCL
-                let bit = (self.r[n] & 0x8000_0000) != 0;
-                let old_t = self.t_bit();
-                self.r[n] = (self.r[n] << 1) | if old_t { 1 } else { 0 };
-                self.set_t(bit);
-            }
+            0x24 => self.rotcl(n), // ROTCL
             0x25 => {
                 // ROTCR
                 let bit = (self.r[n] & 1) != 0;
@@ -2040,5 +2083,313 @@ mod tests {
         assert_eq!(cpu.r[0], 1);
         assert_eq!(cpu.r[1], 1);
         assert_eq!(cpu.pc, RESET_PC + 0x0A);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_addc_subc_64bit_chaining() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+
+        // 64-bit addition via two chained ADDC instructions (with T=0 initially)
+        let mut cpu = Cpu::new();
+        cpu.set_t(false);
+        cpu.r[0] = a as u32;
+        cpu.r[1] = b as u32;
+        cpu.r[2] = (a >> 32) as u32;
+        cpu.r[3] = (b >> 32) as u32;
+        cpu.addc(0, 1);
+        cpu.addc(2, 3);
+        let sum = ((cpu.r[2] as u64) << 32) | (cpu.r[0] as u64);
+        let (exp_sum, exp_carry) = a.overflowing_add(b);
+        assert_eq!(sum, exp_sum);
+        assert_eq!(cpu.t_bit(), exp_carry);
+
+        // 64-bit subtraction via two chained SUBC instructions (with T=0 initially)
+        cpu.set_t(false);
+        cpu.r[0] = a as u32;
+        cpu.r[1] = b as u32;
+        cpu.r[2] = (a >> 32) as u32;
+        cpu.r[3] = (b >> 32) as u32;
+        cpu.subc(0, 1);
+        cpu.subc(2, 3);
+        let diff = ((cpu.r[2] as u64) << 32) | (cpu.r[0] as u64);
+        let (exp_diff, exp_borrow) = a.overflowing_sub(b);
+        assert_eq!(diff, exp_diff);
+        assert_eq!(cpu.t_bit(), exp_borrow);
+    }
+
+    #[kani::proof]
+    fn verify_addv_subv_signed_overflow() {
+        let a: i32 = kani::any();
+        let b: i32 = kani::any();
+        let mut cpu = Cpu::new();
+
+        cpu.r[0] = a as u32;
+        cpu.r[1] = b as u32;
+        cpu.addv(0, 1);
+        let sum = (a as i64) + (b as i64);
+        assert_eq!(cpu.r[0], a.wrapping_add(b) as u32);
+        assert_eq!(
+            cpu.t_bit(),
+            !(i32::MIN as i64..=i32::MAX as i64).contains(&sum)
+        );
+
+        cpu.r[0] = a as u32;
+        cpu.r[1] = b as u32;
+        cpu.subv(0, 1);
+        let diff = (a as i64) - (b as i64);
+        assert_eq!(cpu.r[0], a.wrapping_sub(b) as u32);
+        assert_eq!(
+            cpu.t_bit(),
+            !(i32::MIN as i64..=i32::MAX as i64).contains(&diff)
+        );
+    }
+
+    #[kani::proof]
+    fn verify_shad_shld_no_overflow_and_spec() {
+        let val: u32 = kani::any();
+        let shift: u32 = kani::any();
+        let mut cpu = Cpu::new();
+
+        cpu.r[0] = val;
+        cpu.r[1] = shift;
+        cpu.shad(0, 1);
+        let s = shift as i32;
+        let exp_shad = if s >= 0 {
+            val << (s & 31)
+        } else {
+            let amt = 32 - (s & 31);
+            if amt == 32 {
+                if (val as i32) < 0 { 0xFFFF_FFFF } else { 0 }
+            } else {
+                ((val as i32) >> amt) as u32
+            }
+        };
+        assert_eq!(cpu.r[0], exp_shad);
+
+        cpu.r[0] = val;
+        cpu.r[1] = shift;
+        cpu.shld(0, 1);
+        let exp_shld = if s >= 0 {
+            val << (s & 31)
+        } else {
+            let amt = 32 - (s & 31);
+            if amt == 32 { 0 } else { val >> amt }
+        };
+        assert_eq!(cpu.r[0], exp_shld);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn verify_dmulu_dmuls_exact_64bit() {
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        let mut cpu = Cpu::new();
+
+        cpu.r[0] = a;
+        cpu.r[1] = b;
+        cpu.dmulu_l(0, 1);
+        let got_u = ((cpu.mach as u64) << 32) | (cpu.macl as u64);
+        assert_eq!(got_u, (a as u64) * (b as u64));
+
+        cpu.dmuls_l(0, 1);
+        let got_s = (((cpu.mach as u64) << 32) | (cpu.macl as u64)) as i64;
+        assert_eq!(got_s, ((a as i32) as i64) * ((b as i32) as i64));
+    }
+
+    #[kani::proof]
+    fn verify_mac_w_saturation() {
+        let mut cpu = Cpu::new();
+        let sat: bool = kani::any();
+        cpu.sr = if sat { SR_S } else { 0 };
+        let init_mach: u32 = kani::any();
+        let init_macl: u32 = kani::any();
+        cpu.mach = init_mach;
+        cpu.macl = init_macl;
+
+        let a16: i16 = kani::any();
+        let b16: i16 = kani::any();
+        let prod = (a16 as i64) * (b16 as i64);
+        cpu.mac_w_acc(a16, b16);
+
+        if sat {
+            let exact = (init_macl as i32 as i64) + prod;
+            assert_eq!(
+                cpu.macl as i32 as i64,
+                exact.clamp(i32::MIN as i64, i32::MAX as i64)
+            );
+            if exact > i32::MAX as i64 || exact < i32::MIN as i64 {
+                assert_eq!(cpu.mach, 1);
+            } else {
+                assert_eq!(cpu.mach, init_mach);
+            }
+        } else {
+            let mac = (((init_mach as u64) << 32) | (init_macl as u64)) as i64;
+            let got = (((cpu.mach as u64) << 32) | (cpu.macl as u64)) as i64;
+            assert_eq!(got, mac.wrapping_add(prod));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn verify_mac_l_saturation() {
+        let mut cpu = Cpu::new();
+        let sat: bool = kani::any();
+        cpu.sr = if sat { SR_S } else { 0 };
+        let init_mach: u32 = kani::any();
+        let init_macl: u32 = kani::any();
+        cpu.mach = init_mach;
+        cpu.macl = init_macl;
+
+        let a32: i32 = kani::any();
+        let b32: i32 = kani::any();
+        cpu.mac_l_acc(a32, b32);
+
+        let got_l = (((cpu.mach as u64) << 32) | (cpu.macl as u64)) as i64;
+        if sat {
+            const MIN_48: i64 = -(1i64 << 47);
+            const MAX_48: i64 = (1i64 << 47) - 1;
+            // Always clamped strictly within signed 48-bit range and no intermediate overflow.
+            assert!((MIN_48..=MAX_48).contains(&got_l));
+            // Sign-extended upper 16 bits of MACH must match bit 47.
+            let upper16 = (cpu.mach >> 16) as u16;
+            assert_eq!(upper16, if got_l < 0 { 0xFFFF } else { 0x0000 });
+        }
+    }
+
+    #[kani::proof]
+    fn verify_div0s_and_div1_step_invariant() {
+        let mut cpu = Cpu::new();
+        let rn: u32 = kani::any();
+        let rm: u32 = kani::any();
+        let sr_in: u32 = kani::any();
+        cpu.r[0] = rn;
+        cpu.r[1] = rm;
+        cpu.sr = sr_in;
+
+        // DIV0S sets Q = sign(Rn), M = sign(Rm), T = Q ^ M, preserving all other SR bits.
+        cpu.div0s(0, 1);
+        assert_eq!(
+            cpu.sr & !(SR_Q | SR_M | SR_T),
+            sr_in & !(SR_Q | SR_M | SR_T)
+        );
+        assert_eq!((cpu.sr & SR_Q) != 0, (rn & 0x8000_0000) != 0);
+        assert_eq!((cpu.sr & SR_M) != 0, (rm & 0x8000_0000) != 0);
+        assert_eq!(cpu.t_bit(), ((rn ^ rm) & 0x8000_0000) != 0);
+
+        // DIV1 single-step algebraic invariant (exact SH-4 non-restoring step):
+        // Let signed 33-bit remainder R_in = (if old_Q { -1 } else { 0 }) * 2^32 + rn_shifted
+        // where rn_shifted = (rn << 1) | old_T.
+        // Wait: on SH-4, when old_Q == M we subtract Rm; when old_Q != M we add Rm.
+        // In both cases, post-step T == (new_Q == M) and other SR bits are untouched.
+        let sr_before = kani::any();
+        cpu.sr = sr_before;
+        cpu.r[0] = rn;
+        cpu.r[1] = rm;
+        let old_q = (sr_before & SR_Q) != 0;
+        let mb = (sr_before & SR_M) != 0;
+        let old_t = (sr_before & SR_T) != 0;
+
+        cpu.div1(0, 1);
+
+        assert_eq!(cpu.sr & !(SR_Q | SR_T), sr_before & !(SR_Q | SR_T));
+        let new_q = (cpu.sr & SR_Q) != 0;
+        assert_eq!(cpu.t_bit(), new_q == mb);
+        let shifted = (rn << 1) | if old_t { 1 } else { 0 };
+        if old_q == mb {
+            assert_eq!(cpu.r[0], shifted.wrapping_sub(rm));
+        } else {
+            assert_eq!(cpu.r[0], shifted.wrapping_add(rm));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_div1_non_restoring_inductive_invariant() {
+        // Inductive proof that DIV0U + 32x(ROTCL + DIV1) + ROTCL computes exact
+        // unsigned Euclidean division for all 32-bit dividends and divisors 0 < d < 2^31:
+        //
+        // Loop invariant after k steps (M = 0):
+        //   r_signed = (rn as i64) - if Q { 1 << 32 } else { 0 }
+        //   -d <= r_signed < d   and   Q == (r_signed < 0)
+        //   P_k = (q_k + Q) * d + r_signed
+        //
+        // Here we verify the inductive step for ANY valid (d, r_signed, next_bit):
+        // after shifting next_bit into rn and running DIV1, the post-state preserves
+        //   -d <= r_signed' < d,  Q' == (r_signed' < 0),  T' == !Q',
+        //   and  r_signed' = 2*r_signed + next_bit + (if Q { d } else { -d }),
+        // which algebraically implies P_{k+1} = (q_{k+1} + Q') * d + r_signed'
+        // with q_{k+1} = 2*q_k + T'. At k=32, adding d when Q=1 yields rem in [0, d).
+        let d: u32 = kani::any();
+        kani::assume(d > 0 && (d & 0x8000_0000) == 0);
+        let d64 = d as i64;
+
+        let r_signed: i64 = kani::any();
+        kani::assume(r_signed >= -d64 && r_signed < d64);
+        let old_q = r_signed < 0;
+        let next_bit: bool = kani::any();
+
+        let mut cpu = Cpu::new();
+        cpu.sr = if old_q { SR_Q } else { 0 } | if next_bit { SR_T } else { 0 };
+        cpu.r[1] = d;
+        cpu.r[2] = if old_q {
+            (r_signed + (1i64 << 32)) as u32
+        } else {
+            r_signed as u32
+        };
+
+        cpu.div1(2, 1);
+
+        let new_q = (cpu.sr & SR_Q) != 0;
+        let new_t = cpu.t_bit();
+        let r_next = (cpu.r[2] as i64) - if new_q { 1i64 << 32 } else { 0 };
+        let expected_r_next =
+            2 * r_signed + if next_bit { 1 } else { 0 } + if old_q { d64 } else { -d64 };
+
+        assert_eq!(r_next, expected_r_next);
+        assert!(r_next >= -d64 && r_next < d64);
+        assert_eq!(new_q, r_next < 0);
+        assert_eq!(new_t, !new_q);
+
+        // Final remainder restoration check: if new_q, adding d lands strictly in [0, d).
+        let restored_rem = if new_q {
+            cpu.r[2].wrapping_add(d)
+        } else {
+            cpu.r[2]
+        };
+        assert!(restored_rem < d);
+        assert_eq!(restored_rem as i64, r_next + if new_q { d64 } else { 0 });
+    }
+
+    #[kani::proof]
+    fn verify_set_sr_bank_swap_involution() {
+        let mut cpu = Cpu::new();
+        let r_init: [u32; 8] = kani::any();
+        let rb_init: [u32; 8] = kani::any();
+        cpu.r[..8].copy_from_slice(&r_init);
+        cpu.r_bank = rb_init;
+        let orig_sr = cpu.sr;
+
+        let sr1: u32 = kani::any();
+        cpu.set_sr(sr1);
+        assert_eq!(cpu.sr, sr1 & SR_VALID_MASK);
+
+        let flipped = Cpu::active_bank(orig_sr) != Cpu::active_bank(cpu.sr);
+        if flipped {
+            assert_eq!(&cpu.r[..8], &rb_init);
+            assert_eq!(cpu.r_bank, r_init);
+        } else {
+            assert_eq!(&cpu.r[..8], &r_init);
+            assert_eq!(cpu.r_bank, rb_init);
+        }
+
+        // Restoring original SR always restores original register banks.
+        cpu.set_sr(orig_sr);
+        assert_eq!(&cpu.r[..8], &r_init);
+        assert_eq!(cpu.r_bank, rb_init);
     }
 }
