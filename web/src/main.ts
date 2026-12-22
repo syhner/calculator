@@ -1,6 +1,5 @@
-import "./style.css";
 import initWasm, { Emulator } from "./wasm/calculator_wasm";
-import { buildPcKeyMap, type CalcKey, KEYPAD_ROWS } from "./keypad";
+import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
 import { LcdRenderer } from "./lcd";
 import {
   clearAllSaved,
@@ -21,8 +20,6 @@ async function main() {
 
   const canvas = document.getElementById("lcd-canvas") as HTMLCanvasElement;
   const lcdBezel = document.getElementById("lcd-bezel") as HTMLElement;
-  const keypadUpperEl = document.getElementById("keypad-upper") as HTMLElement;
-  const keypadLowerEl = document.getElementById("keypad-lower") as HTMLElement;
   const romInput = document.getElementById("rom-input") as HTMLInputElement;
   const romBadge = document.getElementById("rom-badge") as HTMLElement;
   const calcShell = document.getElementById("calc-shell") as HTMLElement;
@@ -81,15 +78,12 @@ async function main() {
     console.warn("IndexedDB restore skipped:", err);
   }
 
-  // Render interactive keypad from single source of truth
+  // Bind pointer handlers to the pre-rendered keypad buttons
+  const ac = new AbortController();
   const keyButtons = new Map<string, HTMLButtonElement>();
-  const makeKeyButton = (k: CalcKey, extraClass?: string): HTMLButtonElement => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = extraClass ? `key key-${k.variant} ${extraClass}` : `key key-${k.variant}`;
-    btn.textContent = k.label;
-    btn.dataset.keyId = k.id;
-    btn.title = k.pcKeys ? `Shortcut: ${k.pcKeys.join(", ")}` : k.label;
+  for (const k of ALL_KEYS) {
+    const btn = document.querySelector<HTMLButtonElement>(`[data-key-id="${k.id}"]`);
+    if (!btn) continue;
 
     const press = (e: PointerEvent) => {
       e.preventDefault();
@@ -102,67 +96,10 @@ async function main() {
       emu.set_key(k.row, k.col, false);
     };
 
-    btn.addEventListener("pointerdown", press);
-    btn.addEventListener("pointerup", release);
-    btn.addEventListener("pointercancel", release);
-
+    btn.addEventListener("pointerdown", press, { signal: ac.signal });
+    btn.addEventListener("pointerup", release, { signal: ac.signal });
+    btn.addEventListener("pointercancel", release, { signal: ac.signal });
     keyButtons.set(k.id, btn);
-    return btn;
-  };
-
-  for (const group of KEYPAD_ROWS) {
-    const section = document.createElement("div");
-    section.className = `key-grid key-grid-${group.section}`;
-
-    // In the top control block, render the 4 arrow keys as an authentic REPLAY D-pad
-    const navKeys = group.section === "top" ? group.keys.filter((k) => k.variant === "nav") : [];
-    const regularKeys =
-      group.section === "top" ? group.keys.filter((k) => k.variant !== "nav") : group.keys;
-
-    for (const k of regularKeys) {
-      const cell = document.createElement("div");
-      cell.className = "key-cell";
-      cell.style.gridColumn = String(k.gridCol);
-      cell.style.gridRow = String(k.gridRow);
-
-      if (k.shiftLabel || k.alphaLabel) {
-        const legend = document.createElement("div");
-        legend.className = k.shiftLabel && !k.alphaLabel ? "key-legend centered" : "key-legend";
-        const shiftSpan = document.createElement("span");
-        shiftSpan.className = "legend-shift";
-        shiftSpan.textContent = k.shiftLabel ?? "";
-        const alphaSpan = document.createElement("span");
-        alphaSpan.className = "legend-alpha";
-        alphaSpan.textContent = k.alphaLabel ?? "";
-        if (k.shiftLabel && !k.alphaLabel) {
-          legend.append(shiftSpan);
-        } else {
-          legend.append(shiftSpan, alphaSpan);
-        }
-        cell.appendChild(legend);
-      }
-
-      cell.appendChild(makeKeyButton(k));
-      section.appendChild(cell);
-    }
-
-    if (navKeys.length === 4) {
-      const dpad = document.createElement("div");
-      dpad.className = "replay-dpad";
-      dpad.setAttribute("aria-label", "REPLAY directional pad");
-      const label = document.createElement("span");
-      label.className = "replay-center";
-      label.textContent = "REPLAY";
-      dpad.appendChild(label);
-      for (const k of navKeys) {
-        dpad.appendChild(makeKeyButton(k, `dpad-${k.id}`));
-      }
-      section.appendChild(dpad);
-    }
-
-    const targetContainer =
-      group.section === "fn" || group.section === "top" ? keypadUpperEl : keypadLowerEl;
-    targetContainer.appendChild(section);
   }
 
   // Physical keyboard bindings
@@ -404,11 +341,14 @@ async function main() {
     rafId = requestAnimationFrame(frame);
   }
 
-  // Prevent duplicate animation loops during Vite HMR
+  // Prevent duplicate animation loops and key listeners during Vite HMR
   const hot = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;
-  hot?.dispose(() => cancelAnimationFrame(rafId));
+  hot?.dispose(() => {
+    cancelAnimationFrame(rafId);
+    ac.abort();
+  });
 
-  refreshLcd(true);
+  syncBacklight(true);
   rafId = requestAnimationFrame(frame);
 }
 

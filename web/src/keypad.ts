@@ -124,3 +124,64 @@ export function buildPcKeyMap(): Map<string, CalcKey> {
   }
   return map;
 }
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderKeyButtonHtml(k: CalcKey, extraClass?: string): string {
+  const cls = extraClass ? `key key-${k.variant} ${extraClass}` : `key key-${k.variant}`;
+  const title = k.pcKeys ? `Shortcut: ${k.pcKeys.join(", ")}` : k.label;
+  return `<button type="button" class="${cls}" data-key-id="${escapeHtml(k.id)}" title="${escapeHtml(title)}">${escapeHtml(k.label)}</button>`;
+}
+
+/**
+ * Renders the upper and lower keypad HTML from KEYPAD_ROWS so Vite can inline it
+ * into index.html before first paint (avoiding layout flash while WASM/IndexedDB load).
+ */
+export function renderKeypadHtml(): { upper: string; lower: string } {
+  const upperParts: string[] = [];
+  const lowerParts: string[] = [];
+
+  for (const group of KEYPAD_ROWS) {
+    // In the top control block, render the 4 arrow keys as an authentic REPLAY D-pad
+    const navKeys = group.section === "top" ? group.keys.filter((k) => k.variant === "nav") : [];
+    const regularKeys =
+      group.section === "top" ? group.keys.filter((k) => k.variant !== "nav") : group.keys;
+
+    const cells: string[] = [];
+    for (const k of regularKeys) {
+      let legendHtml = "";
+      if (k.shiftLabel || k.alphaLabel) {
+        const centered = Boolean(k.shiftLabel && !k.alphaLabel);
+        const cls = centered ? "key-legend centered" : "key-legend";
+        const shiftSpan = `<span class="legend-shift">${escapeHtml(k.shiftLabel ?? "")}</span>`;
+        const alphaSpan = `<span class="legend-alpha">${escapeHtml(k.alphaLabel ?? "")}</span>`;
+        legendHtml = `<div class="${cls}">${centered ? shiftSpan : shiftSpan + alphaSpan}</div>`;
+      }
+      cells.push(
+        `<div class="key-cell" style="grid-column:${k.gridCol};grid-row:${k.gridRow}">${legendHtml}${renderKeyButtonHtml(k)}</div>`,
+      );
+    }
+
+    if (navKeys.length === 4) {
+      const navHtml = navKeys.map((k) => renderKeyButtonHtml(k, `dpad-${k.id}`)).join("");
+      cells.push(
+        `<div class="replay-dpad" aria-label="REPLAY directional pad"><span class="replay-center">REPLAY</span>${navHtml}</div>`,
+      );
+    }
+
+    const sectionHtml = `<div class="key-grid key-grid-${group.section}">${cells.join("")}</div>`;
+    if (group.section === "fn" || group.section === "top") {
+      upperParts.push(sectionHtml);
+    } else {
+      lowerParts.push(sectionHtml);
+    }
+  }
+
+  return { upper: upperParts.join(""), lower: lowerParts.join("") };
+}
