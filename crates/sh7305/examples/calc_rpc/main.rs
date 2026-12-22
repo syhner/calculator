@@ -16,8 +16,7 @@
 //!   cargo run --release -p sh7305 --example calc_rpc -- selftest
 //!   cargo run --release -p sh7305 --example calc_rpc -- quit
 
-#[path = "../common/asm.rs"]
-mod asm;
+use sh7305::asm;
 mod emu_harness;
 mod fuzz;
 #[path = "../common/g1a.rs"]

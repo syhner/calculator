@@ -2,7 +2,26 @@
 
 use sh7305::Machine;
 use sh7305::lcd::{LCD_HEIGHT, LCD_VISIBLE_COLS};
+use sh7305::rom_dumper::{DUMPER_FLASH_SIZE, DUMPER_LOAD_ADDR, build_rom_dumper_stub};
 use wasm_bindgen::prelude::*;
+
+/// Returns the read-only SH-4A ROM dumper stub loaded into RAM via Casio Protocol 7.00 `0x56`.
+#[wasm_bindgen]
+pub fn rom_dumper_stub() -> Vec<u8> {
+    build_rom_dumper_stub()
+}
+
+/// Uncached P2 RAM load/start address for `rom_dumper_stub()`.
+#[wasm_bindgen]
+pub fn rom_dumper_load_addr() -> u32 {
+    DUMPER_LOAD_ADDR
+}
+
+/// Expected NOR flash ROM size in bytes (4 MiB for SH7305 fx-9860GII).
+#[wasm_bindgen]
+pub fn rom_dumper_flash_size() -> u32 {
+    DUMPER_FLASH_SIZE
+}
 
 #[wasm_bindgen]
 pub struct Emulator {

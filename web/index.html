@@ -21,6 +21,13 @@
             Load ROM
             <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
           </label>
+          <button
+            id="btn-usb-dump"
+            class="btn"
+            title="Extract ROM directly from a connected fx-9860GII over USB"
+          >
+            Extract ROM (USB)
+          </button>
           <button id="btn-test-rom" class="btn" title="Switch back to built-in SH-4A test ROM">
             Test ROM
           </button>
@@ -49,7 +56,7 @@
             <div class="keypad-lower" id="keypad-lower"></div>
           </div>
           <p class="hint">
-            Drop a ROM file onto the calculator or click <strong>Load ROM</strong>. Press <strong>SHIFT + OPTN</strong> (or <code>s</code> then <code>o</code>) for the hardware backlight.
+            Drop a ROM file, click <strong>Load ROM</strong>, or <strong>Extract ROM (USB)</strong> from your calculator. Press <strong>SHIFT + OPTN</strong> (or <code>s</code> then <code>o</code>) for the backlight.
           </p>
         </section>
 
@@ -87,6 +94,62 @@
         </aside>
       </main>
     </div>
+
+    <dialog id="usb-modal" class="modal" aria-labelledby="usb-modal-title">
+      <div class="modal-header">
+        <h2 id="usb-modal-title">Extract ROM over USB</h2>
+        <button id="usb-close" class="icon-btn" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="usb-unsupported" class="usb-banner warn hidden">
+          WebUSB is unavailable in this browser. Open this app in Chrome, Edge, or Brave (over HTTPS or <code>localhost</code>) to extract a ROM over USB.
+        </div>
+
+        <ol class="usb-steps">
+          <li>Connect your <strong>fx-9860GII</strong> via mini-USB.</li>
+          <li>
+            Open <strong>LINK</strong> and press <strong>F2 (RECV)</strong> so the calculator shows
+            <code>Receiving...</code> (or press <strong>F1 (DataTrans)</strong> if the USB popup appears on plug-in).
+          </li>
+          <li>Click <strong>Connect &amp; Extract ROM</strong> and select the Casio device.</li>
+        </ol>
+
+        <p class="usb-note">
+          Read-only RAM transfer — never writes to your calculator's flash or storage memory. Extracted ROM data stays strictly in your browser.
+        </p>
+
+        <div id="usb-progress-wrap" class="usb-progress-wrap hidden">
+          <div class="usb-status-row">
+            <span id="usb-status" class="usb-status">Ready</span>
+            <span id="usb-device-pill" class="badge user-rom hidden"></span>
+          </div>
+          <div class="usb-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="usb-bar-fill" class="usb-bar-fill"></div>
+          </div>
+          <div id="usb-metrics" class="usb-metrics"></div>
+        </div>
+
+        <div id="usb-error" class="usb-banner error hidden"></div>
+        <div id="usb-success" class="usb-banner ok hidden"></div>
+      </div>
+
+      <div class="modal-footer">
+        <div class="modal-footer-left">
+          <button id="usb-resume" class="btn-link" type="button" title="Use if calculator already shows SH7305 ROM DUMP">
+            Already on <code>SH7305 ROM DUMP</code> screen?
+          </button>
+        </div>
+        <div class="modal-footer-actions">
+          <button id="usb-cancel" class="btn hidden" type="button">Cancel</button>
+          <button id="usb-reconnect" class="btn primary hidden" type="button">Reconnect &amp; Stream ROM</button>
+          <button id="usb-download" class="btn primary hidden" type="button">Download .rom</button>
+          <button id="usb-done" class="btn hidden" type="button">Done</button>
+          <button id="usb-start" class="btn primary" type="button">Connect &amp; Extract ROM</button>
+        </div>
+      </div>
+    </dialog>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

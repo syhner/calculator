@@ -6,8 +6,7 @@
 //!   cargo run --release -p sh7305 --example probe_tool -- diff <real_probe.bin> <emu_probe.bin>
 //!   cargo run --release -p sh7305 --example probe_tool -- dump <probe.bin>
 
-#[path = "../common/asm.rs"]
-mod asm;
+use sh7305::asm;
 mod builder;
 #[path = "../common/g1a.rs"]
 mod g1a;

@@ -1,5 +1,6 @@
 //! SH7305 (fx-9860GII SH-4A) hardware emulator core.
 
+pub mod asm;
 pub mod bcd;
 pub mod bus;
 pub mod cache;
@@ -13,6 +14,7 @@ pub mod gpio;
 pub mod intc;
 pub mod keysc;
 pub mod lcd;
+pub mod rom_dumper;
 pub mod rtc;
 pub mod scif;
 pub mod state;

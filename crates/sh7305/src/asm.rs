@@ -27,6 +27,13 @@ pub struct Asm {
 }
 
 #[allow(dead_code)]
+impl Default for Asm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
 impl Asm {
     /// Creates an assembler with explicit literal-pool flushing (`flush_lits` / `flush_lits_raw`).
     pub fn new() -> Self {
@@ -276,6 +283,12 @@ impl Asm {
     pub fn or_imm_r0(&mut self, imm: u8) {
         self.emit(0xCB00 | (imm as u16));
     }
+    pub fn xor_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x200A | (rn << 8) | (rm << 4));
+    }
+    pub fn not_reg(&mut self, rm: u16, rn: u16) {
+        self.emit(0x6007 | (rn << 8) | (rm << 4));
+    }
     pub fn tst_reg(&mut self, rm: u16, rn: u16) {
         self.emit(0x2008 | (rn << 8) | (rm << 4));
     }
@@ -387,6 +400,18 @@ impl Asm {
     }
     pub fn mov_l_store(&mut self, rm: u16, rn: u16) {
         self.emit(0x2002 | (rn << 8) | (rm << 4));
+    }
+    pub fn mov_b_load_r0(&mut self, rm: u16, rn: u16) {
+        self.emit(0x000C | (rn << 8) | (rm << 4));
+    }
+    pub fn mov_b_store_r0(&mut self, rm: u16, rn: u16) {
+        self.emit(0x0004 | (rn << 8) | (rm << 4));
+    }
+    pub fn mov_l_load_r0(&mut self, rm: u16, rn: u16) {
+        self.emit(0x000E | (rn << 8) | (rm << 4));
+    }
+    pub fn mov_l_store_r0(&mut self, rm: u16, rn: u16) {
+        self.emit(0x0006 | (rn << 8) | (rm << 4));
     }
     pub fn mov_l_push(&mut self, rm: u16, rn: u16) {
         self.emit(0x2006 | (rn << 8) | (rm << 4));

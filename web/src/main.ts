@@ -1,4 +1,9 @@
-import initWasm, { Emulator } from "./wasm/calculator_wasm";
+import initWasm, {
+  Emulator,
+  rom_dumper_flash_size,
+  rom_dumper_load_addr,
+  rom_dumper_stub,
+} from "./wasm/calculator_wasm";
 import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
 import { LcdRenderer } from "./lcd";
 import {
@@ -10,6 +15,17 @@ import {
   replaceRom,
   saveSnapshot,
 } from "./storage";
+import {
+  hexUpper,
+  isWebUsbSupported,
+  requestCasioDevice,
+  streamRomFromStub,
+  uploadRomDumperStub,
+  waitForAutoReconnect,
+  type CalcDeviceInfo,
+  type DumpProgress,
+  type DumpResult,
+} from "./usb-dump";
 
 // Cap per-frame delta so backgrounded tabs don't cause giant catch-up bursts
 const MAX_FRAME_DT_MS = 50;
@@ -31,6 +47,7 @@ async function main() {
   const dbgMmio = document.getElementById("dbg-mmio") as HTMLElement;
   const btnPause = document.getElementById("dbg-pause") as HTMLButtonElement;
   const btnBacklight = document.getElementById("btn-backlight") as HTMLButtonElement;
+  const usbModal = document.getElementById("usb-modal") as HTMLDialogElement;
 
   const lcd = new LcdRenderer(canvas);
   let paused = false;
@@ -107,7 +124,7 @@ async function main() {
   const activePcKeys = new Map<string, CalcKey>();
 
   window.addEventListener("keydown", (e) => {
-    if (document.activeElement instanceof HTMLInputElement) return;
+    if (usbModal.open || document.activeElement instanceof HTMLInputElement) return;
     const mapped = pcKeyMap.get(e.key);
     if (!mapped) return;
     e.preventDefault();
@@ -131,19 +148,23 @@ async function main() {
     activePcKeys.clear();
   });
 
-  // ROM loading (file picker & drag-and-drop)
-  async function loadRomFile(file: File) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    currentRomName = file.name;
+  // ROM loading (file picker, drag-and-drop, and USB extraction)
+  async function loadRomBytes(name: string, bytes: Uint8Array) {
+    currentRomName = name;
     emu.load_rom(bytes);
     syncRtcFromHost();
-    romBadge.textContent = file.name;
+    romBadge.textContent = name;
     romBadge.classList.add("user-rom");
-    await runExclusiveStorageOp(() => replaceRom(file.name, bytes)).catch((err) =>
+    await runExclusiveStorageOp(() => replaceRom(name, bytes)).catch((err) =>
       console.warn(err),
     );
     refreshLcd(true);
     refreshDebugger();
+  }
+
+  async function loadRomFile(file: File) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    await loadRomBytes(file.name, bytes);
   }
 
   romInput.addEventListener("change", () => {
@@ -173,6 +194,282 @@ async function main() {
     romBadge.classList.remove("user-rom");
     refreshLcd(true);
     refreshDebugger();
+  });
+
+  // USB ROM Extractor modal
+  const usbUnsupported = document.getElementById("usb-unsupported") as HTMLElement;
+  const usbProgressWrap = document.getElementById("usb-progress-wrap") as HTMLElement;
+  const usbStatus = document.getElementById("usb-status") as HTMLElement;
+  const usbDevicePill = document.getElementById("usb-device-pill") as HTMLElement;
+  const usbBar = usbProgressWrap.querySelector<HTMLElement>(".usb-bar")!;
+  const usbBarFill = document.getElementById("usb-bar-fill") as HTMLElement;
+  const usbMetrics = document.getElementById("usb-metrics") as HTMLElement;
+  const usbError = document.getElementById("usb-error") as HTMLElement;
+  const usbSuccess = document.getElementById("usb-success") as HTMLElement;
+  const btnUsbStart = document.getElementById("usb-start") as HTMLButtonElement;
+  const btnUsbReconnect = document.getElementById("usb-reconnect") as HTMLButtonElement;
+  const btnUsbResume = document.getElementById("usb-resume") as HTMLButtonElement;
+  const btnUsbCancel = document.getElementById("usb-cancel") as HTMLButtonElement;
+  const btnUsbDownload = document.getElementById("usb-download") as HTMLButtonElement;
+  const btnUsbDone = document.getElementById("usb-done") as HTMLButtonElement;
+  const btnUsbClose = document.getElementById("usb-close") as HTMLButtonElement;
+
+  let usbAbort: AbortController | null = null;
+  let usbPendingInfo: CalcDeviceInfo | undefined;
+  let lastDumpResult: DumpResult | null = null;
+
+  function formatBytes(n: number): string {
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+    return `${n} B`;
+  }
+
+  function formatUsbError(err: unknown): string {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/No device selected/i.test(msg)) {
+      return "No calculator selected. Connect via USB, open LINK → F2 (RECV), and try again.";
+    }
+    if (/Access denied|Unable to claim interface|SecurityError/i.test(msg)) {
+      return `${msg}. Close any other calculator tools (FA-124 / Cahute). On Linux, add a udev rule for 07cf:6101; on Windows, bind WinUSB via Zadig.`;
+    }
+    return msg;
+  }
+
+  function setUsbUiState(
+    mode: "idle" | "busy" | "reconnect" | "done" | "error",
+    errorText?: string,
+  ) {
+    const supported = isWebUsbSupported();
+    usbUnsupported.classList.toggle("hidden", supported);
+    btnUsbStart.disabled = !supported;
+    btnUsbResume.disabled = !supported;
+
+    btnUsbStart.classList.toggle("hidden", mode !== "idle" && mode !== "error");
+    btnUsbResume.classList.toggle("hidden", mode !== "idle" && mode !== "error");
+    btnUsbCancel.classList.toggle("hidden", mode !== "busy" && mode !== "reconnect");
+    btnUsbReconnect.classList.toggle("hidden", mode !== "reconnect");
+    btnUsbDownload.classList.toggle("hidden", mode !== "done");
+    btnUsbDone.classList.toggle("hidden", mode !== "done");
+
+    if (mode === "idle") {
+      usbProgressWrap.classList.add("hidden");
+      usbError.classList.add("hidden");
+      usbSuccess.classList.add("hidden");
+      usbDevicePill.classList.add("hidden");
+      usbBarFill.style.width = "0%";
+      usbBar.setAttribute("aria-valuenow", "0");
+      usbMetrics.textContent = "";
+    } else if (mode === "busy" || mode === "reconnect") {
+      usbProgressWrap.classList.remove("hidden");
+      usbError.classList.add("hidden");
+      usbSuccess.classList.add("hidden");
+    } else if (mode === "error") {
+      usbError.textContent = errorText ?? "USB ROM extraction failed.";
+      usbError.classList.remove("hidden");
+      usbSuccess.classList.add("hidden");
+    } else if (mode === "done") {
+      usbProgressWrap.classList.remove("hidden");
+      usbError.classList.add("hidden");
+      usbSuccess.classList.remove("hidden");
+    }
+  }
+
+  function updateUsbProgress(p: DumpProgress) {
+    usbStatus.textContent = p.message;
+    if (p.deviceInfo) {
+      const label = p.deviceInfo.osVersion
+        ? `${p.deviceInfo.model} · OS ${p.deviceInfo.osVersion}`
+        : p.deviceInfo.model;
+      usbDevicePill.textContent = label;
+      usbDevicePill.classList.remove("hidden");
+    }
+    const pct = p.bytesTotal > 0 ? Math.min(100, Math.round((p.bytesDone / p.bytesTotal) * 100)) : 0;
+    usbBarFill.style.width = `${pct}%`;
+    usbBar.setAttribute("aria-valuenow", String(pct));
+
+    if (p.phase === "streaming" && p.bytesTotal > 0) {
+      const speed = p.bytesPerSec > 0 ? ` · ${formatBytes(p.bytesPerSec)}/s` : "";
+      usbMetrics.textContent = `${formatBytes(p.bytesDone)} / ${formatBytes(p.bytesTotal)} (${pct}%)${speed}`;
+    } else if (p.phase === "uploading" && p.bytesTotal > 0) {
+      usbMetrics.textContent = `RAM stub ${formatBytes(p.bytesDone)} / ${formatBytes(p.bytesTotal)}`;
+    } else if (p.phase === "done") {
+      usbMetrics.textContent = `${formatBytes(p.bytesTotal)} (100%)`;
+    } else {
+      usbMetrics.textContent = "";
+    }
+  }
+
+  async function finishDumpStream(result: DumpResult) {
+    lastDumpResult = result;
+    await loadRomBytes(result.filename, result.bytes);
+    usbSuccess.textContent = `Loaded ${result.filename} (${formatBytes(result.bytes.length)}, CRC32 ${hexUpper(result.crc32, 8)}) into the emulator and saved locally. You can also download a copy below.`;
+    setUsbUiState("done");
+  }
+
+  async function runStreamStage(device: Parameters<typeof streamRomFromStub>[0]) {
+    usbAbort = new AbortController();
+    setUsbUiState("busy");
+    try {
+      const result = await streamRomFromStub(
+        device,
+        rom_dumper_flash_size(),
+        updateUsbProgress,
+        usbPendingInfo,
+        usbAbort.signal,
+      );
+      await finishDumpStream(result);
+    } catch (err) {
+      if (usbAbort.signal.aborted) {
+        setUsbUiState("idle");
+      } else {
+        setUsbUiState("error", formatUsbError(err));
+      }
+    } finally {
+      usbAbort = null;
+    }
+  }
+
+  document.getElementById("btn-usb-dump")!.addEventListener("click", () => {
+    lastDumpResult = null;
+    usbPendingInfo = undefined;
+    setUsbUiState("idle");
+    usbModal.showModal();
+  });
+
+  btnUsbStart.addEventListener("click", async () => {
+    lastDumpResult = null;
+    usbPendingInfo = undefined;
+    let device;
+    try {
+      device = await requestCasioDevice();
+    } catch (err) {
+      setUsbUiState("error", formatUsbError(err));
+      return;
+    }
+
+    const abort = new AbortController();
+    usbAbort = abort;
+    setUsbUiState("busy");
+
+    try {
+      const stub = rom_dumper_stub();
+      const loadAddr = rom_dumper_load_addr();
+      const info = await uploadRomDumperStub(
+        device,
+        stub,
+        loadAddr,
+        updateUsbProgress,
+        abort.signal,
+      );
+      usbPendingInfo = info;
+
+      updateUsbProgress({
+        phase: "reconnecting",
+        message: "RAM dumper started on calculator. Waiting for USB reconnect…",
+        bytesDone: 0,
+        bytesTotal: rom_dumper_flash_size(),
+        bytesPerSec: 0,
+        deviceInfo: info,
+      });
+
+      const reconnected = await waitForAutoReconnect(device, 3500, abort.signal);
+      let streamed = false;
+      if (reconnected) {
+        try {
+          const result = await streamRomFromStub(
+            reconnected,
+            rom_dumper_flash_size(),
+            updateUsbProgress,
+            info,
+            abort.signal,
+          );
+          await finishDumpStream(result);
+          streamed = true;
+        } catch (reconnectErr) {
+          if (abort.signal.aborted) throw reconnectErr;
+          console.warn("Auto-reconnect stream attempt fell back to manual picker:", reconnectErr);
+        }
+      }
+      if (!streamed) {
+        updateUsbProgress({
+          phase: "awaiting_reconnect",
+          message:
+            "Calculator is running SH7305 ROM DUMP. Click Reconnect & Stream ROM to grant access to the re-enumerated USB device.",
+          bytesDone: 0,
+          bytesTotal: rom_dumper_flash_size(),
+          bytesPerSec: 0,
+          deviceInfo: info,
+        });
+        setUsbUiState("reconnect");
+      }
+    } catch (err) {
+      if (abort.signal.aborted) {
+        setUsbUiState("idle");
+      } else {
+        setUsbUiState("error", formatUsbError(err));
+      }
+    } finally {
+      if (usbAbort === abort) usbAbort = null;
+    }
+  });
+
+  const handleManualStreamClick = async (keepReconnectMode: boolean) => {
+    let device;
+    try {
+      device = await requestCasioDevice();
+    } catch (err) {
+      if (keepReconnectMode) {
+        usbError.textContent = formatUsbError(err);
+        usbError.classList.remove("hidden");
+        setUsbUiState("reconnect");
+        usbError.classList.remove("hidden");
+      } else {
+        setUsbUiState("error", formatUsbError(err));
+      }
+      return;
+    }
+    await runStreamStage(device);
+  };
+
+  btnUsbReconnect.addEventListener("click", () => void handleManualStreamClick(true));
+  btnUsbResume.addEventListener("click", () => void handleManualStreamClick(false));
+
+  btnUsbCancel.addEventListener("click", () => {
+    usbAbort?.abort();
+    usbAbort = null;
+    setUsbUiState("idle");
+  });
+
+  btnUsbDownload.addEventListener("click", () => {
+    if (!lastDumpResult) return;
+    const blob = new Blob([lastDumpResult.bytes as BlobPart], {
+      type: "application/octet-stream",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = lastDumpResult.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  const closeUsbModal = () => {
+    if (usbAbort) {
+      usbAbort.abort();
+      usbAbort = null;
+    }
+    usbModal.close();
+  };
+
+  btnUsbClose.addEventListener("click", closeUsbModal);
+  btnUsbDone.addEventListener("click", closeUsbModal);
+  usbModal.addEventListener("cancel", () => {
+    if (usbAbort) {
+      usbAbort.abort();
+      usbAbort = null;
+    }
   });
 
   btnBacklight.addEventListener("click", () => {
