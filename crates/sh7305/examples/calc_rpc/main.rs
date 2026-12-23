@@ -23,6 +23,7 @@ mod fuzz;
 mod g1a;
 mod probes;
 mod protocol;
+mod put_file;
 mod rpc_g1a;
 mod usb_client;
 
@@ -219,6 +220,25 @@ fn main() {
             });
             c.quit().expect("QUIT");
             println!("Sent QUIT to @RPC.");
+        }
+        "put-file" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "Usage: calc_rpc put-file <local_path> <REMOTE.G1A> [--emu-rom <rom.bin>]"
+                );
+                process::exit(1);
+            }
+            let local_path = &args[2];
+            let remote_name = &args[3];
+            let emu_rom = args
+                .windows(2)
+                .find(|w| w[0] == "--emu-rom")
+                .map(|w| w[1].as_str());
+            if let Some(rom) = emu_rom {
+                put_file::run_put_file_emu(local_path, remote_name, rom);
+            } else {
+                put_file::run_put_file_usb(local_path, remote_name);
+            }
         }
         "probe" => {
             let suite = args.get(2).map(String::as_str).unwrap_or("cmt-gpio");
