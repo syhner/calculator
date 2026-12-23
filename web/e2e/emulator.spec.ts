@@ -156,7 +156,7 @@ test.describe("SH7305 Calculator Web App E2E", () => {
     assertNoErrors();
   });
 
-  test("captures auto-rewind snapshots and rewinds cleanly via button and timeline", async ({
+  test("captures display-change and key checkpoints and rewinds cleanly via button and timeline", async ({
     page,
   }) => {
     const assertNoErrors = attachErrorGuard(page);
@@ -167,10 +167,10 @@ test.describe("SH7305 Calculator Web App E2E", () => {
     const rewindBadge = page.locator("#rewind-badge");
 
     await expect(btnRewind).toBeEnabled();
-    // Wait until at least 2 checkpoints exist (init + first 500ms auto-snapshot)
+    // Animated Test ROM (moving TMU0 bar) captures a throttled ~1s "display" checkpoint
     await expect
       .poll(async () => Number((await rewindBadge.textContent()) ?? "0"), {
-        message: "Expected worker to capture auto-rewind checkpoints",
+        message: "Expected animated Test ROM to capture display-change rewind checkpoints",
       })
       .toBeGreaterThanOrEqual(2);
 
@@ -178,10 +178,14 @@ test.describe("SH7305 Calculator Web App E2E", () => {
     await btnRewind.click();
     await expect(page.locator("#toast")).toContainText("Rewound to");
 
-    // Wait for another auto-snapshot and exercise the Rewind Timeline modal
+    // Pressing a key captures a pre-action "key" checkpoint immediately
+    const countBeforeKey = Number((await rewindBadge.textContent()) ?? "0");
+    await page.keyboard.press("7");
     await expect
-      .poll(async () => Number((await rewindBadge.textContent()) ?? "0"))
-      .toBeGreaterThanOrEqual(2);
+      .poll(async () => Number((await rewindBadge.textContent()) ?? "0"), {
+        message: "Expected keypress to capture a key checkpoint",
+      })
+      .toBeGreaterThan(countBeforeKey);
 
     await page.locator("#btn-more").click();
     await page.locator("#btn-rewind-timeline").click();
@@ -190,6 +194,7 @@ test.describe("SH7305 Calculator Web App E2E", () => {
     await expect(rewindModal).toHaveAttribute("open", "");
     await expect(page.locator("#rewind-slider")).toBeEnabled();
     await expect(page.locator("#rewind-count-label")).toContainText("checkpoint");
+    await expect(page.locator("#rewind-meta")).toContainText(/key press|display change/);
 
     await page.locator("#rewind-jump").click();
     await expect(rewindModal).not.toHaveAttribute("open", "");
@@ -198,7 +203,7 @@ test.describe("SH7305 Calculator Web App E2E", () => {
     assertNoErrors();
   });
 
-  test("loads synthetic clean-room .g1a via HLE, rewinds, and saves/restores Save Slots", async ({
+  test("loads synthetic clean-room .g1a via HLE, avoids idle checkpoint spam, undoes keypress, and saves/restores Save Slots", async ({
     page,
   }) => {
     const assertNoErrors = attachErrorGuard(page);
@@ -228,12 +233,32 @@ test.describe("SH7305 Calculator Web App E2E", () => {
       })
       .toBe(true);
 
-    // Verify auto-rewind works in HLE mode
+    // Sitting idle on a static screen for >1s must NOT flood rewind checkpoints (stays at 1 = init)
+    await page.waitForTimeout(1300);
+    await expect(page.locator("#rewind-badge")).toHaveText("1");
+
+    // Pressing Enter records a pre-keypress "key" checkpoint (count -> 2) before printing "KEY"
+    await page.keyboard.press("Enter");
     await expect
-      .poll(async () => Number((await page.locator("#rewind-badge").textContent()) ?? "0"))
-      .toBeGreaterThanOrEqual(2);
+      .poll(async () => (await readLcdRegionStats(page, 0, 16, 128, 8)).darkCount, {
+        message: 'Expected Enter keypress to wake GetKey and print "KEY" on row 2',
+      })
+      .toBeGreaterThan(20);
+    await expect(page.locator("#rewind-badge")).toHaveText("2");
+
+    // Single Undo click immediately restores the pre-keypress "OK"-only state
     await page.locator("#btn-rewind").click();
-    await expect(page.locator("#toast")).toContainText("Rewound to");
+    await expect(page.locator("#toast")).toContainText("Rewound to key press");
+    await expect
+      .poll(async () => {
+        const row1 = await readLcdRegionStats(page, 0, 8, 128, 8);
+        const row2 = await readLcdRegionStats(page, 0, 16, 128, 8);
+        return row1.darkCount > 15 && row2.darkCount === 0;
+      }, {
+        message: 'Expected Undo to restore pre-keypress "OK" screen with blank row 2',
+      })
+      .toBe(true);
+    await expect(page.locator("#rewind-badge")).toHaveText("1");
 
     // Open Save Slots modal and create a named slot capturing the "OK"-only state
     await page.locator("#btn-load-rom").click();

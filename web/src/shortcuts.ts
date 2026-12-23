@@ -26,7 +26,7 @@ const PC_KEY_DISPLAY: Record<string, string> = {
 const GLOBAL_SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ["?"], label: "Toggle keyboard shortcuts" },
   { keys: ["Esc"], label: "Close open menu or dialog" },
-  { keys: ["Alt", "←"], label: "Rewind 0.5s" },
+  { keys: ["Alt", "←"], label: "Undo / Rewind" },
   { keys: ["⋯", "Macros"], label: "Record & replay keystroke macros" },
   { keys: ["⋯", "Virtual USB Host"], label: "Virtual VBUS, Protocol 7.00 & Mass Storage" },
   { keys: ["⋯", "Serial Link"], label: "SCIF0 tab-to-tab & WebSerial bridge" },

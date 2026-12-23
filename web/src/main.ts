@@ -549,6 +549,23 @@ async function main() {
     dbgPanel.updateRewindCount(count);
   };
 
+  const formatRewindLabel = (label: string): string => {
+    switch (label) {
+      case "key":
+        return "key press";
+      case "display":
+        return "display change";
+      case "step":
+        return "debug step";
+      case "init":
+        return "initial state";
+      case "manual":
+        return "manual";
+      default:
+        return label;
+    }
+  };
+
   const renderRewindEntryMeta = (status: RewindStatus, idx: number) => {
     rewindMeta.innerHTML = "";
     const entry: RewindEntryMeta | undefined = status.entries[idx];
@@ -563,7 +580,7 @@ async function main() {
 
     const secondary = document.createElement("div");
     secondary.className = "rewind-meta-secondary";
-    secondary.textContent = `${formatCycles(entry.cycles)} · ${entry.label} · ${formatBytes(entry.bytes)} (${formatBytes(status.totalBytes)} total)`;
+    secondary.textContent = `${formatCycles(entry.cycles)} · ${formatRewindLabel(entry.label)} · ${formatBytes(entry.bytes)} (${formatBytes(status.totalBytes)} total)`;
 
     rewindMeta.append(primary, secondary);
   };
@@ -615,7 +632,7 @@ async function main() {
         dbgPanel.refresh(true);
       }
       showToast(
-        `Rewound to ${formatRewindClock(res.entry.timestampMs)} (${formatCycles(res.entry.cycles)})`,
+        `Rewound to ${formatRewindLabel(res.entry.label)} · ${formatRewindClock(res.entry.timestampMs)} (${formatCycles(res.entry.cycles)})`,
         "ok",
       );
     } catch (err) {

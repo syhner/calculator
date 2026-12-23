@@ -1,8 +1,88 @@
 /**
- * Rolling in-memory savestate ring buffer for Time-Travel / Rewind and
- * Debugger Step-Back. Pure and dependency-free so it can run inside the
- * emulator Web Worker and be unit-tested in isolation.
+ * Rolling in-memory savestate ring buffer and display-change oscillation filter
+ * for History / Undo / Time-Travel Rewind and Debugger Step-Back. Pure and
+ * dependency-free so it can run inside the emulator Web Worker and be
+ * unit-tested in isolation.
  */
+
+export const DEFAULT_DISPLAY_HISTORY_SIZE = 4;
+
+/**
+ * Fast, deterministic 32-bit FNV-1a hash of a framebuffer byte slice.
+ */
+export function hashFramebuffer(framebuffer: Uint8Array): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < framebuffer.length; i++) {
+    hash ^= framebuffer[i]!;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Tracks a small LRU window of recently seen framebuffer hashes to distinguish
+ * genuine visual progress (animations, games, scrolling, graph renders) from
+ * static screens, 2-frame blinking cursors (`A <-> B`), and 3-4 frame static
+ * grayscale flicker (`A -> B -> C -> D -> A`).
+ */
+export class DisplayChangeTracker {
+  private readonly windowSize: number;
+  private recent: number[] = [];
+
+  constructor(windowSize = DEFAULT_DISPLAY_HISTORY_SIZE) {
+    this.windowSize = Math.max(1, Math.floor(windowSize));
+  }
+
+  /**
+   * Clears history and optionally seeds the window with the current framebuffer
+   * (e.g. after load, rewind, or keypress checkpoint) so that screen is treated
+   * as already known.
+   */
+  reset(initialFramebuffer?: Uint8Array): void {
+    this.recent = [];
+    if (initialFramebuffer !== undefined) {
+      this.recent.push(hashFramebuffer(initialFramebuffer));
+    }
+  }
+
+  /**
+   * Observes a framebuffer and returns `true` iff its hash was NOT present in
+   * the recent-hash window.
+   */
+  observe(framebuffer: Uint8Array): boolean {
+    return this.observeHash(hashFramebuffer(framebuffer));
+  }
+
+  /**
+   * Observes a precomputed 32-bit hash and updates the LRU window.
+   * Returns `true` iff `hash` was not already in the recent window.
+   */
+  observeHash(hash: number): boolean {
+    const normalized = hash >>> 0;
+    const idx = this.recent.indexOf(normalized);
+    if (idx !== -1) {
+      if (idx !== this.recent.length - 1) {
+        this.recent.splice(idx, 1);
+        this.recent.push(normalized);
+      }
+      return false;
+    }
+
+    if (this.recent.length >= this.windowSize) {
+      this.recent.shift();
+    }
+    this.recent.push(normalized);
+    return true;
+  }
+
+  size(): number {
+    return this.recent.length;
+  }
+
+  capacity(): number {
+    return this.windowSize;
+  }
+}
 
 export interface RewindEntry {
   readonly id: number;

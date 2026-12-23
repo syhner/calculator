@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { RewindBuffer } from "../rewind";
+import {
+  DEFAULT_DISPLAY_HISTORY_SIZE,
+  DisplayChangeTracker,
+  RewindBuffer,
+  hashFramebuffer,
+} from "../rewind";
 
 function makeState(fill: number, length = 16): Uint8Array {
   const buf = new Uint8Array(length);
@@ -149,5 +154,133 @@ describe("RewindBuffer (rewind.ts)", () => {
     expect(rb.jumpTo(0)).toBe(e0);
     expect(rb.size()).toBe(1);
     expect(rb.status().totalBytes).toBe(10);
+  });
+});
+
+function makeFb(seed: number, size = 1024): Uint8Array {
+  const fb = new Uint8Array(size);
+  for (let i = 0; i < size; i++) {
+    fb[i] = (seed * 31 + i) & 0xff;
+  }
+  return fb;
+}
+
+describe("hashFramebuffer & DisplayChangeTracker (rewind.ts)", () => {
+  it("produces deterministic unsigned 32-bit FNV-1a hashes sensitive to single-bit edits", () => {
+    const empty = new Uint8Array(0);
+    expect(hashFramebuffer(empty)).toBe(0x811c9dc5);
+
+    const a = makeFb(1);
+    const aCopy = a.slice();
+    const b = a.slice();
+    b[512] ^= 0x01;
+
+    const hA = hashFramebuffer(a);
+    expect(hA).toBe(hashFramebuffer(aCopy));
+    expect(hA).toBeGreaterThanOrEqual(0);
+    expect(hA).toBeLessThanOrEqual(0xffffffff);
+    expect(hashFramebuffer(b)).not.toBe(hA);
+  });
+
+  it("clamps window size to at least 1 and defaults to 4", () => {
+    expect(new DisplayChangeTracker().capacity()).toBe(DEFAULT_DISPLAY_HISTORY_SIZE);
+    expect(new DisplayChangeTracker().capacity()).toBe(4);
+    expect(new DisplayChangeTracker(2.8).capacity()).toBe(2);
+    expect(new DisplayChangeTracker(0).capacity()).toBe(1);
+    expect(new DisplayChangeTracker(-5).capacity()).toBe(1);
+  });
+
+  it("suppresses static screens and 2-frame blinking cursors (A <-> B) including uneven duty cycles", () => {
+    const tracker = new DisplayChangeTracker();
+    const cursorOn = makeFb(10);
+    const cursorOff = cursorOn.slice();
+    cursorOff[128] ^= 0xff; // toggle one cursor glyph cell
+
+    // Seed with initial screen (e.g. right after keypress/boot)
+    tracker.reset(cursorOn);
+    expect(tracker.size()).toBe(1);
+
+    // Repeating cursor-on is not novel
+    expect(tracker.observe(cursorOn)).toBe(false);
+    expect(tracker.observe(cursorOn)).toBe(false);
+
+    // First blink-off warms the window
+    expect(tracker.observe(cursorOff)).toBe(true);
+    expect(tracker.size()).toBe(2);
+
+    // Ongoing cursor blinking (even with uneven repeat counts) is never novel
+    for (let i = 0; i < 20; i++) {
+      expect(tracker.observe(cursorOn)).toBe(false);
+      expect(tracker.observe(cursorOn)).toBe(false);
+      expect(tracker.observe(cursorOn)).toBe(false);
+      expect(tracker.observe(cursorOff)).toBe(false);
+    }
+  });
+
+  it("suppresses static 3-frame and 4-frame grayscale flicker loops", () => {
+    const tracker = new DisplayChangeTracker(4);
+    const frames = [makeFb(1), makeFb(2), makeFb(3), makeFb(4)];
+
+    // Initial 4-frame grayscale plane warm-up
+    for (const f of frames) {
+      expect(tracker.observe(f)).toBe(true);
+    }
+    expect(tracker.size()).toBe(4);
+
+    // Repeating A -> B -> C -> D -> A forever produces zero novel events
+    for (let cycle = 0; cycle < 10; cycle++) {
+      for (const f of frames) {
+        expect(tracker.observe(f)).toBe(false);
+      }
+    }
+
+    // Also works for 3-frame flicker after a reset
+    tracker.reset(frames[0]);
+    expect(tracker.observe(frames[1]!)).toBe(true);
+    expect(tracker.observe(frames[2]!)).toBe(true);
+    for (let cycle = 0; cycle < 10; cycle++) {
+      expect(tracker.observe(frames[0]!)).toBe(false);
+      expect(tracker.observe(frames[1]!)).toBe(false);
+      expect(tracker.observe(frames[2]!)).toBe(false);
+    }
+  });
+
+  it("detects genuine animations and scrolling progress even after a static blink phase", () => {
+    const tracker = new DisplayChangeTracker(4);
+    const idleA = makeFb(1);
+    const idleB = makeFb(2);
+    tracker.reset(idleA);
+    expect(tracker.observe(idleB)).toBe(true);
+    expect(tracker.observe(idleA)).toBe(false);
+
+    // Animation / graph plotting / game frames produce distinct hashes every step
+    for (let step = 3; step <= 20; step++) {
+      expect(tracker.observe(makeFb(step))).toBe(true);
+    }
+    expect(tracker.size()).toBe(4);
+
+    // Returning to an old frame evicted from the 4-frame window counts as novel again
+    expect(tracker.observe(idleA)).toBe(true);
+  });
+
+  it("resets history cleanly with or without a seed framebuffer", () => {
+    const tracker = new DisplayChangeTracker(4);
+    const f1 = makeFb(42);
+    const f2 = makeFb(43);
+
+    expect(tracker.observe(f1)).toBe(true);
+    expect(tracker.observe(f1)).toBe(false);
+
+    // Reset without seed clears history completely
+    tracker.reset();
+    expect(tracker.size()).toBe(0);
+    expect(tracker.observe(f1)).toBe(true);
+
+    // Reset with seed marks that screen as already known and forgets older ones
+    tracker.observe(f2);
+    tracker.reset(f1);
+    expect(tracker.size()).toBe(1);
+    expect(tracker.observe(f1)).toBe(false);
+    expect(tracker.observe(f2)).toBe(true);
   });
 });

@@ -15,7 +15,7 @@ import initWasm, {
   rom_dumper_stub,
 } from "./wasm/calculator_wasm";
 import { encodeGif, type CapturedGifFrame } from "./gif";
-import { RewindBuffer } from "./rewind";
+import { DisplayChangeTracker, RewindBuffer } from "./rewind";
 import type {
   EmuFrameEvent,
   RewindActionResult,
@@ -37,12 +37,13 @@ const MAX_DT_MS = 50;
 const MAX_SPEED_BUDGET_MS = 12;
 const MAX_SPEED_FRAME_INTERVAL_MS = 16;
 const DEFAULT_REWIND_CAPACITY = 60;
-const DEFAULT_REWIND_INTERVAL_MS = 500;
+const DEFAULT_REWIND_INTERVAL_MS = 1000;
 const MIN_REWIND_INTERVAL_MS = 50;
 // Extra frames posted after LCD stops changing so 4-frame grayscale history settles to crisp
 const GRAYSCALE_SETTLE_FRAMES = 4;
 
 const rewindBuffer = new RewindBuffer(DEFAULT_REWIND_CAPACITY);
+const displayTracker = new DisplayChangeTracker();
 const heldKeys = new Set<number>();
 
 let emu: Emulator | null = null;
@@ -154,8 +155,9 @@ function drainPendingScifTx(instance: Emulator): Uint8Array {
   return combined;
 }
 
-function collectPendingSignals(instance: Emulator): void {
-  if (instance.take_lcd_dirty()) {
+function collectPendingSignals(instance: Emulator): boolean {
+  const lcdDirty = instance.take_lcd_dirty();
+  if (lcdDirty) {
     pendingLcdDirty = true;
     settleFrames = GRAYSCALE_SETTLE_FRAMES;
   }
@@ -166,6 +168,7 @@ function collectPendingSignals(instance: Emulator): void {
   if (tx.byteLength > 0) {
     pendingScifTx = appendBytes(pendingScifTx, tx);
   }
+  return lcdDirty;
 }
 
 function hasMetaChanged(instance: Emulator): boolean {
@@ -243,22 +246,48 @@ function postFrame(forced: boolean, stopReason = ""): void {
   workerSelf.postMessage({ type: "frame", frame }, transfer);
 }
 
+function syncDisplayTracker(instance: Emulator): void {
+  displayTracker.reset(instance.framebuffer());
+}
+
 function resetRewindAfterLoad(instance: Emulator): void {
   heldKeys.clear();
   rewindBuffer.clear();
   rewindBuffer.push(instance.export_state(), instance.cycles(), "init", Date.now(), true);
   lastAutoRewindMs = performance.now();
+  syncDisplayTracker(instance);
 }
 
 function pushStepSnapshot(instance: Emulator): void {
   rewindBuffer.push(instance.export_state(), instance.cycles(), "step", Date.now(), false);
+  lastAutoRewindMs = performance.now();
+  syncDisplayTracker(instance);
 }
 
-function maybePushAutoRewind(instance: Emulator, now: number): void {
+function maybePushDisplayRewind(instance: Emulator, lcdDirty: boolean, now: number): void {
+  if (!lcdDirty) return;
+  const novel = displayTracker.observe(instance.framebuffer());
   if (!rewindEnabled || paused) return;
+  if (!novel) return;
   if (now - lastAutoRewindMs < rewindIntervalMs) return;
   lastAutoRewindMs = now;
-  rewindBuffer.push(instance.export_state(), instance.cycles(), "auto", Date.now(), false);
+  rewindBuffer.push(instance.export_state(), instance.cycles(), "display", Date.now(), false);
+}
+
+function handleSetKey(instance: Emulator, row: number, col: number, pressed: boolean): void {
+  const keyCode = ((row & 0xff) << 8) | (col & 0xff);
+  const isKeyDown = pressed && !heldKeys.has(keyCode);
+  if (isKeyDown && rewindEnabled) {
+    rewindBuffer.push(instance.export_state(), instance.cycles(), "key", Date.now(), false);
+    lastAutoRewindMs = performance.now();
+    syncDisplayTracker(instance);
+  }
+  if (pressed) heldKeys.add(keyCode);
+  else heldKeys.delete(keyCode);
+  instance.set_key(row, col, pressed);
+  if (isKeyDown && paused && hasMetaChanged(instance)) {
+    postFrame(true);
+  }
 }
 
 function stopLoop(): void {
@@ -308,9 +337,9 @@ function runTick(): void {
       }
     } while (!paused && performance.now() < deadline);
 
+    const lcdDirty = collectPendingSignals(instance);
     const now = performance.now();
-    maybePushAutoRewind(instance, now);
-    collectPendingSignals(instance);
+    maybePushDisplayRewind(instance, lcdDirty, now);
 
     const shouldPost =
       stopReason !== "" ||
@@ -343,9 +372,9 @@ function runTick(): void {
     instance.step_cycles(cycles);
   }
 
+  const lcdDirty = collectPendingSignals(instance);
   const now = performance.now();
-  maybePushAutoRewind(instance, now);
-  collectPendingSignals(instance);
+  maybePushDisplayRewind(instance, lcdDirty, now);
 
   if (
     pendingLcdDirty ||
@@ -430,9 +459,14 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
       return undefined;
     }
     case "setRewindEnabled": {
+      const wasEnabled = rewindEnabled;
       rewindEnabled = asBool(args[0]);
       if (args.length >= 2 && args[1] !== undefined) {
         rewindIntervalMs = Math.max(MIN_REWIND_INTERVAL_MS, Math.floor(asNum(args[1])));
+      }
+      if (!wasEnabled && rewindEnabled) {
+        lastAutoRewindMs = performance.now();
+        syncDisplayTracker(instance);
       }
       return undefined;
     }
@@ -452,6 +486,7 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
       const entry = rewindBuffer.rewindBy(Math.max(1, Math.floor(steps)) + extraSkip);
       const restored = entry !== null && instance.import_state(entry.state);
       lastAutoRewindMs = performance.now();
+      syncDisplayTracker(instance);
       if (restored) {
         postFrame(true);
       }
@@ -485,6 +520,7 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
       }
       const restored = instance.import_state(entry.state);
       lastAutoRewindMs = performance.now();
+      syncDisplayTracker(instance);
       if (restored) {
         postFrame(true);
       }
@@ -508,6 +544,8 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
       return rewindBuffer.status();
     case "rewindClear": {
       rewindBuffer.clear();
+      lastAutoRewindMs = performance.now();
+      syncDisplayTracker(instance);
       postFrame(true);
       return rewindBuffer.status();
     }
@@ -516,6 +554,7 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
       const force = args.length >= 2 && args[1] !== undefined ? asBool(args[1]) : true;
       rewindBuffer.push(instance.export_state(), instance.cycles(), label, Date.now(), force);
       lastAutoRewindMs = performance.now();
+      syncDisplayTracker(instance);
       postFrame(true);
       return rewindBuffer.status();
     }
@@ -554,6 +593,8 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
     case "import_state": {
       const ok = instance.import_state(asBytes(args[0]));
       if (ok) {
+        lastAutoRewindMs = performance.now();
+        syncDisplayTracker(instance);
         postFrame(true);
       }
       return ok;
@@ -784,13 +825,7 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
     case "framebuffer":
       return instance.framebuffer();
     case "set_key": {
-      const row = asNum(args[0]);
-      const col = asNum(args[1]);
-      const pressed = asBool(args[2]);
-      const keyCode = ((row & 0xff) << 8) | (col & 0xff);
-      if (pressed) heldKeys.add(keyCode);
-      else heldKeys.delete(keyCode);
-      instance.set_key(row, col, pressed);
+      handleSetKey(instance, asNum(args[0]), asNum(args[1]), asBool(args[2]));
       return undefined;
     }
     case "clear_keys": {
@@ -886,10 +921,7 @@ workerSelf.onmessage = (ev: MessageEvent<WorkerIncomingMessage>) => {
   if ("type" in msg) {
     if (!emu) return;
     if (msg.type === "key") {
-      const keyCode = ((msg.row & 0xff) << 8) | (msg.col & 0xff);
-      if (msg.pressed) heldKeys.add(keyCode);
-      else heldKeys.delete(keyCode);
-      emu.set_key(msg.row, msg.col, msg.pressed);
+      handleSetKey(emu, msg.row, msg.col, msg.pressed);
     } else if (msg.type === "clearKeys") {
       heldKeys.clear();
       emu.clear_keys();
