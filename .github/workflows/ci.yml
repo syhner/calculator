@@ -63,6 +63,11 @@ jobs:
         with:
           tool: wasm-bindgen-cli@0.2.130
 
+      - name: Install wasm-opt (Binaryen)
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
+
       - name: Install npm dependencies
         working-directory: web
         run: npm ci

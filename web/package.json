@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build:wasm": "cargo build --manifest-path ../Cargo.toml -p calculator-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/wasm ../target/wasm32-unknown-unknown/release/calculator_wasm.wasm",
+    "build:wasm": "cargo build --manifest-path ../Cargo.toml -p calculator-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/wasm ../target/wasm32-unknown-unknown/release/calculator_wasm.wasm && wasm-opt -O3 src/wasm/calculator_wasm_bg.wasm -o src/wasm/calculator_wasm_bg.wasm",
     "dev": "npm run build:wasm && vite",
     "build": "npm run build:wasm && tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
