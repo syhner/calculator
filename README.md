@@ -4,6 +4,8 @@ Clean-room SH-4A (`SH7305`) hardware emulator targeting the monochrome 128×64 g
 
 No proprietary ROMs, fonts, icons, or branding are included. Load a ROM dumped from your own calculator locally in the browser (persisted only in `IndexedDB`), extract one directly over WebUSB, run `.g1a` add-ins directly via the clean-room HLE syscall layer, or run the built-in SH-4A test ROM.
 
+This is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Casio Computer Co., Ltd. or Renesas Electronics Corporation. All product names and trademarks are the property of their respective owners and are used solely to identify hardware compatibility.
+
 ## Features
 
 - **SH7305 Core & Silicon Parity** — Clean-room Rust implementation of the SH-4A + SH4AL-DSP CPU, 32 KiB 4-way I/O-Caches, MMU (UTLB/ITLB), NOR flash/RAMs, DMAC, CPG, INTC, TMU/ETMU/CMT, RTC, T6K11/ML9801 128×64 LCD, KEYSC matrix, BCD unit, GPIO, SCIF0, USB 2.0 function controller, and versioned savestates — verified for 0-diff parity against real hardware via live USB probes and model-based fuzzing.

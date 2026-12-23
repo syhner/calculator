@@ -384,42 +384,21 @@ body {
 }
 
 .model-tag {
-  display: inline-flex;
-  align-items: center;
+  font-family: "Helvetica Neue", Arial, ui-sans-serif, sans-serif;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
   color: #3a3e47;
-  filter: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.55));
-}
-
-.casio-wordmark {
-  display: block;
-  width: 82px;
-  height: 14px;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.55);
 }
 
 .spec-tag {
   font-family: "Helvetica Neue", Arial, ui-sans-serif, sans-serif;
-  font-size: 13.5px;
+  font-size: 11px;
   font-weight: 600;
-  font-style: italic;
-  letter-spacing: 0.015em;
-  color: #3c414b;
+  letter-spacing: 0.06em;
+  color: #4a505c;
   text-shadow: 0 1px 0 rgba(255, 255, 255, 0.5);
-}
-
-.spec-fx {
-  font-family: Georgia, "Times New Roman", serif;
-  font-style: italic;
-  font-weight: 700;
-  margin-right: 0.5px;
-}
-
-.spec-roman {
-  font-family: Georgia, "Times New Roman", serif;
-  font-style: normal;
-  font-weight: 700;
-  font-size: 0.94em;
-  letter-spacing: 0.03em;
-  margin-left: 1px;
 }
 
 .calc-upper {
@@ -492,34 +471,15 @@ body {
 }
 
 .lcd-subtag {
-  display: flex;
-  align-items: baseline;
-  justify-content: center;
-  gap: 5px;
-  color: #edf1f8;
+  text-align: center;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #d8dfee;
   margin: 7px 0 7px;
   line-height: 1;
   user-select: none;
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
-}
-
-.subtag-usb {
-  font-size: 11px;
-  font-weight: 800;
-  font-style: italic;
-  letter-spacing: 0.04em;
-}
-
-.subtag-power {
-  font-size: 8.5px;
-  font-weight: 600;
-  letter-spacing: 0.09em;
-}
-
-.subtag-num {
-  font-size: 11px;
-  font-weight: 700;
-  margin-left: -1px;
 }
 
 .keypad-upper {
