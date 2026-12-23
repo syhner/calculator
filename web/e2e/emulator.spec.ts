@@ -436,11 +436,12 @@ test.describe("SH7305 Calculator Web App E2E", () => {
     await page.locator("#btn-addins").click();
     const modal = page.locator("#addins-modal");
     await expect(modal).toHaveAttribute("open", "");
-    await expect(page.locator("#addins-list .addin-card")).toHaveCount(9);
+    await expect(page.locator("#addins-list .addin-card")).toHaveCount(10);
 
     // Category filters
     await modal.locator('[data-filter="games"]').click();
-    await expect(page.locator("#addins-list .addin-card")).toHaveCount(2);
+    await expect(page.locator("#addins-list .addin-card")).toHaveCount(3);
+    await expect(modal.locator('.addin-card[data-addin-id="doom"]')).toBeVisible();
     await modal.locator('[data-filter="utilities"]').click();
     await expect(page.locator("#addins-list .addin-card")).toHaveCount(7);
     await modal.locator('[data-filter="all"]').click();
@@ -467,6 +468,26 @@ test.describe("SH7305 Calculator Web App E2E", () => {
         message: "Expected ChessOS to respond to EXE and draw the board",
       })
       .not.toBe(beforeStart.darkCount);
+
+    assertNoErrors();
+  });
+
+  test("launches DOOM directly when pressing EXE on the Test ROM screen", async ({ page }) => {
+    const assertNoErrors = attachErrorGuard(page);
+
+    await bootTestRom(page);
+
+    // Inverted "EXE: PLAY DOOM" pill on rows 22..30, cols 39..123
+    const pill = await readLcdRegionStats(page, 39, 22, 85, 9);
+    expect(pill.darkCount).toBeGreaterThan(300);
+
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#rom-badge")).toHaveText("HLE · DOOM (Freedoom E1M1)");
+    await expect
+      .poll(async () => (await readLcdRegionStats(page)).darkCount, {
+        message: "Expected DOOM title screen to render on #lcd-canvas",
+      })
+      .toBeGreaterThan(1500);
 
     assertNoErrors();
   });

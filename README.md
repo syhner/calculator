@@ -48,4 +48,4 @@ Run examples from `crates/sh7305/examples/` with `cargo run --release -p sh7305 
 
 Independent open-source project, not affiliated with or endorsed by Casio Computer Co., Ltd. or Renesas Electronics Corporation. Trademarks belong to their respective owners and are used solely to identify hardware compatibility.
 
-Licensed under [GPL-3.0-or-later](LICENSE).
+Licensed under [GPL-3.0-or-later](LICENSE) (DOOM port in `doom/` under [GPL-2.0-or-later](doom/LICENSE); bundled add-in licenses in [LICENSES.md](web/public/addins/LICENSES.md)).

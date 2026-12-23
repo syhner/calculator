@@ -121,6 +121,144 @@
               "-DCAHUTE_SDL=OFF"
             ];
           };
+
+          sh3eb-binutils = pkgs.stdenv.mkDerivation {
+            pname = "sh3eb-elf-binutils";
+            version = pkgs.binutils-unwrapped.version;
+            src = pkgs.binutils-unwrapped.src;
+
+            nativeBuildInputs = [
+              pkgs.bison
+              pkgs.flex
+              pkgs.texinfo
+            ];
+
+            buildInputs = [
+              pkgs.zlib
+            ];
+
+            configureFlags = [
+              "--target=sh3eb-elf"
+              "--disable-nls"
+              "--disable-werror"
+              "--disable-gdb"
+              "--disable-sim"
+              "--with-sysroot=no"
+            ];
+
+            enableParallelBuilding = true;
+          };
+
+          sh3eb-gcc = pkgs.stdenv.mkDerivation {
+            pname = "sh3eb-elf-gcc";
+            version = pkgs.gcc-unwrapped.version;
+            src = pkgs.gcc-unwrapped.src;
+
+            hardeningDisable = [ "format" ];
+
+            nativeBuildInputs = [
+              sh3eb-binutils
+              pkgs.bison
+              pkgs.flex
+              pkgs.texinfo
+            ];
+
+            buildInputs = [
+              pkgs.gmp
+              pkgs.mpfr
+              pkgs.libmpc
+              pkgs.zlib
+            ];
+
+            configurePhase = ''
+              runHook preConfigure
+              mkdir -p build && cd build
+              ../configure \
+                --prefix=$out \
+                --target=sh3eb-elf \
+                --enable-languages=c \
+                --with-multilib-list=m3,m4-nofpu \
+                --without-headers \
+                --disable-nls \
+                --disable-shared \
+                --disable-threads \
+                --disable-libssp \
+                --disable-libquadmath \
+                --disable-libgomp \
+                --disable-libatomic \
+                --disable-decimal-float \
+                --disable-libstdcxx \
+                --disable-werror
+              runHook postConfigure
+            '';
+
+            buildPhase = ''
+              runHook preBuild
+              make -j$NIX_BUILD_CORES all-gcc
+              # Upstream libgcc/config/sh/t-sh has a parallel race on libgcc_tm.h
+              make -j1 all-target-libgcc
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              make install-gcc install-target-libgcc
+              runHook postInstall
+            '';
+          };
+
+          sh3eb-toolchain = pkgs.symlinkJoin {
+            name = "sh3eb-elf-toolchain";
+            dontStrip = true;
+            paths = [
+              sh3eb-binutils
+              sh3eb-gcc
+            ];
+            nativeBuildInputs = [ pkgs.makeWrapper pkgs.python3 ];
+            postBuild = ''
+              # macOS fixupPhase strip/ranlib corrupts GNU ELF archive indices and long-name
+              # tables in libgcc.a. Extract every intact ELF object member and rebuild clean
+              # ELF archives with sh3eb-elf-ar.
+              for a in $(find "${sh3eb-gcc}/lib/gcc" -name '*.a'); do
+                rel="''${a#${sh3eb-gcc}/}"
+                dest="$out/$rel"
+                rm -f "$dest"
+                mkdir -p "$(dirname "$dest")"
+                tmpdir="$(mktemp -d)"
+                python3 - "$a" "$tmpdir" <<'PYEOF'
+import os, sys
+raw = open(sys.argv[1], "rb").read()
+out_dir = sys.argv[2]
+assert raw[:8] == b"!<arch>\n"
+pos = 8
+idx = 0
+while pos + 60 <= len(raw):
+    hdr = raw[pos:pos + 60]
+    size = int(hdr[48:58].strip())
+    data = raw[pos + 60:pos + 60 + size]
+    name = hdr[0:16].decode("latin1").strip()
+    if name.startswith("#1/"):
+        nlen = int(name[3:])
+        data = data[nlen:]
+    if data[:4] == b"\x7fELF":
+        with open(os.path.join(out_dir, f"m{idx:04d}.o"), "wb") as f:
+            f.write(data)
+        idx += 1
+    pos += 60 + size + (size & 1)
+PYEOF
+                if ls "$tmpdir"/*.o >/dev/null 2>&1; then
+                  "${sh3eb-binutils}/bin/sh3eb-elf-ar" rcs "$dest" "$tmpdir"/*.o
+                else
+                  cp "$a" "$dest"
+                fi
+                rm -rf "$tmpdir"
+              done
+              rm "$out/bin/sh3eb-elf-gcc"
+              makeWrapper "${sh3eb-gcc}/bin/sh3eb-elf-gcc" "$out/bin/sh3eb-elf-gcc" \
+                --add-flags "-B${sh3eb-binutils}/sh3eb-elf/bin" \
+                --add-flags "-B$out/lib/gcc/sh3eb-elf/${pkgs.gcc-unwrapped.version}"
+            '';
+          };
         in
         {
           default = pkgs.mkShell {
@@ -129,10 +267,12 @@
               pkgs.wasm-bindgen-cli
               pkgs.binaryen
               pkgs.nodejs_22
+              pkgs.python3
               pkgs.pkg-config
               pkgs.libusb1
               cahute
               kani
+              sh3eb-toolchain
             ];
           };
         }

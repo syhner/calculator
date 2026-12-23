@@ -1,0 +1,52 @@
+LoopyDOOM — provenance and licensing
+====================================
+
+This file covers the repository as a whole. The RP2040 companion firmware under firmware/
+is a separate program with its own provenance; see firmware/NOTICE.
+
+Lineage
+-------
+    id Software's DOOM  ->  PrBoom  ->  GBADoom (doomhack)  ->  LoopyDOOM
+
+The portable engine, and most of include/ and source/, come from GBADoom:
+
+    https://github.com/doomhack/GBADoom
+
+Licensed under the GNU General Public License, version 2 or later; the full text is in
+LICENSE. Per-file copyright headers from id Software, the PrBoom team, and GBADoom are
+retained. Changes made for this port are the SH-1/Loopy hardware backend (platform/), the
+boot and linker files (boot/, casloopy.ld), the build-time bakers (tools/), and content
+cuts to fit the console.
+
+Game data is not distributed
+----------------------------
+No id Software IWAD, or data extracted from one, ships in this repository. The build takes
+a WAD you supply and generates the following, all of which are gitignored:
+
+    source/iwad/doom_iwad_data.c    map and graphic lumps      tools/bake_wad.py
+    source/music_data.h             uPD937 note tables         tools/bake_music.py
+    firmware/pico/sfx_data.h        sound-effect PCM           tools/bake_sfx.py
+
+The compiled ROM and the firmware .uf2 embed that data and are likewise gitignored.
+
+The build also merges a small number of HUD and menu lumps that stock doom1.wad lacks
+(STGANUM0-9, M_ARUN, M_GAMMA) from Kippykip's gbadoom.wad. That WAD is not distributed
+here either; supply it yourself. See MERGE_WAD in the Makefile.
+
+One exception: source/gfx/stbar.h
+---------------------------------
+source/gfx/stbar.h is a 240x32, 8-bit palette-indexed bitmap of the DOOM status bar
+background, with the static decorations (the ARMS panel, its slot digits, the percent
+signs) already composited in. It is blitted straight into the framebuffer by
+ST_refreshBackground() in source/st_lib.c. It is therefore artwork derived from id
+Software's status-bar graphics, held in the source tree rather than generated at build
+time -- the one place where this repository departs from the rule stated above.
+
+It is inherited verbatim from GBADoom, which has published it under the GPLv2 for years;
+the only change made here was normalizing CRLF line endings. Its in-file comment, by
+Kippykip, attributes the pixels to DOOM II's HUD. We have not independently verified which
+IWAD they came from, and nothing in this port reads DOOM II data at runtime.
+
+Every lump needed to regenerate this bar (STBAR, STARMS, STTPRCNT, STGNUM0-9) is present
+in the shareware doom1.wad the build already requires, so a future change could composite
+and downscale it in tools/bake_wad.py and drop the checked-in copy.

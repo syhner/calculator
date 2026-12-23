@@ -1,5 +1,7 @@
 # Build outputs
 /target
+/doom/build
+/doom/source/iwad/doom_iwad_data.c
 /web/dist
 /web/node_modules
 /web/src/wasm
@@ -21,3 +23,5 @@
 *.swp
 .direnv/
 *.proptest-regressions
+__pycache__/
+*.pyc

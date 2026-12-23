@@ -1,6 +1,21 @@
 # Bundled `.g1a` Add-in Licenses
 
-All bundled `.g1a` add-ins in this directory are open-source community add-ins built with the open-source `gint` / `fxSDK` toolchain and redistributed under their respective permissive licenses.
+All bundled `.g1a` add-ins in this directory are open-source SH-4A add-ins redistributed under their respective open-source licenses.
+
+---
+
+## DOOM (`doom.g1a`)
+
+- Engine source: built from [`doom/`](https://github.com/syhner/calculator/tree/main/doom) in this repository, ported from [LoopyDOOM](https://github.com/ThroatyMumbo/LoopyDOOM) (derived from GBADoom, PrBoom, and id Software's DOOM).
+- Engine license: **GNU General Public License v2.0 or later (GPL-2.0-or-later)** — full license text in `doom/LICENSE` and lineage notice in `doom/NOTICE`.
+- Embedded game assets (E1M1): [Freedoom Phase 1](https://github.com/freedoom/freedoom) (`freedoom1.wad`), licensed under the **3-Clause BSD License** (Copyright © 2001–2024 Contributors to the Freedoom project).
+
+> Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+> 1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+> 2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+> 3. Neither the name of the Freedoom project nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
 
 ---
 

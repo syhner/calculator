@@ -1,9 +1,8 @@
 /**
  * Built-in open-source `.g1a` add-in catalog and launcher modal.
  *
- * All bundled binaries are compiled with the open-source `gint` / `fxSDK` toolchain,
- * permissively licensed (MIT / Unlicense), and run directly in HLE mode without a Casio ROM
- * (or can be installed into `fls0` when a real ROM is loaded).
+ * All bundled binaries are open-source SH-4A `.g1a` add-ins that run directly in HLE mode
+ * without a Casio ROM (or can be installed into `fls0` when a real ROM is loaded).
  */
 
 import "./addins.css";
@@ -22,13 +21,31 @@ export interface BundledAddIn {
   readonly size: number;
   readonly description: string;
   readonly author: string;
-  readonly license: "MIT" | "Unlicense";
+  readonly license: "MIT" | "Unlicense" | "GPL-2.0 / BSD-3-Clause";
   readonly repoUrl: string;
   /** Authentic 30×18 monochrome Casio `.g1a` icon rows (big-endian u32 per row). */
   readonly icon: readonly number[];
 }
 
 export const BUNDLED_ADDINS: readonly BundledAddIn[] = [
+  {
+    id: "doom",
+    name: "DOOM (Freedoom E1M1)",
+    category: "games",
+    file: "doom.g1a",
+    fls0Name: "DOOM.G1A",
+    size: 785120,
+    description:
+      "3D Doom engine (E1M1) with Clear-3D outlines, Textured & Grayscale modes (F5), automap (F4) & mini-HUD (F6). Arrows move, SHIFT fires, EXE uses.",
+    author: "id Software / PrBoom / GBADoom / LoopyDOOM / Freedoom",
+    license: "GPL-2.0 / BSD-3-Clause",
+    repoUrl: "https://github.com/freedoom/freedoom",
+    icon: [
+      0x00000000, 0xfc78f31c, 0x7efdfbb8, 0x66cd9bb8, 0x66cd9bf8, 0x66cd9bf8,
+      0x66cd9b58, 0x66cd9b58, 0x66cd9b58, 0x66cd9b18, 0x6ecd9b18, 0x7ecd9b18,
+      0x7cfdfb38, 0x7878f378, 0x70306238, 0x60000018, 0x40000008, 0x00000000,
+    ],
+  },
   {
     id: "chessos",
     name: "ChessOS",
@@ -266,6 +283,27 @@ export class AddinsModal {
   open(): void {
     this.renderList();
     this.dialog.showModal();
+  }
+
+  async runBundledAddIn(id: string): Promise<boolean> {
+    if (this.busy) return false;
+    const item = BUNDLED_ADDINS.find((entry) => entry.id === id);
+    if (!item) return false;
+    this.busy = true;
+    this.cb.showToast(`Loading ${item.name}…`, "ok");
+    try {
+      const bytes = await this.fetchAddInBytes(item);
+      const ok = await this.cb.runG1a(bytes, item.fls0Name, item.name);
+      if (ok && this.dialog.open) {
+        this.dialog.close();
+      }
+      return ok;
+    } catch (err) {
+      this.cb.showToast(`Failed to load ${item.name}: ${String(err)}`, "error");
+      return false;
+    } finally {
+      this.busy = false;
+    }
   }
 
   private buildDom(signal: AbortSignal): void {

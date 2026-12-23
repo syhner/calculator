@@ -758,6 +758,10 @@ async function main() {
     const press = (e: PointerEvent) => {
       e.preventDefault();
       if (activePointers.has(e.pointerId)) return;
+      if (k.id === "exe" && emu.isUsingTestRom()) {
+        void addinsModal.runBundledAddIn("doom");
+        return;
+      }
       try {
         btn.setPointerCapture(e.pointerId);
       } catch {
@@ -866,6 +870,10 @@ async function main() {
       if (!mapped) return;
       e.preventDefault();
       if (e.repeat) return;
+      if (mapped.id === "exe" && emu.isUsingTestRom()) {
+        void addinsModal.runBundledAddIn("doom");
+        return;
+      }
       activePcKeys.set(e.key, mapped);
       emu.setKey(mapped.row, mapped.col, true);
       macrosModal.recordKey(mapped.row, mapped.col, true);

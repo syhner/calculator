@@ -279,8 +279,15 @@ fn build_splash_fb() -> [u8; 1024] {
         }
     }
     draw_text(&mut fb, 4, 2, "SH7305 TEST ROM", true);
-    draw_text(&mut fb, 4, 15, "LOAD ROM TO BOOT OS", false);
-    draw_text(&mut fb, 4, 25, "KEYS MATRIX:", false);
+    draw_text(&mut fb, 4, 13, "LOAD ROM OR ADD-INS", false);
+    draw_text(&mut fb, 4, 23, "KEYS:", false);
+    // Inverted pill prompt for quick-launching DOOM from the Test ROM screen (x=39..123, y=22..30)
+    for y in 22..=30 {
+        for x in 39..=123 {
+            fb[y * 16 + (x >> 3)] |= 0x80 >> (x & 7);
+        }
+    }
+    draw_text(&mut fb, 40, 23, "EXE: PLAY DOOM", true);
     draw_text(&mut fb, 4, 54, "TMU0:", false);
     // Border around key-matrix box (rows 33..49, cols 4..123)
     for x in 4..124 {
