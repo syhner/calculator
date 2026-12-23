@@ -5,21 +5,33 @@
 //! BCD unit, CPG/WDT, GPIO, SCIF0, USB, PMU, SDHI, DMAC, and MMIO fallback state).
 //! NOR Flash is persisted separately so savestates stay compact (~580 KiB).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
 use crate::bus::{FlashState, TlbEntry};
 use crate::cpg::MAX_CPU_HZ;
 use crate::cpu::{SR_RF_MASK, SR_VALID_MASK};
 use crate::dsp::Dsp;
+use crate::fls0;
+use crate::hle::{
+    FindHandle, HLE_G1A_FLASH_PHYS, HLE_HEAP_END, HLE_HEAP_START, HLE_MAX_FIND_HANDLES,
+    HLE_MAX_G1A_BYTES, HLE_MAX_KEY_QUEUE, HLE_MAX_OPEN_FILE_BYTES, HLE_MAX_OPEN_FILES,
+    HLE_MAX_TIMERS, HeapBlock, HleRuntime, HleTimer, HleWait, OpenFile, SavedCallbackFrame,
+};
 use crate::intc::{IMR_VALID_MASK, INTMSK00_VALID_MASK};
 use crate::lcd::{LCD_HEIGHT, LCD_RAM_COLS};
+use crate::rom_dumper::crc32_ieee;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const MAX_WDT_ACC: u64 = MAX_CPU_HZ * 8192;
 const MAX_KEYSC_MANUAL_SCAN_REM: u32 = 512;
 const MAX_FLASH_WRITE_BUFFER: usize = 32;
+const MAX_HLE_NAME_BYTES: usize = 64;
+const MAX_HLE_FIND_ENTRIES: usize = 512;
+const MAX_HLE_EMPTY_FILES: usize = 256;
+const MAX_HLE_HEAP_BLOCKS: usize = 4096;
+const MAX_HLE_UNHANDLED_SYSCALLS: usize = 1024;
 
 fn validate_header(r: &mut Reader<'_>) -> Result<(), &'static str> {
     if r.take(8)? != MAGIC {
@@ -134,6 +146,469 @@ fn validate_bcd_carry(carry: i32) -> Result<(), &'static str> {
         return Err("invalid bcd carry");
     }
     Ok(())
+}
+
+fn validate_hle_scalars(
+    cursor_col: u8,
+    cursor_row: u8,
+    next_file_handle: i32,
+    next_find_handle: i32,
+    callback_sr_t: u32,
+) -> Result<(), &'static str> {
+    if cursor_col > 20 || cursor_row > 7 {
+        return Err("invalid hle cursor position");
+    }
+    if next_file_handle < 1 || next_find_handle < 1 {
+        return Err("invalid hle handle counter");
+    }
+    if callback_sr_t > 1 {
+        return Err("invalid hle callback sr.t");
+    }
+    Ok(())
+}
+
+fn validate_hle_timer(timer: &HleTimer) -> Result<(), &'static str> {
+    if timer.running && !timer.installed {
+        return Err("invalid hle timer state");
+    }
+    if timer.installed && timer.period_ms == 0 {
+        return Err("invalid hle timer period");
+    }
+    Ok(())
+}
+
+fn validate_hle_heap(blocks: &[HeapBlock]) -> Result<(), &'static str> {
+    if blocks.is_empty() || blocks.len() > MAX_HLE_HEAP_BLOCKS {
+        return Err("invalid hle heap block count");
+    }
+    let mut expected = HLE_HEAP_START;
+    for b in blocks {
+        if b.addr != expected || b.size < 8 || (b.addr & 7) != 0 || (b.size & 7) != 0 {
+            return Err("invalid hle heap layout");
+        }
+        expected = b
+            .addr
+            .checked_add(b.size)
+            .ok_or("invalid hle heap layout")?;
+        if expected > HLE_HEAP_END {
+            return Err("invalid hle heap layout");
+        }
+    }
+    if expected != HLE_HEAP_END {
+        return Err("invalid hle heap layout");
+    }
+    Ok(())
+}
+
+fn write_hle_string(w: &mut Writer, s: &str) {
+    let bytes = s.as_bytes();
+    w.u16(bytes.len() as u16);
+    w.bytes(bytes);
+}
+
+fn read_hle_string(r: &mut Reader<'_>) -> Result<String, &'static str> {
+    let len = r.u16()? as usize;
+    if len == 0 || len > MAX_HLE_NAME_BYTES {
+        return Err("invalid hle string length");
+    }
+    let bytes = r.take(len)?;
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| "invalid hle string utf8")
+}
+
+fn write_hle_runtime(w: &mut Writer, hle: &HleRuntime) {
+    w.u32(hle.g1a_image.len() as u32);
+    w.u32(crc32_ieee(&hle.g1a_image));
+
+    match &hle.wait {
+        HleWait::None => w.u8(0),
+        HleWait::GetKey { out_ptr, return_pc } => {
+            w.u8(1);
+            w.u32(*out_ptr);
+            w.u32(*return_pc);
+        }
+        HleWait::GetKeyWait {
+            code1_ptr,
+            code2_ptr,
+            wait_type,
+            deadline_cycle,
+            return_pc,
+        } => {
+            w.u8(2);
+            w.u32(*code1_ptr);
+            w.u32(*code2_ptr);
+            w.i32(*wait_type);
+            match deadline_cycle {
+                Some(d) => {
+                    w.bool(true);
+                    w.u64(*d);
+                }
+                None => {
+                    w.bool(false);
+                    w.u64(0);
+                }
+            }
+            w.u32(*return_pc);
+        }
+        HleWait::Sleep {
+            deadline_cycle,
+            return_pc,
+        } => {
+            w.u8(3);
+            w.u64(*deadline_cycle);
+            w.u32(*return_pc);
+        }
+    }
+
+    w.u8(hle.key_queue.len() as u8);
+    for &(row, col) in &hle.key_queue {
+        w.u8(row);
+        w.u8(col);
+    }
+    w.bool(hle.shift_active);
+    w.bool(hle.alpha_active);
+    w.bool(hle.serial_open);
+    w.u8(hle.cursor_col);
+    w.u8(hle.cursor_row);
+    match hle.quit_callback {
+        Some(addr) => {
+            w.bool(true);
+            w.u32(addr);
+        }
+        None => {
+            w.bool(false);
+            w.u32(0);
+        }
+    }
+
+    for t in &hle.timers {
+        w.bool(t.installed);
+        w.bool(t.running);
+        w.u32(t.handler_pc);
+        w.u32(t.period_ms);
+        w.u64(t.next_fire_cycle);
+    }
+
+    match &hle.active_callback {
+        Some(frame) => {
+            w.bool(true);
+            for &reg in &frame.regs {
+                w.u32(reg);
+            }
+            w.u32(frame.pc);
+            w.u32(frame.pr);
+            w.u32(frame.gbr);
+            w.u32(frame.mach);
+            w.u32(frame.macl);
+            w.u32(frame.sr_t);
+            w.bool(frame.was_sleeping);
+        }
+        None => w.bool(false),
+    }
+
+    w.i32(hle.next_file_handle);
+    w.u8(hle.open_files.len() as u8);
+    for (&handle, f) in &hle.open_files {
+        w.i32(handle);
+        write_hle_string(w, &f.name);
+        w.u32(f.data.len() as u32);
+        w.bytes(&f.data);
+        w.u32(f.pos as u32);
+        w.bool(f.writable);
+        w.bool(f.dirty);
+    }
+
+    w.i32(hle.next_find_handle);
+    w.u8(hle.find_handles.len() as u8);
+    for (&handle, fh) in &hle.find_handles {
+        w.i32(handle);
+        w.u16(fh.entries.len() as u16);
+        for (name, size) in &fh.entries {
+            write_hle_string(w, name);
+            w.u32(*size as u32);
+        }
+        w.u16(fh.index as u16);
+    }
+
+    w.u16(hle.empty_files.len() as u16);
+    for name in &hle.empty_files {
+        write_hle_string(w, name);
+    }
+
+    w.u16(hle.heap.len() as u16);
+    for b in &hle.heap {
+        w.u32(b.addr);
+        w.u32(b.size);
+        w.bool(b.used);
+    }
+
+    w.u16(hle.unhandled_syscalls.len() as u16);
+    for (&id, &count) in &hle.unhandled_syscalls {
+        w.u32(id);
+        w.u32(count);
+    }
+    w.u64(hle.syscall_count);
+    w.bool(hle.exited);
+}
+
+fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'static str> {
+    let g1a_len = r.u32()? as usize;
+    let g1a_crc = r.u32()?;
+    if !(0x200..=HLE_MAX_G1A_BYTES).contains(&g1a_len) {
+        return Err("invalid hle g1a length");
+    }
+    let end = HLE_G1A_FLASH_PHYS
+        .checked_add(g1a_len)
+        .ok_or("invalid hle g1a length")?;
+    if end > flash.len() {
+        return Err("hle savestate does not match loaded .g1a");
+    }
+    let slice = &flash[HLE_G1A_FLASH_PHYS..end];
+    if crc32_ieee(slice) != g1a_crc {
+        return Err("hle savestate does not match loaded .g1a");
+    }
+    let metadata =
+        fls0::parse_g1a_metadata(slice).ok_or("hle savestate does not match loaded .g1a")?;
+    let g1a_image = slice.to_vec();
+
+    let wait = match r.u8()? {
+        0 => HleWait::None,
+        1 => HleWait::GetKey {
+            out_ptr: r.u32()?,
+            return_pc: r.u32()?,
+        },
+        2 => {
+            let code1_ptr = r.u32()?;
+            let code2_ptr = r.u32()?;
+            let wait_type = r.i32()?;
+            let has_deadline = r.bool()?;
+            let deadline_val = r.u64()?;
+            let return_pc = r.u32()?;
+            HleWait::GetKeyWait {
+                code1_ptr,
+                code2_ptr,
+                wait_type,
+                deadline_cycle: if has_deadline {
+                    Some(deadline_val)
+                } else {
+                    None
+                },
+                return_pc,
+            }
+        }
+        3 => HleWait::Sleep {
+            deadline_cycle: r.u64()?,
+            return_pc: r.u32()?,
+        },
+        _ => return Err("invalid hle wait tag"),
+    };
+
+    let key_len = r.u8()? as usize;
+    if key_len > HLE_MAX_KEY_QUEUE {
+        return Err("invalid hle key queue length");
+    }
+    let mut key_queue = VecDeque::with_capacity(key_len);
+    for _ in 0..key_len {
+        let row = r.u8()?;
+        let col = r.u8()?;
+        if row >= 10 || col >= 7 {
+            return Err("invalid hle queued key coordinate");
+        }
+        key_queue.push_back((row, col));
+    }
+    let shift_active = r.bool()?;
+    let alpha_active = r.bool()?;
+    let serial_open = r.bool()?;
+    let cursor_col = r.u8()?;
+    let cursor_row = r.u8()?;
+    let has_quit_cb = r.bool()?;
+    let quit_cb_addr = r.u32()?;
+    let quit_callback = if has_quit_cb {
+        if quit_cb_addr == 0 {
+            return Err("invalid hle quit callback");
+        }
+        Some(quit_cb_addr)
+    } else {
+        None
+    };
+
+    let mut timers = [HleTimer::default(); HLE_MAX_TIMERS];
+    for t in &mut timers {
+        t.installed = r.bool()?;
+        t.running = r.bool()?;
+        t.handler_pc = r.u32()?;
+        t.period_ms = r.u32()?;
+        t.next_fire_cycle = r.u64()?;
+        validate_hle_timer(t)?;
+    }
+
+    let active_callback = if r.bool()? {
+        let mut regs = [0u32; 8];
+        for reg in &mut regs {
+            *reg = r.u32()?;
+        }
+        let pc = r.u32()?;
+        let pr = r.u32()?;
+        let gbr = r.u32()?;
+        let mach = r.u32()?;
+        let macl = r.u32()?;
+        let sr_t = r.u32()?;
+        let was_sleeping = r.bool()?;
+        Some(SavedCallbackFrame {
+            regs,
+            pc,
+            pr,
+            gbr,
+            mach,
+            macl,
+            sr_t,
+            was_sleeping,
+        })
+    } else {
+        None
+    };
+
+    let next_file_handle = r.i32()?;
+    let open_files_len = r.u8()? as usize;
+    if open_files_len > HLE_MAX_OPEN_FILES {
+        return Err("invalid hle open files count");
+    }
+    let mut open_files = BTreeMap::new();
+    for _ in 0..open_files_len {
+        let handle = r.i32()?;
+        if handle < 1 || handle >= next_file_handle {
+            return Err("invalid hle file handle");
+        }
+        let name = read_hle_string(r)?;
+        let data_len = r.u32()? as usize;
+        if data_len > HLE_MAX_OPEN_FILE_BYTES {
+            return Err("invalid hle open file size");
+        }
+        let data = r.take(data_len)?.to_vec();
+        let pos = r.u32()? as usize;
+        if pos > data_len {
+            return Err("invalid hle open file position");
+        }
+        let writable = r.bool()?;
+        let dirty = r.bool()?;
+        if open_files
+            .insert(
+                handle,
+                OpenFile {
+                    name,
+                    data,
+                    pos,
+                    writable,
+                    dirty,
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate hle file handle");
+        }
+    }
+
+    let next_find_handle = r.i32()?;
+    let find_handles_len = r.u8()? as usize;
+    if find_handles_len > HLE_MAX_FIND_HANDLES {
+        return Err("invalid hle find handles count");
+    }
+    let mut find_handles = BTreeMap::new();
+    for _ in 0..find_handles_len {
+        let handle = r.i32()?;
+        if handle < 1 || handle >= next_find_handle {
+            return Err("invalid hle find handle");
+        }
+        let entry_count = r.u16()? as usize;
+        if entry_count > MAX_HLE_FIND_ENTRIES {
+            return Err("invalid hle find entries count");
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let name = read_hle_string(r)?;
+            let size = r.u32()? as usize;
+            entries.push((name, size));
+        }
+        let index = r.u16()? as usize;
+        if index > entry_count {
+            return Err("invalid hle find index");
+        }
+        if find_handles
+            .insert(handle, FindHandle { entries, index })
+            .is_some()
+        {
+            return Err("duplicate hle find handle");
+        }
+    }
+
+    validate_hle_scalars(
+        cursor_col,
+        cursor_row,
+        next_file_handle,
+        next_find_handle,
+        active_callback.as_ref().map_or(0, |f| f.sr_t),
+    )?;
+
+    let empty_len = r.u16()? as usize;
+    if empty_len > MAX_HLE_EMPTY_FILES {
+        return Err("invalid hle empty files count");
+    }
+    let mut empty_files = BTreeSet::new();
+    for _ in 0..empty_len {
+        empty_files.insert(read_hle_string(r)?);
+    }
+
+    let heap_len = r.u16()? as usize;
+    if heap_len == 0 || heap_len > MAX_HLE_HEAP_BLOCKS {
+        return Err("invalid hle heap block count");
+    }
+    let mut heap = Vec::with_capacity(heap_len);
+    for _ in 0..heap_len {
+        heap.push(HeapBlock {
+            addr: r.u32()?,
+            size: r.u32()?,
+            used: r.bool()?,
+        });
+    }
+    validate_hle_heap(&heap)?;
+
+    let unhandled_len = r.u16()? as usize;
+    if unhandled_len > MAX_HLE_UNHANDLED_SYSCALLS {
+        return Err("invalid hle unhandled syscalls count");
+    }
+    let mut unhandled_syscalls = BTreeMap::new();
+    for _ in 0..unhandled_len {
+        let id = r.u32()?;
+        let count = r.u32()?;
+        unhandled_syscalls.insert(id, count);
+    }
+    let syscall_count = r.u64()?;
+    let exited = r.bool()?;
+
+    Ok(HleRuntime {
+        g1a_image,
+        metadata,
+        wait,
+        key_queue,
+        shift_active,
+        alpha_active,
+        serial_open,
+        cursor_col,
+        cursor_row,
+        quit_callback,
+        timers,
+        active_callback,
+        open_files,
+        next_file_handle,
+        find_handles,
+        next_find_handle,
+        empty_files,
+        heap,
+        unhandled_syscalls,
+        syscall_count,
+        exited,
+    })
 }
 
 fn write_flash_state(w: &mut Writer, state: &FlashState) {
@@ -607,6 +1082,15 @@ impl Machine {
         w.u8(self.bus.dmac_te_read);
         write_flash_state(&mut w, &self.bus.flash_state);
 
+        // Optional clean-room HLE Casio OS runtime state (v7+)
+        match self.hle.as_ref() {
+            Some(hle) => {
+                w.bool(true);
+                write_hle_runtime(&mut w, hle);
+            }
+            None => w.bool(false),
+        }
+
         w.0
     }
 
@@ -1001,6 +1485,16 @@ impl Machine {
         }
         next.bus.dmac_te_read = r.u8()?;
         next.bus.flash_state = read_flash_state(&mut r)?;
+
+        // Optional clean-room HLE Casio OS runtime state (v7+)
+        if r.bool()? {
+            next.hle = Some(read_hle_runtime(&mut r, &next.bus.flash)?);
+            next.rom_loaded = true;
+            next.using_test_rom = false;
+        } else {
+            next.hle = None;
+        }
+
         if r.pos != data.len() {
             return Err("trailing savestate bytes");
         }
@@ -1146,6 +1640,153 @@ mod tests {
                 .is_err()
         );
         assert_eq!(dst.cpu.pc, 0x1234_5678);
+    }
+
+    #[test]
+    fn savestate_v7_preserves_full_hle_runtime_and_rejects_mismatched_g1a() {
+        use crate::asm::Asm;
+        use crate::debug::CASIO_SYSCALL_DISPATCH;
+        use crate::hle::{G1A_ENTRY_VADDR, pack_minimal_g1a};
+
+        let emit_sc = |a: &mut Asm, id: u32| {
+            a.mov_l_lit(2, CASIO_SYSCALL_DISPATCH);
+            a.mov_l_lit(0, id);
+            a.jsr(2);
+            a.nop();
+        };
+
+        // Build an HLE add-in that allocates heap, installs/starts a 10ms timer, opens Serial,
+        // creates an empty file, registers a quit callback, then blocks in GetKey, and finally
+        // writes a marker + halts once a key arrives.
+        let mut a = Asm::new_auto_flush();
+        a.sts_l_pr_push(15);
+        a.mov_l_lit(10, 0x0810_0800);
+        a.mov_imm(0, 0);
+        a.mov_l_store_disp(0, 10, 0); // timer counter = 0
+
+        // malloc(32) -> store ptr at +0x04
+        a.mov_imm(4, 32);
+        emit_sc(&mut a, 0x0ACD);
+        a.mov_l_store_disp(0, 10, 1);
+
+        // Serial_Open
+        a.mov_imm(4, 0);
+        emit_sc(&mut a, 0x0418);
+
+        // Register quit callback
+        a.mov_l_label(4, "timer_cb");
+        emit_sc(&mut a, 0x0494);
+
+        // Install & start 10ms timer
+        a.mov_imm(4, 0);
+        a.mov_l_label(5, "timer_cb");
+        a.mov_imm(6, 10);
+        emit_sc(&mut a, 0x0118);
+        a.mov_reg(0, 4);
+        emit_sc(&mut a, 0x0119);
+
+        // Create 0-byte file \\fls0\SAV.DAT
+        a.mov_l_lit(6, 0x0810_0840);
+        a.mov_imm(0, 0);
+        a.mov_l_store(0, 6);
+        a.mov_l_label(4, "sav_path");
+        a.mov_imm(5, 1);
+        emit_sc(&mut a, 0x0434);
+
+        // Block in GetKey(&out[2])
+        a.mov_reg(10, 4);
+        a.add_imm(4, 0x08);
+        emit_sc(&mut a, 0x090F);
+
+        // After GetKey wakes, allocate another 32 bytes -> store at +0x0C
+        a.mov_imm(4, 32);
+        emit_sc(&mut a, 0x0ACD);
+        a.mov_l_store_disp(0, 10, 3);
+
+        a.lds_l_pr_pop(15);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+
+        a.label("timer_cb");
+        a.mov_l_lit(1, 0x0810_0800);
+        a.mov_l_load(1, 0);
+        a.add_imm(0, 1);
+        a.mov_l_store(0, 1);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+
+        a.label("sav_path");
+        let path_u16: Vec<u8> = "\\\\fls0\\SAV.DAT\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        a.emit_bytes_aligned(&path_u16);
+
+        let g1a = pack_minimal_g1a(b"@HLESAV", &a.finish(G1A_ENTRY_VADDR));
+        let mut m1 = Machine::new();
+        m1.load_g1a(&g1a).unwrap();
+
+        // Advance ~15ms so timer fires once and add-in is blocked in GetKey
+        let budget = m1.cpu_hz() / 66;
+        m1.step_cycles(budget);
+        assert!(matches!(
+            m1.hle.as_ref().unwrap().wait,
+            HleWait::GetKey { .. }
+        ));
+        assert!(m1.hle.as_ref().unwrap().serial_open);
+        assert!(m1.hle.as_ref().unwrap().empty_files.contains("SAV.DAT"));
+
+        let snap = m1.export_state();
+        let flash_snap = m1.bus.flash.clone();
+
+        // 1. Mismatched target (Test ROM) must reject the HLE savestate atomically
+        let mut wrong = Machine::new();
+        wrong.load_test_rom();
+        let before_pc = wrong.cpu.pc;
+        assert_eq!(
+            wrong.import_state(&snap),
+            Err("hle savestate does not match loaded .g1a")
+        );
+        assert!(!wrong.is_hle_mode());
+        assert_eq!(wrong.cpu.pc, before_pc);
+
+        // 2. Restoring into a fresh machine whose flash was restored (like IndexedDB resume)
+        //    must reconstruct identical HleRuntime and behave identically on subsequent execution!
+        let mut m2 = Machine::new();
+        m2.load_rom(&flash_snap);
+        m2.import_state(&snap)
+            .expect("HLE v7 import should succeed");
+        assert!(m2.is_hle_mode());
+        assert_eq!(m2.hle, m1.hle);
+
+        // Advance both 25ms more (timer keeps firing) then press EXE to wake GetKey and finish
+        let more = m1.cpu_hz() / 40;
+        m1.step_cycles(more);
+        m2.step_cycles(more);
+        m1.set_key(1, 2, true);
+        m2.set_key(1, 2, true);
+        m1.step_cycles(50_000);
+        m2.step_cycles(50_000);
+
+        assert!(m1.cpu.halted && m2.cpu.halted);
+        assert_eq!(
+            m1.bus.read32(0x0810_0800).unwrap(),
+            m2.bus.read32(0x0810_0800).unwrap()
+        );
+        assert!(m2.bus.read32(0x0810_0800).unwrap() >= 3);
+        assert_eq!(
+            m1.bus.read32(0x0810_0808).unwrap(),
+            m2.bus.read32(0x0810_0808).unwrap()
+        );
+        assert_eq!(m2.bus.read32(0x0810_0808).unwrap(), 30004);
+        assert_eq!(
+            m1.bus.read32(0x0810_080C).unwrap(),
+            m2.bus.read32(0x0810_080C).unwrap()
+        );
+        assert_ne!(m2.bus.read32(0x0810_080C).unwrap(), 0);
+        assert_eq!(m1.hle, m2.hle);
     }
 }
 
@@ -1454,6 +2095,71 @@ mod kani_proofs {
         let carry: i32 = kani::any();
         if validate_bcd_carry(carry).is_ok() {
             assert!(carry == 0 || carry == 1);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_validated_hle_state_invariants() {
+        let cursor_col: u8 = kani::any();
+        let cursor_row: u8 = kani::any();
+        let next_file_handle: i32 = kani::any();
+        let next_find_handle: i32 = kani::any();
+        let callback_sr_t: u32 = kani::any();
+        if validate_hle_scalars(
+            cursor_col,
+            cursor_row,
+            next_file_handle,
+            next_find_handle,
+            callback_sr_t,
+        )
+        .is_ok()
+        {
+            assert!(cursor_col <= 20);
+            assert!(cursor_row <= 7);
+            assert!(next_file_handle >= 1);
+            assert!(next_find_handle >= 1);
+            assert!(callback_sr_t <= 1);
+        }
+
+        let timer = HleTimer {
+            installed: kani::any(),
+            running: kani::any(),
+            handler_pc: kani::any(),
+            period_ms: kani::any(),
+            next_fire_cycle: kani::any(),
+        };
+        if validate_hle_timer(&timer).is_ok() {
+            let cpu_hz: u64 = kani::any();
+            kani::assume((CRYSTAL_HZ..=MAX_CPU_HZ).contains(&cpu_hz));
+            if timer.running {
+                assert!(timer.installed);
+                assert!(timer.period_ms >= 1);
+                let period_cycles = ((timer.period_ms as u64) * cpu_hz) / 1000;
+                let now: u64 = kani::any();
+                let _ = now.saturating_add(period_cycles.max(1));
+            }
+        }
+
+        // Validate an arbitrary 2-block heap partition and verify no gaps/overlaps/overflows.
+        let b0 = HeapBlock {
+            addr: kani::any(),
+            size: kani::any(),
+            used: kani::any(),
+        };
+        let b1 = HeapBlock {
+            addr: kani::any(),
+            size: kani::any(),
+            used: kani::any(),
+        };
+        let blocks = [b0, b1];
+        if validate_hle_heap(&blocks).is_ok() {
+            assert_eq!(blocks[0].addr, HLE_HEAP_START);
+            assert_eq!(blocks[0].addr + blocks[0].size, blocks[1].addr);
+            assert_eq!(blocks[1].addr + blocks[1].size, HLE_HEAP_END);
+            assert_eq!(blocks[0].size & 7, 0);
+            assert_eq!(blocks[1].size & 7, 0);
+            assert!(blocks[0].size >= 8 && blocks[1].size >= 8);
         }
     }
 }

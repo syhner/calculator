@@ -136,4 +136,109 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn prop_hle_savestate_corruption_atomic_and_safe_to_step(mutation in arb_blob_mutation()) {
+        use sh7305::asm::Asm;
+        use sh7305::debug::CASIO_SYSCALL_DISPATCH;
+        use sh7305::hle::{G1A_ENTRY_VADDR, pack_minimal_g1a};
+
+        let mut a = Asm::new_auto_flush();
+        a.sts_l_pr_push(15);
+        a.mov_imm(4, 32);
+        a.mov_l_lit(2, CASIO_SYSCALL_DISPATCH);
+        a.mov_l_lit(0, 0x0ACD); // malloc(32)
+        a.jsr(2);
+        a.nop();
+        a.mov_l_lit(4, 0x0810_0100);
+        a.mov_l_lit(2, CASIO_SYSCALL_DISPATCH);
+        a.mov_l_lit(0, 0x090F); // GetKey
+        a.jsr(2);
+        a.nop();
+        a.lds_l_pr_pop(15);
+        a.rts();
+        a.nop();
+        let g1a = pack_minimal_g1a(b"@HLEPROP", &a.finish(G1A_ENTRY_VADDR));
+
+        let mut src = Machine::new();
+        src.load_g1a(&g1a).unwrap();
+        src.step_cycles(4096);
+        let valid_blob = src.export_state();
+
+        let mutated = match mutation {
+            BlobMutation::Truncate(n) => valid_blob[..n.min(valid_blob.len())].to_vec(),
+            BlobMutation::Append(extra) => {
+                let mut b = valid_blob.clone();
+                b.extend_from_slice(&extra);
+                b
+            }
+            BlobMutation::FlipBytes(flips) => {
+                let mut b = valid_blob.clone();
+                let len = b.len();
+                for (from_end, off, xor) in flips {
+                    let idx = if from_end {
+                        len - 1 - (off % len)
+                    } else {
+                        off % len
+                    };
+                    b[idx] ^= xor;
+                }
+                b
+            }
+            BlobMutation::OverwriteSlice {
+                from_end,
+                offset,
+                bytes,
+            } => {
+                let mut b = valid_blob.clone();
+                let len = b.len();
+                let start = if from_end {
+                    len.saturating_sub(1 + (offset % len))
+                } else {
+                    offset % len
+                };
+                for (i, byte) in bytes.into_iter().enumerate() {
+                    if start + i < len {
+                        b[start + i] = byte;
+                    }
+                }
+                b
+            }
+            BlobMutation::ArbitraryRaw(raw) => raw,
+            BlobMutation::ValidHeaderPlusJunk(junk) => {
+                let mut b = Vec::with_capacity(12 + junk.len());
+                b.extend_from_slice(&valid_blob[..12]);
+                b.extend_from_slice(&junk);
+                b
+            }
+        };
+
+        let mut dst = Machine::new();
+        dst.load_g1a(&g1a).unwrap();
+        dst.step_cycles(128);
+        let before_blob = dst.export_state();
+
+        match dst.import_state(&mutated) {
+            Err(_) => {
+                prop_assert_eq!(
+                    dst.export_state(),
+                    before_blob,
+                    "Failed HLE import_state mutated target machine"
+                );
+            }
+            Ok(()) => {
+                let _ = dst.cpu_hz();
+                let mut fb = [0u8; 1024];
+                dst.copy_framebuffer(&mut fb);
+                dst.set_key(1, 2, true);
+                dst.step_cycles(64);
+                dst.copy_framebuffer(&mut fb);
+                let re_exported = dst.export_state();
+                prop_assert!(re_exported.len() >= 12);
+                prop_assert_eq!(dst.cpu.sr & !SR_ALLOWED_MASK, 0);
+                prop_assert_eq!(dst.cpu.dsp.a0, Dsp::sext40(dst.cpu.dsp.a0));
+                prop_assert_eq!(dst.cpu.dsp.a1, Dsp::sext40(dst.cpu.dsp.a1));
+            }
+        }
+    }
 }

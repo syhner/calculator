@@ -207,4 +207,110 @@ proptest! {
         prop_assert_eq!(orig.bus.keysc.is_irq_pending(), restored.bus.keysc.is_irq_pending(), "KEYSC irq_pending diverged");
         prop_assert_eq!(orig.bus.intc.highest_pending(0), restored.bus.intc.highest_pending(0), "INTC highest_pending diverged");
     }
+
+    #[test]
+    fn mbt_hle_savestate_behavioral_equivalence(
+        pre_steps in prop::collection::vec(1u32..40_000, 1..6),
+        post_steps in prop::collection::vec(1u32..40_000, 1..6),
+        send_key_before in any::<bool>(),
+        send_key_after in any::<bool>(),
+    ) {
+        use sh7305::asm::Asm;
+        use sh7305::debug::CASIO_SYSCALL_DISPATCH;
+        use sh7305::hle::{G1A_ENTRY_VADDR, pack_minimal_g1a};
+
+        let emit_sc = |a: &mut Asm, id: u32| {
+            a.mov_l_lit(2, CASIO_SYSCALL_DISPATCH);
+            a.mov_l_lit(0, id);
+            a.jsr(2);
+            a.nop();
+        };
+
+        // Add-in with a 5ms timer incrementing RAM[0x0810_0100], Sleep(2ms), GetKey, then Print + PutDisp_DD.
+        let mut a = Asm::new_auto_flush();
+        a.sts_l_pr_push(15);
+        a.mov_l_lit(10, 0x0810_0100);
+        a.mov_imm(0, 0);
+        a.mov_l_store(0, 10);
+
+        a.mov_imm(4, 0);
+        a.mov_l_label(5, "cb");
+        a.mov_imm(6, 5);
+        emit_sc(&mut a, 0x0118); // Timer_Install
+        a.mov_reg(0, 4);
+        emit_sc(&mut a, 0x0119); // Timer_Start
+
+        a.mov_imm(4, 2);
+        emit_sc(&mut a, 0x0420); // Sleep(2)
+
+        a.mov_reg(10, 4);
+        a.add_imm(4, 4);
+        emit_sc(&mut a, 0x090F); // GetKey
+
+        emit_sc(&mut a, 0x0143); // Bdisp_AllClr_VRAM
+        a.mov_imm(4, 0);
+        a.mov_imm(5, 0);
+        emit_sc(&mut a, 0x0138); // Cursor_SetPosition
+        a.mov_l_label(4, "msg");
+        emit_sc(&mut a, 0x013C); // Print
+        emit_sc(&mut a, 0x0028); // Bdisp_PutDisp_DD
+
+        a.lds_l_pr_pop(15);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+
+        a.label("cb");
+        a.mov_l_lit(1, 0x0810_0100);
+        a.mov_l_load(1, 0);
+        a.add_imm(0, 1);
+        a.mov_l_store(0, 1);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+
+        a.label("msg");
+        a.emit_bytes_aligned(b"Ok!\0");
+
+        let g1a = pack_minimal_g1a(b"@HLEMBT", &a.finish(G1A_ENTRY_VADDR));
+        let mut orig = Machine::new();
+        orig.load_g1a(&g1a).unwrap();
+
+        for &cyc in &pre_steps {
+            orig.step_cycles(cyc);
+        }
+        if send_key_before {
+            orig.set_key(1, 2, true);
+            orig.set_key(1, 2, false);
+        }
+
+        let blob = orig.export_state();
+        let mut restored = Machine::new();
+        restored.load_g1a(&g1a).unwrap();
+        restored.import_state(&blob).expect("HLE import_state must succeed");
+
+        for &cyc in &post_steps {
+            orig.step_cycles(cyc);
+            restored.step_cycles(cyc);
+        }
+        if send_key_after {
+            orig.set_key(1, 2, true);
+            restored.set_key(1, 2, true);
+            orig.step_cycles(20_000);
+            restored.step_cycles(20_000);
+        }
+
+        prop_assert_eq!(orig.cpu.pc, restored.cpu.pc);
+        prop_assert_eq!(orig.cpu.cycles, restored.cpu.cycles);
+        prop_assert_eq!(orig.cpu.sleeping, restored.cpu.sleeping);
+        prop_assert_eq!(orig.cpu.halted, restored.cpu.halted);
+        prop_assert_eq!(orig.bus.read32(0x0810_0100), restored.bus.read32(0x0810_0100));
+        prop_assert_eq!(orig.bus.read32(0x0810_0104), restored.bus.read32(0x0810_0104));
+        prop_assert_eq!(&orig.hle, &restored.hle);
+        let mut fb1 = [0u8; LCD_HEIGHT * LCD_VISIBLE_COLS];
+        let mut fb2 = [0u8; LCD_HEIGHT * LCD_VISIBLE_COLS];
+        orig.copy_framebuffer(&mut fb1);
+        restored.copy_framebuffer(&mut fb2);
+        prop_assert_eq!(fb1, fb2);
+    }
 }

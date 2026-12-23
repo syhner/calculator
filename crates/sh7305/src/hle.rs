@@ -14,7 +14,7 @@
 //!   - `0x8807_0400..0x8807_1800`: 5 × 1024-byte `SaveDisp`/`RestoreDisp` slots (`1..=5`)
 //!   - `0x8807_1800..0x8807_F800`: ~56 KiB dynamic heap (`malloc`/`calloc`/`free`)
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
 use crate::bus::{Bus, TlbEntry};
@@ -29,7 +29,7 @@ pub const G1A_ENTRY_VADDR: u32 = 0x0030_0200;
 /// Virtual base address for add-in `.data` / `.bss` user RAM (448 KiB).
 pub const G1A_RAM_VADDR: u32 = 0x0810_0000;
 /// Physical flash offset where the loaded `.g1a` image is stored in HLE mode.
-const HLE_G1A_FLASH_PHYS: usize = 0x0002_0000;
+pub(crate) const HLE_G1A_FLASH_PHYS: usize = 0x0002_0000;
 /// Maximum `.g1a` size that fits before `fls0` (`0x0027_0000`), leaving 64 KiB guard space.
 pub const HLE_MAX_G1A_BYTES: usize = FLS0_START - HLE_G1A_FLASH_PHYS - 0x10000;
 
@@ -37,7 +37,7 @@ pub const HLE_MAX_G1A_BYTES: usize = FLS0_START - HLE_G1A_FLASH_PHYS - 0x10000;
 const HLE_INITIAL_SP: u32 = 0x8806_E000;
 /// Sentinel return PC placed in `PR` at add-in entry so returning from `AddIn_main` halts cleanly.
 pub const HLE_EXIT_PC: u32 = 0x8001_0074;
-/// Sentinel return PC placed in `PR` when invoking an HLE `Timer_Install` SH-4A callback.
+/// Sentinel return PC placed in `PR` when invoking an HLE `Timer_Install` or quit SH-4A callback.
 pub const HLE_TIMER_RETURN_PC: u32 = 0x8001_0078;
 
 /// Primary 1024-byte monochrome VRAM buffer (P1 RAM).
@@ -46,13 +46,16 @@ const HLE_VRAM_BYTES: u32 = (LCD_HEIGHT * LCD_VISIBLE_COLS) as u32; // 1024
 /// Five 1024-byte `SaveDisp` / `RestoreDisp` slots (`num` = 1..=5).
 const HLE_SAVEDISP_BASE: u32 = 0x8807_0400;
 const HLE_SAVEDISP_SLOTS: u32 = 5;
-/// Heap bounds for HLE `malloc` / `calloc` / `free`.
-const HLE_HEAP_START: u32 = 0x8807_1800;
-const HLE_HEAP_END: u32 = 0x8807_F800;
+/// Heap bounds for HLE `malloc` / `calloc` / `realloc` / `free`.
+pub(crate) const HLE_HEAP_START: u32 = 0x8807_1800;
+pub(crate) const HLE_HEAP_END: u32 = 0x8807_F800;
 
-const HLE_MAX_TIMERS: usize = 5;
-const HLE_MAX_OPEN_FILES: usize = 16;
-const HLE_MAX_FIND_HANDLES: usize = 8;
+pub(crate) const HLE_MAX_TIMERS: usize = 5;
+pub(crate) const HLE_MAX_OPEN_FILES: usize = 16;
+pub(crate) const HLE_MAX_FIND_HANDLES: usize = 8;
+pub(crate) const HLE_MAX_KEY_QUEUE: usize = 32;
+pub(crate) const HLE_MAX_OPEN_FILE_BYTES: usize = 1024 * 1024;
+const RTC_TICKS_PER_DAY: u32 = 86_400 * 128;
 
 /// Active blocking syscall wait state so `GetKey`, `Bkey_GetKeyWait`, and `Sleep` never block
 /// the host event loop.
@@ -76,51 +79,52 @@ pub enum HleWait {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct HleTimer {
-    installed: bool,
-    running: bool,
-    handler_pc: u32,
-    period_ms: u32,
-    next_fire_cycle: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HleTimer {
+    pub(crate) installed: bool,
+    pub(crate) running: bool,
+    pub(crate) handler_pc: u32,
+    pub(crate) period_ms: u32,
+    pub(crate) next_fire_cycle: u64,
 }
 
-/// Saved CPU context while executing an SH-4A callback registered via `Timer_Install`.
-#[derive(Clone, Debug)]
-struct SavedCallbackFrame {
-    regs: [u32; 8], // caller-saved r0..r7
-    pc: u32,
-    pr: u32,
-    mach: u32,
-    macl: u32,
-    sr_t: u32,
-    was_sleeping: bool,
+/// Saved CPU context while executing an SH-4A callback registered via `Timer_Install` or quit hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedCallbackFrame {
+    pub(crate) regs: [u32; 8], // caller-saved r0..r7
+    pub(crate) pc: u32,
+    pub(crate) pr: u32,
+    pub(crate) gbr: u32,
+    pub(crate) mach: u32,
+    pub(crate) macl: u32,
+    pub(crate) sr_t: u32,
+    pub(crate) was_sleeping: bool,
 }
 
-#[derive(Clone, Debug)]
-struct OpenFile {
-    name: String,
-    data: Vec<u8>,
-    pos: usize,
-    writable: bool,
-    dirty: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenFile {
+    pub(crate) name: String,
+    pub(crate) data: Vec<u8>,
+    pub(crate) pos: usize,
+    pub(crate) writable: bool,
+    pub(crate) dirty: bool,
 }
 
-#[derive(Clone, Debug)]
-struct FindHandle {
-    entries: Vec<(String, usize)>,
-    index: usize,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FindHandle {
+    pub(crate) entries: Vec<(String, usize)>,
+    pub(crate) index: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HeapBlock {
-    addr: u32,
-    size: u32,
-    used: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeapBlock {
+    pub(crate) addr: u32,
+    pub(crate) size: u32,
+    pub(crate) used: bool,
 }
 
 /// State for the clean-room HLE Casio OS runtime when executing a `.g1a` without a Casio ROM.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HleRuntime {
     /// Original `.g1a` image bytes (retained so `Machine::reset` cleanly restarts the add-in).
     pub g1a_image: Vec<u8>,
@@ -129,25 +133,31 @@ pub struct HleRuntime {
     /// Pending blocking syscall wait state.
     pub wait: HleWait,
     /// Queued `(row, col)` key-down events captured from `Machine::set_key`.
-    key_queue: VecDeque<(u8, u8)>,
+    pub(crate) key_queue: VecDeque<(u8, u8)>,
     /// Sticky modifier flags for `GetKey` (SHIFT / ALPHA).
-    shift_active: bool,
-    alpha_active: bool,
+    pub(crate) shift_active: bool,
+    pub(crate) alpha_active: bool,
+    /// Whether 3-pin serial (`Serial_Open` / `Serial_Close`) is currently open.
+    pub(crate) serial_open: bool,
     /// Text cursor position for `Cursor_SetPosition` (`0x0138`) / `Print` (`0x013C`).
-    cursor_col: u8,
-    cursor_row: u8,
+    pub(crate) cursor_col: u8,
+    pub(crate) cursor_row: u8,
+    /// Optional quit callback registered via `CallbackAtQuitMainFunction` (`0x0494`).
+    pub(crate) quit_callback: Option<u32>,
     /// Software timers (`ID_USER_TIMER1..=5`, indexed `0..5`).
-    timers: [HleTimer; HLE_MAX_TIMERS],
-    /// Saved register context when currently executing a timer callback.
-    active_callback: Option<SavedCallbackFrame>,
+    pub(crate) timers: [HleTimer; HLE_MAX_TIMERS],
+    /// Saved register context when currently executing a timer or quit callback.
+    pub(crate) active_callback: Option<SavedCallbackFrame>,
     /// Open `Bfile` handles (`handle_id -> OpenFile`).
-    open_files: BTreeMap<i32, OpenFile>,
-    next_file_handle: i32,
+    pub(crate) open_files: BTreeMap<i32, OpenFile>,
+    pub(crate) next_file_handle: i32,
     /// Active `Bfile_FindFirst` iterators.
-    find_handles: BTreeMap<i32, FindHandle>,
-    next_find_handle: i32,
+    pub(crate) find_handles: BTreeMap<i32, FindHandle>,
+    pub(crate) next_find_handle: i32,
+    /// Normalized 0-byte files created via `Bfile_CreateEntry_OS` before data is written to `fls0`.
+    pub(crate) empty_files: BTreeSet<String>,
     /// Simple coalescing block allocator over `HLE_HEAP_START..HLE_HEAP_END`.
-    heap: Vec<HeapBlock>,
+    pub(crate) heap: Vec<HeapBlock>,
     /// Unimplemented syscall IDs hit during execution (`syscall_id -> hit_count`).
     pub unhandled_syscalls: BTreeMap<u32, u32>,
     /// Total syscalls dispatched in this HLE session.
@@ -165,14 +175,17 @@ impl HleRuntime {
             key_queue: VecDeque::new(),
             shift_active: false,
             alpha_active: false,
+            serial_open: false,
             cursor_col: 0,
             cursor_row: 0,
+            quit_callback: None,
             timers: [HleTimer::default(); HLE_MAX_TIMERS],
             active_callback: None,
             open_files: BTreeMap::new(),
             next_file_handle: 1,
             find_handles: BTreeMap::new(),
             next_find_handle: 1,
+            empty_files: BTreeSet::new(),
             heap: vec![HeapBlock {
                 addr: HLE_HEAP_START,
                 size: HLE_HEAP_END - HLE_HEAP_START,
@@ -186,7 +199,7 @@ impl HleRuntime {
 
     /// Enqueues a hardware key-down event for `GetKey` / `Bkey_GetKeyWait`.
     pub(crate) fn push_key_down(&mut self, row: u8, col: u8) {
-        if self.key_queue.len() < 32 {
+        if self.key_queue.len() < HLE_MAX_KEY_QUEUE {
             self.key_queue.push_back((row, col));
         }
     }
@@ -241,8 +254,8 @@ impl HleRuntime {
         s
     }
 
-    fn heap_alloc(&mut self, raw_size: u32) -> u32 {
-        let size = (raw_size.max(1) + 7) & !7;
+    pub(crate) fn heap_alloc(&mut self, raw_size: u32) -> u32 {
+        let size = (raw_size.max(1).saturating_add(7)) & !7;
         for i in 0..self.heap.len() {
             if !self.heap[i].used && self.heap[i].size >= size {
                 let addr = self.heap[i].addr;
@@ -265,7 +278,14 @@ impl HleRuntime {
         0 // NULL (out of heap)
     }
 
-    fn heap_free(&mut self, ptr: u32) {
+    pub(crate) fn heap_block_size(&self, ptr: u32) -> Option<u32> {
+        self.heap
+            .iter()
+            .find(|b| b.addr == ptr && b.used)
+            .map(|b| b.size)
+    }
+
+    pub(crate) fn heap_free(&mut self, ptr: u32) {
         if ptr == 0 {
             return;
         }
@@ -453,12 +473,17 @@ impl Machine {
                 HleWait::None => {}
                 HleWait::GetKey { out_ptr, return_pc } => {
                     if let Some(keycode) = self.hle_pop_getkey_code() {
-                        let _ = self.bus.write32(out_ptr, keycode);
+                        if out_ptr != 0 {
+                            let _ = self.bus.write32(out_ptr, keycode);
+                        }
                         self.cpu.r[0] = 1;
                         self.cpu.pc = return_pc;
                         self.cpu.sleeping = false;
                         if let Some(h) = self.hle.as_mut() {
                             h.wait = HleWait::None;
+                        }
+                        if keycode == 30003 {
+                            self.hle_maybe_invoke_quit_callback();
                         }
                     }
                 }
@@ -529,31 +554,51 @@ impl Machine {
                 None
             });
             if let Some(handler_pc) = due_handler {
-                let frame = SavedCallbackFrame {
-                    regs: [
-                        self.cpu.r[0],
-                        self.cpu.r[1],
-                        self.cpu.r[2],
-                        self.cpu.r[3],
-                        self.cpu.r[4],
-                        self.cpu.r[5],
-                        self.cpu.r[6],
-                        self.cpu.r[7],
-                    ],
-                    pc: self.cpu.pc,
-                    pr: self.cpu.pr,
-                    mach: self.cpu.mach,
-                    macl: self.cpu.macl,
-                    sr_t: self.cpu.sr & 1,
-                    was_sleeping: self.cpu.sleeping,
-                };
-                if let Some(h) = self.hle.as_mut() {
-                    h.active_callback = Some(frame);
-                }
-                self.cpu.sleeping = false;
-                self.cpu.pr = HLE_TIMER_RETURN_PC;
-                self.cpu.pc = handler_pc;
+                self.hle_invoke_callback(handler_pc);
             }
+        }
+    }
+
+    fn hle_invoke_callback(&mut self, handler_pc: u32) {
+        if handler_pc == 0
+            || self
+                .hle
+                .as_ref()
+                .is_none_or(|h| h.active_callback.is_some())
+        {
+            return;
+        }
+        let frame = SavedCallbackFrame {
+            regs: [
+                self.cpu.r[0],
+                self.cpu.r[1],
+                self.cpu.r[2],
+                self.cpu.r[3],
+                self.cpu.r[4],
+                self.cpu.r[5],
+                self.cpu.r[6],
+                self.cpu.r[7],
+            ],
+            pc: self.cpu.pc,
+            pr: self.cpu.pr,
+            gbr: self.cpu.gbr,
+            mach: self.cpu.mach,
+            macl: self.cpu.macl,
+            sr_t: self.cpu.sr & 1,
+            was_sleeping: self.cpu.sleeping,
+        };
+        if let Some(h) = self.hle.as_mut() {
+            h.active_callback = Some(frame);
+        }
+        self.cpu.sleeping = false;
+        self.cpu.pr = HLE_TIMER_RETURN_PC;
+        self.cpu.pc = handler_pc;
+    }
+
+    fn hle_maybe_invoke_quit_callback(&mut self) {
+        let cb = self.hle.as_ref().and_then(|h| h.quit_callback);
+        if let Some(handler_pc) = cb {
+            self.hle_invoke_callback(handler_pc);
         }
     }
 
@@ -565,6 +610,7 @@ impl Machine {
         self.cpu.r[..8].copy_from_slice(&frame.regs);
         self.cpu.pc = frame.pc;
         self.cpu.pr = frame.pr;
+        self.cpu.gbr = frame.gbr;
         self.cpu.mach = frame.mach;
         self.cpu.macl = frame.macl;
         self.cpu.set_sr((self.cpu.sr & !1) | (frame.sr_t & 1));
@@ -706,6 +752,11 @@ impl Machine {
             // ---- RTC & Timers ----
             // 0x0039: void RTC_Reset(int mode)
             0x0039 => {
+                if r4 != 0 {
+                    self.bus.rtc.sec = 0;
+                    self.bus.rtc.min = 0;
+                    self.bus.rtc.hour = 0;
+                }
                 self.bus.rtc.sub256 = 0;
                 self.bus.rtc.r64cnt = 0;
                 self.bus.rtc.cycle_acc = 0;
@@ -746,7 +797,12 @@ impl Machine {
                 let rtc = &self.bus.rtc;
                 let secs = (rtc.hour as u32) * 3600 + (rtc.min as u32) * 60 + (rtc.sec as u32);
                 let now_ticks = secs.wrapping_mul(128).wrapping_add(rtc.r64cnt as u32);
-                let elapsed_ticks = now_ticks.wrapping_sub(r4);
+                let start = r4 % RTC_TICKS_PER_DAY;
+                let elapsed_ticks = if now_ticks >= start {
+                    now_ticks - start
+                } else {
+                    RTC_TICKS_PER_DAY - start + now_ticks
+                };
                 let needed_ticks = ((r5 as u64) * 128).div_ceil(1000) as u32;
                 self.cpu.r[0] = u32::from(elapsed_ticks >= needed_ticks);
                 self.cpu.pc = return_pc;
@@ -852,6 +908,9 @@ impl Machine {
                     }
                     self.cpu.r[0] = 1;
                     self.cpu.pc = return_pc;
+                    if keycode == 30003 {
+                        self.hle_maybe_invoke_quit_callback();
+                    }
                 } else {
                     if let Some(h) = self.hle.as_mut() {
                         h.wait = HleWait::GetKey {
@@ -904,10 +963,28 @@ impl Machine {
                 }
             }
 
+            // ---- System / MMU / Lifecycle ----
+            // 0x03FA: Hmem_SetMMU(...) (HLE UTLB already maps add-in code + user RAM)
+            0x03FA => {
+                self.cpu.r[0] = 0;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0494: void CallbackAtQuitMainFunction(void (*callback)(void))
+            0x0494 => {
+                if let Some(h) = self.hle.as_mut() {
+                    h.quit_callback = if r4 == 0 { None } else { Some(r4) };
+                }
+                self.cpu.r[0] = 0;
+                self.cpu.pc = return_pc;
+            }
+
             // ---- 3-pin Serial (SCIF0) ----
             // 0x040C: int Serial_ReadOneByte(unsigned char *result)
             0x040C => {
-                if !self.bus.scif.rx_fifo.is_empty() {
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                if !open {
+                    self.cpu.r[0] = 3; // port closed
+                } else if !self.bus.scif.rx_fifo.is_empty() {
                     let b = self.bus.scif.read8(0x14);
                     if r4 != 0 {
                         let _ = self.bus.write8(r4, b);
@@ -918,22 +995,135 @@ impl Machine {
                 }
                 self.cpu.pc = return_pc;
             }
+            // 0x040D: int Serial_ReadNBytes(unsigned char *dst, int max_size, short *actual_size)
+            0x040D => {
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                if !open {
+                    self.cpu.r[0] = 3;
+                } else {
+                    let max_n = (r5 as i32).clamp(0, 16) as usize;
+                    let mut count = 0usize;
+                    while count < max_n && !self.bus.scif.rx_fifo.is_empty() {
+                        let b = self.bus.scif.read8(0x14);
+                        if r4 != 0 {
+                            let _ = self.bus.write8(r4.wrapping_add(count as u32), b);
+                        }
+                        count += 1;
+                    }
+                    if r6 != 0 {
+                        let _ = self.bus.write16(r6, count as u16);
+                    }
+                    self.cpu.r[0] = if count > 0 { 0 } else { 1 };
+                }
+                self.cpu.pc = return_pc;
+            }
             // 0x040E: int Serial_BufferedTransmitOneByte(unsigned char byte)
             0x040E => {
-                self.bus.scif.write8(0x0C, r4 as u8);
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                if !open {
+                    self.cpu.r[0] = 3;
+                } else if self.bus.scif.tx_fifo.len() >= 16 {
+                    self.cpu.r[0] = 2; // TX buffer full
+                } else {
+                    self.bus.scif.write8(0x0C, r4 as u8);
+                    self.cpu.r[0] = 0;
+                }
+                self.cpu.pc = return_pc;
+            }
+            // 0x040F: int Serial_BufferedTransmitNBytes(unsigned char *src, int size)
+            0x040F => {
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                let size = r5 as i32;
+                if !open {
+                    self.cpu.r[0] = 3;
+                } else if size < 0 {
+                    self.cpu.r[0] = 1;
+                } else if self.bus.scif.tx_fifo.len().saturating_add(size as usize) > 16 {
+                    self.cpu.r[0] = 2; // not enough TX capacity
+                } else {
+                    for i in 0..(size as usize) {
+                        let b = self.bus.read8(r4.wrapping_add(i as u32)).unwrap_or(0);
+                        self.bus.scif.write8(0x0C, b);
+                    }
+                    self.cpu.r[0] = 0;
+                }
+                self.cpu.pc = return_pc;
+            }
+            // 0x0410: int Serial_DirectTransmitOneByte(unsigned char byte)
+            0x0410 => {
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                if !open {
+                    self.cpu.r[0] = 3;
+                } else {
+                    self.bus.scif.write8(0x0C, r4 as u8);
+                    self.cpu.r[0] = 0;
+                }
+                self.cpu.pc = return_pc;
+            }
+            // 0x0411: int Serial_GetRxBufferSize(void) (Serial_PollRX)
+            0x0411 => {
+                self.cpu.r[0] = self.bus.scif.rx_fifo.len() as u32;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0412: int Serial_GetTxBufferFreeCapacity(void) (Serial_PollTX)
+            0x0412 => {
+                self.cpu.r[0] = 16u32.saturating_sub(self.bus.scif.tx_fifo.len() as u32);
+                self.cpu.pc = return_pc;
+            }
+            // 0x0413: int Serial_ClearReceiveBuffer(void)
+            0x0413 => {
+                self.bus.scif.rx_fifo.clear();
+                self.cpu.r[0] = 0;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0414: int Serial_ClearTransmitBuffer(void)
+            0x0414 => {
+                self.bus.scif.tx_fifo.clear();
                 self.cpu.r[0] = 0;
                 self.cpu.pc = return_pc;
             }
             // 0x0418: int Serial_Open(unsigned char *mode)
             0x0418 => {
+                if let Some(h) = self.hle.as_mut() {
+                    h.serial_open = true;
+                }
+                self.bus.cpg.mstpcr0 &= !(1 << 7); // Un-gate SCIF0 module clock
                 self.bus.scif.write16(0x08, 0x0030); // TE | RE
                 self.cpu.r[0] = 0;
                 self.cpu.pc = return_pc;
             }
             // 0x0419: int Serial_Close(int mode)
             0x0419 => {
+                if let Some(h) = self.hle.as_mut() {
+                    h.serial_open = false;
+                }
+                if r4 == 1 {
+                    self.bus.scif.rx_fifo.clear();
+                    self.bus.scif.tx_fifo.clear();
+                }
                 self.bus.scif.write16(0x08, 0x0000);
                 self.cpu.r[0] = 0;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0422: int Serial_Peek(int index, unsigned char *dst)
+            0x0422 => {
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                if !open {
+                    self.cpu.r[0] = 3;
+                } else if let Some(&b) = self.bus.scif.rx_fifo.get(r4 as usize) {
+                    if r5 != 0 {
+                        let _ = self.bus.write8(r5, b);
+                    }
+                    self.cpu.r[0] = 0;
+                } else {
+                    self.cpu.r[0] = 1;
+                }
+                self.cpu.pc = return_pc;
+            }
+            // 0x0425: int Serial_IsOpen(void) (1 = open, 3 = closed)
+            0x0425 => {
+                let open = self.hle.as_ref().is_some_and(|h| h.serial_open);
+                self.cpu.r[0] = if open { 1 } else { 3 };
                 self.cpu.pc = return_pc;
             }
 
@@ -982,6 +1172,26 @@ impl Machine {
                 self.cpu.r[0] = res as u32;
                 self.cpu.pc = return_pc;
             }
+            // 0x0433: int Bfile_SeekFile_OS(int handle, int pos)
+            0x0433 => {
+                let handle = r4 as i32;
+                let pos = r5 as i32;
+                let res = if pos < 0 {
+                    -1
+                } else if let Some(file) = self
+                    .hle
+                    .as_mut()
+                    .and_then(|h| h.open_files.get_mut(&handle))
+                {
+                    let clamped = (pos as usize).min(file.data.len());
+                    file.pos = clamped;
+                    clamped as i32
+                } else {
+                    -1
+                };
+                self.cpu.r[0] = res as u32;
+                self.cpu.pc = return_pc;
+            }
             // 0x0434: int Bfile_CreateEntry_OS(const FONTCHARACTER *filename, int mode, int *size)
             0x0434 => {
                 let raw = read_utf16be_string(&mut self.bus, r4, 128);
@@ -997,6 +1207,14 @@ impl Machine {
             // 0x0435: int Bfile_WriteFile_OS(int handle, const void *buf, int size)
             0x0435 => {
                 let res = self.hle_bfile_write(r4 as i32, r5, r6 as i32);
+                self.cpu.r[0] = res as u32;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0438: int Bfile_RenameEntry(const FONTCHARACTER *old_path, const FONTCHARACTER *new_path)
+            0x0438 => {
+                let old_raw = read_utf16be_string(&mut self.bus, r4, 128);
+                let new_raw = read_utf16be_string(&mut self.bus, r5, 128);
+                let res = self.hle_bfile_rename(&old_raw, &new_raw);
                 self.cpu.r[0] = res as u32;
                 self.cpu.pc = return_pc;
             }
@@ -1045,6 +1263,41 @@ impl Machine {
                 self.cpu.r[0] = self.hle.as_mut().map_or(0, |h| h.heap_alloc(r4));
                 self.cpu.pc = return_pc;
             }
+            // 0x0ACE: void* realloc(void *ptr, size_t size)
+            0x0ACE => {
+                let ptr = r4;
+                let new_size = r5;
+                let res = if ptr == 0 {
+                    self.hle.as_mut().map_or(0, |h| h.heap_alloc(new_size))
+                } else if new_size == 0 {
+                    if let Some(h) = self.hle.as_mut() {
+                        h.heap_free(ptr);
+                    }
+                    0
+                } else if let Some(old_size) =
+                    self.hle.as_ref().and_then(|h| h.heap_block_size(ptr))
+                {
+                    if new_size <= old_size {
+                        ptr
+                    } else {
+                        let new_ptr = self.hle.as_mut().map_or(0, |h| h.heap_alloc(new_size));
+                        if new_ptr != 0 {
+                            for i in 0..old_size {
+                                let b = self.bus.read8(ptr.wrapping_add(i)).unwrap_or(0);
+                                let _ = self.bus.write8(new_ptr.wrapping_add(i), b);
+                            }
+                            if let Some(h) = self.hle.as_mut() {
+                                h.heap_free(ptr);
+                            }
+                        }
+                        new_ptr
+                    }
+                } else {
+                    0
+                };
+                self.cpu.r[0] = res;
+                self.cpu.pc = return_pc;
+            }
             // 0x0E6B: void* calloc(size_t nmemb, size_t size)
             0x0E6B => {
                 let total = r4.saturating_mul(r5);
@@ -1086,8 +1339,20 @@ impl Machine {
         let Some(name) = parse_bfile_name(raw_path) else {
             return -1;
         };
-        let Ok(data) = fls0::read_file(&self.bus.flash, &name) else {
-            return -1; // ENTRY_NOT_FOUND
+        let norm = name.to_ascii_uppercase();
+        let data = match fls0::read_file(&self.bus.flash, &name) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let is_empty = self
+                    .hle
+                    .as_ref()
+                    .is_some_and(|h| h.empty_files.contains(&norm));
+                if is_empty {
+                    Vec::new()
+                } else {
+                    return -1; // ENTRY_NOT_FOUND
+                }
+            }
         };
         let Some(h) = self.hle.as_mut() else {
             return -1;
@@ -1102,7 +1367,7 @@ impl Machine {
         h.open_files.insert(
             handle,
             OpenFile {
-                name,
+                name: norm,
                 data,
                 pos: 0,
                 writable,
@@ -1116,16 +1381,20 @@ impl Machine {
         let Some(file) = self.hle.as_mut().and_then(|h| h.open_files.remove(&handle)) else {
             return -1;
         };
-        if file.dirty
-            && fls0::write_file(
+        if file.dirty && !file.data.is_empty() {
+            if fls0::write_file(
                 &mut self.bus.flash,
                 &mut self.bus.flash_dirty_sectors,
                 &file.name,
                 &file.data,
             )
             .is_err()
-        {
-            return -1;
+            {
+                return -1;
+            }
+            if let Some(h) = self.hle.as_mut() {
+                h.empty_files.remove(&file.name);
+            }
         }
         0
     }
@@ -1138,17 +1407,34 @@ impl Machine {
         let Some(name) = parse_bfile_name(raw_path) else {
             return -1;
         };
-        if size > 1024 * 1024 {
+        if size > HLE_MAX_OPEN_FILE_BYTES {
             return -1;
+        }
+        let norm = name.to_ascii_uppercase();
+        if size == 0 {
+            let _ = fls0::delete_file(
+                &mut self.bus.flash,
+                &mut self.bus.flash_dirty_sectors,
+                &norm,
+            );
+            if let Some(h) = self.hle.as_mut() {
+                h.empty_files.insert(norm);
+            }
+            return 0;
         }
         let zeros = vec![0u8; size];
         match fls0::write_file(
             &mut self.bus.flash,
             &mut self.bus.flash_dirty_sectors,
-            &name,
+            &norm,
             &zeros,
         ) {
-            Ok(_) => 0,
+            Ok(_) => {
+                if let Some(h) = self.hle.as_mut() {
+                    h.empty_files.remove(&norm);
+                }
+                0
+            }
             Err(_) => -1,
         }
     }
@@ -1184,7 +1470,7 @@ impl Machine {
     }
 
     fn hle_bfile_write(&mut self, handle: i32, buf_ptr: u32, size: i32) -> i32 {
-        if !(0..=1024 * 1024).contains(&size) {
+        if !(0..=HLE_MAX_OPEN_FILE_BYTES as i32).contains(&size) {
             return -1;
         }
         let mut bytes = vec![0u8; size as usize];
@@ -1202,7 +1488,10 @@ impl Machine {
             if !file.writable {
                 return -1;
             }
-            let end = file.pos + bytes.len();
+            let end = file.pos.saturating_add(bytes.len());
+            if end > HLE_MAX_OPEN_FILE_BYTES {
+                return -1;
+            }
             if end > file.data.len() {
                 file.data.resize(end, 0);
             }
@@ -1211,33 +1500,91 @@ impl Machine {
             file.dirty = true;
             (file.name.clone(), file.data.clone())
         };
-        // Persist eagerly so fls0 stays up to date even before close
-        let _ = fls0::write_file(
-            &mut self.bus.flash,
-            &mut self.bus.flash_dirty_sectors,
-            &flush_info.0,
-            &flush_info.1,
-        );
-        if let Some(file) = self
-            .hle
-            .as_mut()
-            .and_then(|h| h.open_files.get_mut(&handle))
-        {
-            file.dirty = false;
+        if !flush_info.1.is_empty() {
+            // Persist eagerly so fls0 stays up to date even before close
+            if fls0::write_file(
+                &mut self.bus.flash,
+                &mut self.bus.flash_dirty_sectors,
+                &flush_info.0,
+                &flush_info.1,
+            )
+            .is_err()
+            {
+                return -1;
+            }
+            if let Some(h) = self.hle.as_mut() {
+                h.empty_files.remove(&flush_info.0);
+                if let Some(file) = h.open_files.get_mut(&handle) {
+                    file.dirty = false;
+                }
+            }
         }
         bytes.len() as i32
+    }
+
+    fn hle_bfile_rename(&mut self, old_raw: &str, new_raw: &str) -> i32 {
+        let (Some(old_name), Some(new_name)) =
+            (parse_bfile_name(old_raw), parse_bfile_name(new_raw))
+        else {
+            return -1;
+        };
+        let old_norm = old_name.to_ascii_uppercase();
+        let new_norm = new_name.to_ascii_uppercase();
+        if old_norm == new_norm {
+            return 0;
+        }
+        if let Ok(data) = fls0::read_file(&self.bus.flash, &old_norm) {
+            if fls0::write_file(
+                &mut self.bus.flash,
+                &mut self.bus.flash_dirty_sectors,
+                &new_norm,
+                &data,
+            )
+            .is_err()
+            {
+                return -1;
+            }
+            let _ = fls0::delete_file(
+                &mut self.bus.flash,
+                &mut self.bus.flash_dirty_sectors,
+                &old_norm,
+            );
+            if let Some(h) = self.hle.as_mut() {
+                h.empty_files.remove(&old_norm);
+                h.empty_files.remove(&new_norm);
+            }
+            return 0;
+        }
+        if let Some(h) = self.hle.as_mut()
+            && h.empty_files.remove(&old_norm)
+        {
+            let _ = fls0::delete_file(
+                &mut self.bus.flash,
+                &mut self.bus.flash_dirty_sectors,
+                &new_norm,
+            );
+            h.empty_files.insert(new_norm);
+            return 0;
+        }
+        -1
     }
 
     fn hle_bfile_delete(&mut self, raw_path: &str) -> i32 {
         let Some(name) = parse_bfile_name(raw_path) else {
             return -1;
         };
+        let norm = name.to_ascii_uppercase();
+        let removed_empty = self
+            .hle
+            .as_mut()
+            .is_some_and(|h| h.empty_files.remove(&norm));
         match fls0::delete_file(
             &mut self.bus.flash,
             &mut self.bus.flash_dirty_sectors,
-            &name,
+            &norm,
         ) {
             Ok(true) => 0,
+            _ if removed_empty => 0,
             _ => -1,
         }
     }
@@ -1253,12 +1600,21 @@ impl Machine {
             return -1;
         };
         let listing = fls0::list_files(&self.bus.flash);
-        let entries: Vec<(String, usize)> = listing
+        let mut entries: Vec<(String, usize)> = listing
             .files
             .into_iter()
             .filter(|f| f.folder.is_none() && wildcard_match(&pat_name, &f.name))
             .map(|f| (f.name, f.size))
             .collect();
+        if let Some(h) = self.hle.as_ref() {
+            for name in &h.empty_files {
+                if wildcard_match(&pat_name, name)
+                    && !entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+                {
+                    entries.push((name.clone(), 0));
+                }
+            }
+        }
         if entries.is_empty() {
             return -16; // FILE_NOT_FOUND
         }
@@ -1464,7 +1820,18 @@ fn matrix_to_getkey_code(row: u8, col: u8, shift: bool, alpha: bool) -> u32 {
             (8, 3) => return 30037, // KEY_CTRL_SETUP
             (8, 4) => return 30028, // KEY_CTRL_PRGM
             (4, 3) => return 30026, // KEY_CTRL_INS
+            (8, 1) => return 30022, // KEY_CTRL_PAGEUP
+            (7, 2) => return 30024, // KEY_CTRL_PAGEDOWN
+            (4, 6) => return 30029, // KEY_CTRL_CAPTURE
+            (4, 5) => return 30030, // KEY_CTRL_CLIP
+            (4, 4) => return 30031, // KEY_CTRL_PASTE
+            (3, 6) => return 30032, // KEY_CTRL_CATALOG
+            (2, 3) => return b'[' as u32,
+            (2, 2) => return b']' as u32,
+            (3, 3) => return b'{' as u32,
+            (3, 2) => return b'}' as u32,
             (1, 5) => return b'=' as u32,
+            (1, 4) => return 0xD0, // KEY_CHAR_PI
             _ => {}
         }
     }
@@ -1526,20 +1893,21 @@ fn matrix_to_getkey_code(row: u8, col: u8, shift: bool, alpha: bool) -> u32 {
     }
 }
 
-/// Draws a clean-room 5×7 printable ASCII glyph into HLE VRAM (`HLE_VRAM_ADDR`).
+/// Draws a clean-room 5×7 printable ASCII glyph inside a 6×8 cell in HLE VRAM (`HLE_VRAM_ADDR`),
+/// clearing the trailing column/row so overwriting previous text leaves no stray pixels.
 fn draw_glyph_5x7_to_vram(bus: &mut Bus, x0: usize, y0: usize, ch: char, invert: bool) {
     let g = glyph_5x7(ch);
-    for (dy, &row_bits) in g.iter().enumerate() {
+    for (dy, row_bits) in g.iter().copied().chain(std::iter::once(0)).enumerate() {
         let y = y0 + dy;
         if y >= LCD_HEIGHT {
             continue;
         }
-        for dx in 0..5 {
+        for dx in 0..6 {
             let x = x0 + dx;
             if x >= 128 {
                 continue;
             }
-            let on = ((row_bits >> (4 - dx)) & 1) != 0;
+            let on = dx < 5 && ((row_bits >> (4 - dx)) & 1) != 0;
             let pix = if invert { !on } else { on };
             let addr = HLE_VRAM_ADDR + (y * LCD_VISIBLE_COLS + (x >> 3)) as u32;
             let mask = 0x80u8 >> (x & 7);
@@ -1550,9 +1918,9 @@ fn draw_glyph_5x7_to_vram(bus: &mut Bus, x0: usize, y0: usize, ch: char, invert:
     }
 }
 
-/// Clean-room 5×7 printable ASCII bitmap font (`0x20..=0x7E`).
+/// Clean-room 5×7 printable ASCII bitmap font (`0x20..=0x7E`, uppercase, lowercase, and punctuation).
 fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+    match ch {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
@@ -1579,6 +1947,32 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
@@ -1600,25 +1994,33 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
         '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
         ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '{' => [0x06, 0x08, 0x08, 0x10, 0x08, 0x08, 0x06],
+        '}' => [0x0C, 0x02, 0x02, 0x01, 0x02, 0x02, 0x0C],
         '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
         '\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '`' => [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
         '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
         '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
         '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
         _ => [0; 7],
     }
 }
 
 /// Packs raw SH-4A code bytes into a valid clean-room `.g1a` image (512-byte header + code).
-#[cfg(test)]
-pub(crate) fn pack_test_g1a(internal_name: &[u8], code: &[u8]) -> Vec<u8> {
+pub fn pack_minimal_g1a(internal_name: &[u8], code: &[u8]) -> Vec<u8> {
     let total_size = 0x200 + code.len();
     let mut g1a = vec![0u8; total_size];
 
@@ -1679,7 +2081,7 @@ mod tests {
         a.label("hello_str");
         a.emit_bytes_aligned(b"HI\0");
 
-        let g1a = pack_test_g1a(b"@HLETEST", &a.finish(G1A_ENTRY_VADDR));
+        let g1a = pack_minimal_g1a(b"@HLETEST", &a.finish(G1A_ENTRY_VADDR));
         let mut m = Machine::new();
         let meta = m.load_g1a(&g1a).expect("load_g1a should succeed");
         assert_eq!(meta.internal_name, "@HLETEST");
@@ -1759,7 +2161,7 @@ mod tests {
         a.rts();
         a.nop();
 
-        let g1a = pack_test_g1a(b"@KEYS", &a.finish(G1A_ENTRY_VADDR));
+        let g1a = pack_minimal_g1a(b"@KEYS", &a.finish(G1A_ENTRY_VADDR));
         let mut m = Machine::new();
         m.load_g1a(&g1a).unwrap();
 
@@ -1854,7 +2256,7 @@ mod tests {
         a.rts();
         a.nop();
 
-        let g1a = pack_test_g1a(b"@TIMER", &a.finish(G1A_ENTRY_VADDR));
+        let g1a = pack_minimal_g1a(b"@TIMER", &a.finish(G1A_ENTRY_VADDR));
         let mut m = Machine::new();
         m.load_g1a(&g1a).unwrap();
 
@@ -1998,7 +2400,7 @@ mod tests {
             .collect();
         a.emit_bytes_aligned(&pat_bytes);
 
-        let g1a = pack_test_g1a(b"@BFILE", &a.finish(G1A_ENTRY_VADDR));
+        let g1a = pack_minimal_g1a(b"@BFILE", &a.finish(G1A_ENTRY_VADDR));
         let mut m = Machine::new();
         m.load_g1a(&g1a).unwrap();
         m.step_cycles(100_000);
@@ -2066,5 +2468,277 @@ mod tests {
             0xFF,
             "PROBE.g1a should draw solid OK banner"
         );
+    }
+
+    #[test]
+    fn hle_serial_full_syscall_family() {
+        let mut a = Asm::new_auto_flush();
+        a.sts_l_pr_push(15);
+        // Results at 0x0810_0400:
+        //   +0x00: Serial_IsOpen before Open (expect 3)
+        //   +0x04: Serial_IsOpen after Open (expect 1)
+        //   +0x08: Serial_GetRxBufferSize (expect 3)
+        //   +0x0C: Serial_Peek(1) byte (expect 0x55)
+        //   +0x10: Serial_ReadNBytes ret (expect 0)
+        //   +0x14: actual_size read (u16 in low 16 bits, expect 2)
+        //   +0x18: read bytes [0], [1] (0xAA, 0x55)
+        //   +0x1C: Serial_GetTxBufferFreeCapacity after sending 3 bytes (expect 13)
+        //   +0x20: Serial_IsOpen after Close (expect 3)
+        a.mov_l_lit(10, 0x0810_0400);
+
+        emit_syscall(&mut a, 0x0425); // Serial_IsOpen -> 3
+        a.mov_l_store_disp(0, 10, 0);
+
+        a.mov_imm(4, 0);
+        emit_syscall(&mut a, 0x0418); // Serial_Open
+
+        emit_syscall(&mut a, 0x0425); // Serial_IsOpen -> 1
+        a.mov_l_store_disp(0, 10, 1);
+
+        // Wait 1ms so test harness can inject RX bytes after Serial_Open enables RE
+        a.mov_imm(4, 1);
+        emit_syscall(&mut a, 0x0420); // Sleep(1)
+
+        emit_syscall(&mut a, 0x0411); // Serial_GetRxBufferSize -> 3
+        a.mov_l_store_disp(0, 10, 2);
+
+        // Serial_Peek(1, &buf_peek)
+        a.mov_imm(4, 1);
+        a.mov_reg(10, 5);
+        a.add_imm(5, 0x0C);
+        emit_syscall(&mut a, 0x0422);
+
+        // Serial_ReadNBytes(0x0810_0418, 2, 0x0810_0414)
+        a.mov_reg(10, 4);
+        a.add_imm(4, 0x18);
+        a.mov_imm(5, 2);
+        a.mov_reg(10, 6);
+        a.add_imm(6, 0x14);
+        emit_syscall(&mut a, 0x040D);
+        a.mov_l_store_disp(0, 10, 4);
+
+        // Serial_ClearReceiveBuffer
+        emit_syscall(&mut a, 0x0413);
+
+        // Serial_BufferedTransmitNBytes(tx_str, 3)
+        a.mov_l_label(4, "tx_bytes");
+        a.mov_imm(5, 3);
+        emit_syscall(&mut a, 0x040F);
+
+        emit_syscall(&mut a, 0x0412); // Serial_GetTxBufferFreeCapacity -> 16 (drained to host_tx)
+        a.mov_l_store_disp(0, 10, 7);
+
+        a.mov_imm(4, 0); // close without clearing TX so host can drain it
+        emit_syscall(&mut a, 0x0419);
+
+        emit_syscall(&mut a, 0x0425); // Serial_IsOpen -> 3
+        a.mov_l_store_disp(0, 10, 8);
+
+        a.lds_l_pr_pop(15);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+        a.label("tx_bytes");
+        a.emit_bytes_aligned(b"XYZ\0");
+
+        let g1a = pack_minimal_g1a(b"@SERIAL", &a.finish(G1A_ENTRY_VADDR));
+        let mut m = Machine::new();
+        m.load_g1a(&g1a).unwrap();
+        // Step until blocked in Sleep(1) right after Serial_Open
+        m.step_cycles(10_000);
+        assert!(matches!(
+            m.hle.as_ref().unwrap().wait,
+            HleWait::Sleep { .. }
+        ));
+        m.scif_inject_rx(&[0xAA, 0x55, 0xCC]);
+        let two_ms = m.cpu_hz() / 500;
+        m.step_cycles(two_ms + 50_000);
+        assert!(m.cpu.halted);
+        assert!(m.hle.as_ref().unwrap().unhandled_syscalls.is_empty());
+
+        assert_eq!(m.bus.read32(0x0810_0400).unwrap(), 3);
+        assert_eq!(m.bus.read32(0x0810_0404).unwrap(), 1);
+        assert_eq!(m.bus.read32(0x0810_0408).unwrap(), 3);
+        assert_eq!(m.bus.read8(0x0810_040C).unwrap(), 0x55);
+        assert_eq!(m.bus.read32(0x0810_0410).unwrap(), 0);
+        assert_eq!(m.bus.read16(0x0810_0414).unwrap(), 2);
+        assert_eq!(m.bus.read8(0x0810_0418).unwrap(), 0xAA);
+        assert_eq!(m.bus.read8(0x0810_0419).unwrap(), 0x55);
+        assert_eq!(m.bus.read32(0x0810_041C).unwrap(), 16);
+        assert_eq!(m.bus.read32(0x0810_0420).unwrap(), 3);
+        assert_eq!(m.scif_drain_tx(), b"XYZ");
+        assert!(m.bus.scif.rx_fifo.is_empty());
+    }
+
+    #[test]
+    fn hle_bfile_zero_byte_seek_rename_realloc_and_quit_callback() {
+        let mut a = Asm::new_auto_flush();
+        a.sts_l_pr_push(15);
+        // Results at 0x0810_0500:
+        //   +0x00: Bfile_CreateEntry(0 bytes) ret (expect 0)
+        //   +0x04: Bfile_SeekFile_OS(h, 2) ret (expect 2)
+        //   +0x08: Bfile_RenameEntry ret (expect 0)
+        //   +0x0C: realloc preserved u32 (expect 0x1234_5678)
+        //   +0x10: quit callback counter (expect 1)
+        //   +0x14: GetKey returned keycode (expect 30003)
+        //   +0x18: GBR after quit callback (expect 0x1122_3344)
+        a.mov_l_lit(10, 0x0810_0500);
+        a.mov_imm(0, 0);
+        a.mov_l_store_disp(0, 10, 4);
+
+        // Register quit callback (0x0494)
+        a.mov_l_label(4, "quit_cb");
+        emit_syscall(&mut a, 0x0494);
+
+        // Create 0-byte file \\fls0\EMPTY.DAT
+        a.mov_l_lit(6, 0x0810_0540);
+        a.mov_imm(0, 0);
+        a.mov_l_store(0, 6);
+        a.mov_l_label(4, "old_path");
+        a.mov_imm(5, 1); // CREATEMODE_FILE
+        emit_syscall(&mut a, 0x0434);
+        a.mov_l_store_disp(0, 10, 0);
+
+        // Open WRITE, write "ABCD", seek to 2, overwrite "XY" -> "ABXY", close
+        a.mov_l_label(4, "old_path");
+        a.mov_imm(5, 2);
+        a.mov_imm(6, 0);
+        emit_syscall(&mut a, 0x042C);
+        a.mov_reg(0, 11);
+
+        a.mov_reg(11, 4);
+        a.mov_l_label(5, "abcd_str");
+        a.mov_imm(6, 4);
+        emit_syscall(&mut a, 0x0435);
+
+        a.mov_reg(11, 4);
+        a.mov_imm(5, 2);
+        emit_syscall(&mut a, 0x0433); // Bfile_SeekFile_OS
+        a.mov_l_store_disp(0, 10, 1);
+
+        a.mov_reg(11, 4);
+        a.mov_l_label(5, "xy_str");
+        a.mov_imm(6, 2);
+        emit_syscall(&mut a, 0x0435);
+
+        a.mov_reg(11, 4);
+        emit_syscall(&mut a, 0x042D);
+
+        // Rename EMPTY.DAT -> RENAMED.DAT
+        a.mov_l_label(4, "old_path");
+        a.mov_l_label(5, "new_path");
+        emit_syscall(&mut a, 0x0438);
+        a.mov_l_store_disp(0, 10, 2);
+
+        // malloc(8), write 0x1234_5678, realloc(ptr, 64), read back
+        a.mov_imm(4, 8);
+        emit_syscall(&mut a, 0x0ACD);
+        a.mov_reg(0, 12);
+        a.mov_l_lit(1, 0x1234_5678);
+        a.mov_l_store(1, 12);
+        a.mov_reg(12, 4);
+        a.mov_imm(5, 64);
+        emit_syscall(&mut a, 0x0ACE); // realloc
+        a.mov_l_load(0, 1);
+        a.mov_l_store_disp(1, 10, 3);
+
+        // Set GBR = 0x1122_3344, call GetKey(&out[5]), store GBR after quit callback
+        a.mov_l_lit(0, 0x1122_3344);
+        a.emit(0x401E); // ldc r0, gbr
+        a.mov_reg(10, 4);
+        a.add_imm(4, 0x14);
+        emit_syscall(&mut a, 0x090F);
+        a.emit(0x0012); // stc gbr, r0
+        a.mov_l_store_disp(0, 10, 6);
+
+        a.lds_l_pr_pop(15);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+
+        // Quit callback: clobbers GBR and increments counter at 0x0810_0510
+        a.label("quit_cb");
+        a.mov_imm(0, 0);
+        a.emit(0x401E); // ldc r0, gbr (must be restored by HLE!)
+        a.mov_l_lit(1, 0x0810_0510);
+        a.mov_l_load(1, 0);
+        a.add_imm(0, 1);
+        a.mov_l_store(0, 1);
+        a.rts();
+        a.nop();
+        a.flush_lits_raw();
+
+        a.label("old_path");
+        let old_u16: Vec<u8> = "\\\\fls0\\EMPTY.DAT\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        a.emit_bytes_aligned(&old_u16);
+
+        a.label("new_path");
+        let new_u16: Vec<u8> = "\\\\fls0\\RENAMED.DAT\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        a.emit_bytes_aligned(&new_u16);
+
+        a.label("abcd_str");
+        a.emit_bytes_aligned(b"ABCD");
+        a.label("xy_str");
+        a.emit_bytes_aligned(b"XY\0\0");
+
+        let g1a = pack_minimal_g1a(b"@HLEEXT", &a.finish(G1A_ENTRY_VADDR));
+        let mut m = Machine::new();
+        m.load_g1a(&g1a).unwrap();
+        m.step_cycles(100_000);
+        assert!(matches!(
+            m.hle.as_ref().unwrap().wait,
+            HleWait::GetKey { .. }
+        ));
+
+        // Press MENU (row=8, col=3 -> KEY_CTRL_MENU = 30003) -> invokes quit_cb!
+        m.set_key(8, 3, true);
+        m.step_cycles(50_000);
+        assert!(m.cpu.halted);
+        assert!(m.hle.as_ref().unwrap().unhandled_syscalls.is_empty());
+
+        assert_eq!(m.bus.read32(0x0810_0500).unwrap(), 0);
+        assert_eq!(m.bus.read32(0x0810_0504).unwrap(), 2);
+        assert_eq!(m.bus.read32(0x0810_0508).unwrap(), 0);
+        assert_eq!(m.bus.read32(0x0810_050C).unwrap(), 0x1234_5678);
+        assert_eq!(m.bus.read32(0x0810_0510).unwrap(), 1);
+        assert_eq!(m.bus.read32(0x0810_0514).unwrap(), 30003);
+        assert_eq!(m.bus.read32(0x0810_0518).unwrap(), 0x1122_3344);
+        assert!(m.fls0_read_file("EMPTY.DAT").is_err());
+        assert_eq!(m.fls0_read_file("RENAMED.DAT").unwrap(), b"ABXY");
+    }
+
+    #[test]
+    fn hle_font_distinguishes_case_clears_cell_and_rtc_handles_midnight_rollover() {
+        assert_ne!(glyph_5x7('A'), glyph_5x7('a'));
+        assert_ne!(glyph_5x7('$'), [0; 7]);
+        assert_ne!(glyph_5x7('{'), [0; 7]);
+        assert_ne!(glyph_5x7('~'), [0; 7]);
+
+        // Verify midnight rollover in RTC_HasElapsed_ms (23:59:59.500 -> 00:00:00.500 = 1000ms)
+        let mut a = Asm::new_auto_flush();
+        a.sts_l_pr_push(15);
+        a.mov_l_lit(4, 86_399 * 128 + 64); // 23:59:59.500
+        a.mov_l_lit(5, 900); // 900 ms
+        emit_syscall(&mut a, 0x003C);
+        a.mov_l_lit(1, 0x0810_0600);
+        a.mov_l_store(0, 1);
+        a.lds_l_pr_pop(15);
+        a.rts();
+        a.nop();
+
+        let g1a = pack_minimal_g1a(b"@RTCMID", &a.finish(G1A_ENTRY_VADDR));
+        let mut m = Machine::new();
+        m.load_g1a(&g1a).unwrap();
+        m.set_rtc_datetime(2026, 12, 23, 3, 0, 0, 0);
+        m.bus.rtc.r64cnt = 64; // 00:00:00.500
+        m.step_cycles(50_000);
+        assert!(m.cpu.halted);
+        assert_eq!(m.bus.read32(0x0810_0600).unwrap(), 1);
     }
 }

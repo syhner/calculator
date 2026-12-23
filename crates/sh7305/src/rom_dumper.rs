@@ -530,8 +530,7 @@ pub(crate) fn build_rom_dumper_stub_for(flash_base: u32, flash_size: u32) -> Vec
     bytes
 }
 
-/// Reference IEEE 802.3 CRC32 (for verification tests).
-#[cfg(test)]
+/// Reference IEEE 802.3 CRC32 (used by ROM dumper tests and HLE savestate verification).
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
