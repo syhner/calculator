@@ -79,3 +79,11 @@ jobs:
       - name: Build web app
         working-directory: web
         run: npm run build
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run browser E2E tests
+        working-directory: web
+        run: npm run test:e2e

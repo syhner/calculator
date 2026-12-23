@@ -24,10 +24,12 @@ import { SlotsModal } from "./slots";
 import {
   clearAllSaved,
   clearSavedState,
+  loadHleSession,
   loadSavedRam,
   loadSavedRom,
   loadSavedState,
   replaceRom,
+  saveHleSession,
   saveSnapshot,
 } from "./storage";
 import {
@@ -184,6 +186,9 @@ async function main() {
   let paused = false;
   let lastEffectiveBacklight = false;
   let currentRomName = "rom.bin";
+  let hasSavedUserRom = false;
+  let currentHleLabel = "";
+  let currentHleBytes: Uint8Array | null = null;
   let lastRecSec = -1;
   let lastLinkActive = false;
   let lastVbusAttached = false;
@@ -211,10 +216,12 @@ async function main() {
 
   syncRtcFromHost();
 
-  // Restore locally saved ROM (including modified NOR flash `fls0`) + full savestate if present
+  // Restore locally saved ROM (including modified NOR flash `fls0`) + full savestate if present,
+  // or resume a saved no-ROM HLE `.g1a` session when no Casio ROM is stored.
   try {
     const savedRom = await loadSavedRom();
     if (savedRom && savedRom.bytes.length > 0) {
+      hasSavedUserRom = true;
       currentRomName = savedRom.name;
       await emu.load_rom(savedRom.bytes);
       romBadge.textContent = savedRom.name;
@@ -227,6 +234,24 @@ async function main() {
         if (savedRam && savedRam.length > 0) {
           await emu.import_ram(savedRam);
         }
+        syncRtcFromHost();
+      }
+    } else {
+      const savedHle = await loadHleSession();
+      if (savedHle && savedHle.g1a.length > 0) {
+        currentRomName = savedHle.name;
+        currentHleLabel = savedHle.label;
+        currentHleBytes = savedHle.g1a;
+        let restored = false;
+        if (savedHle.flash.length > 0 && savedHle.state.length > 0) {
+          await emu.load_rom(savedHle.flash);
+          restored = await emu.import_state(savedHle.state);
+        }
+        if (!restored) {
+          await emu.load_g1a(savedHle.g1a);
+        }
+        romBadge.textContent = `HLE · ${savedHle.label}`;
+        romBadge.classList.add("user-rom");
         syncRtcFromHost();
       }
     }
@@ -341,8 +366,16 @@ async function main() {
     return run;
   };
 
+  const canAutoPersist = (): boolean => {
+    if (emu.isUsingTestRom()) return false;
+    if (emu.isHleMode()) {
+      return !hasSavedUserRom && currentHleBytes !== null;
+    }
+    return true;
+  };
+
   const persistMachineIfUserRom = (forceFlash = false): Promise<void> => {
-    if (emu.isUsingTestRom() || emu.isHleMode()) return Promise.resolve();
+    if (!canAutoPersist()) return Promise.resolve();
     if (forceFlash) {
       flashDirty = true;
     }
@@ -353,14 +386,31 @@ async function main() {
 
     const epoch = storageEpoch;
     const includeFlash = flashDirty;
+    const isHle = emu.isHleMode();
+    const hleBytes = currentHleBytes;
+    const hleLabel = currentHleLabel;
+    const romName = currentRomName;
     flashDirty = false;
     storageInFlight = true;
 
     const run = (async () => {
       const stateBytes = await emu.export_state();
       if (epoch !== storageEpoch) return;
+      if (isHle) {
+        if (!hleBytes) return;
+        const flashBytes = await emu.export_flash();
+        if (epoch !== storageEpoch) return;
+        await saveHleSession({
+          name: romName,
+          label: hleLabel,
+          g1a: hleBytes,
+          flash: flashBytes,
+          state: stateBytes,
+        });
+        return;
+      }
       const romSnapshot = includeFlash
-        ? { name: currentRomName, bytes: await emu.export_flash() }
+        ? { name: romName, bytes: await emu.export_flash() }
         : undefined;
       if (epoch !== storageEpoch) return;
       await saveSnapshot(stateBytes, romSnapshot);
@@ -375,7 +425,7 @@ async function main() {
   };
 
   const schedulePersist = () => {
-    if (emu.isUsingTestRom() || emu.isHleMode()) return;
+    if (!canAutoPersist()) return;
     window.clearTimeout(persistDebounceTimer);
     persistDebounceTimer = window.setTimeout(() => {
       persistDebounceTimer = 0;
@@ -818,6 +868,9 @@ async function main() {
 
   // ROM loading (file picker, drag-and-drop, and USB extraction)
   async function loadRomBytes(name: string, bytes: Uint8Array) {
+    hasSavedUserRom = true;
+    currentHleBytes = null;
+    currentHleLabel = "";
     currentRomName = name;
     await emu.load_rom(bytes);
     syncRtcFromHost();
@@ -845,6 +898,8 @@ async function main() {
       };
       const label = meta.internal_name?.trim() || file.name;
       currentRomName = file.name;
+      currentHleLabel = label;
+      currentHleBytes = bytes;
       syncRtcFromHost();
       setPaused(false);
       romBadge.textContent = `HLE · ${label}`;
@@ -853,6 +908,9 @@ async function main() {
       syncBacklight(true);
       refreshLcd(true, false);
       dbgPanel.onMachineReset();
+      if (!hasSavedUserRom) {
+        schedulePersist();
+      }
       showToast(`Running ${file.name} via HLE (no ROM)`, "ok");
     } catch (err) {
       showToast(`Failed to run ${file.name}: ${String(err)}`, "error");
@@ -982,6 +1040,14 @@ async function main() {
 
   document.getElementById("btn-save-state")!.addEventListener("click", async () => {
     setLoadRomMenuOpen(false);
+    if (emu.isUsingTestRom()) {
+      showToast("Load a ROM or .g1a add-in to save state", "error");
+      return;
+    }
+    if (emu.isHleMode() && hasSavedUserRom) {
+      showToast("Use Save Slots to snapshot HLE while a Casio ROM is saved", "ok");
+      return;
+    }
     await persistMachineIfUserRom(true);
     showToast("Saved current state", "ok");
   });
@@ -996,6 +1062,9 @@ async function main() {
     if (!window.confirm("Clear saved ROM, flash, savestate, and all save slots from this browser?")) {
       return;
     }
+    hasSavedUserRom = false;
+    currentHleBytes = null;
+    currentHleLabel = "";
     await emu.load_test_rom();
     syncRtcFromHost();
     romBadge.textContent = "Test ROM";

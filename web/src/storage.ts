@@ -68,6 +68,14 @@ export interface StoredRom {
   bytes: Uint8Array;
 }
 
+export interface StoredHleSession {
+  name: string;
+  label: string;
+  g1a: Uint8Array;
+  flash: Uint8Array;
+  state: Uint8Array;
+}
+
 export interface SaveSlot {
   id: string;
   name: string;
@@ -77,12 +85,30 @@ export interface SaveSlot {
   thumbnail?: string;
 }
 
-/** Atomically replaces the stored ROM and clears any stale savestate/RAM snapshot. */
+/** Atomically replaces the stored ROM and clears any stale savestate/RAM/HLE snapshot. */
 export async function replaceRom(name: string, bytes: Uint8Array): Promise<void> {
   await runWriteTx((store) => {
     store.delete("state");
     store.delete("ram");
+    store.delete("hle");
     store.put({ name, bytes } satisfies StoredRom, "rom");
+  });
+}
+
+/** Atomically persists an HLE `.g1a` session (used when no user Casio ROM is stored). */
+export async function saveHleSession(session: StoredHleSession): Promise<void> {
+  await runWriteTx((store) => {
+    store.put(session, "hle");
+  });
+}
+
+export async function loadHleSession(): Promise<StoredHleSession | null> {
+  return getBlob<StoredHleSession>("hle");
+}
+
+export async function clearHleSession(): Promise<void> {
+  await runWriteTx((store) => {
+    store.delete("hle");
   });
 }
 

@@ -3,6 +3,8 @@
 /web/dist
 /web/node_modules
 /web/src/wasm
+/web/test-results
+/web/playwright-report
 
 # Local ROM dumps and save data (never commit copyrighted firmware)
 *.rom

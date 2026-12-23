@@ -7,7 +7,7 @@ No proprietary ROMs, fonts, icons, or branding are included. Load a ROM dumped f
 ## Features
 
 - **SH7305 Core & Silicon Parity** — Clean-room Rust implementation of the SH-4A + SH4AL-DSP CPU, 32 KiB 4-way I/O-Caches, MMU (UTLB/ITLB), NOR flash/RAMs, DMAC, CPG, INTC, TMU/ETMU/CMT, RTC, T6K11/ML9801 128×64 LCD, KEYSC matrix, BCD unit, GPIO, SCIF0, USB 2.0 function controller, and versioned savestates — verified for 0-diff parity against real hardware via live USB probes and model-based fuzzing.
-- **No-ROM `.g1a` HLE Runner & WebUSB ROM Extraction** — Boot `.g1a` add-ins directly via clean-room HLE Casio OS syscalls, or dump your own calculator's ROM in Chrome/Edge/Brave using a read-only Protocol 7.00 RAM stub (never writes to flash; stays strictly local).
+- **No-ROM `.g1a` HLE Runner & WebUSB ROM Extraction** — Boot `.g1a` add-ins directly via clean-room HLE Casio OS syscalls (with full v7 savestate, rewind, save-slot, and IndexedDB resume parity), or dump your own calculator's ROM in Chrome/Edge/Brave using a read-only Protocol 7.00 RAM stub (never writes to flash; stays strictly local).
 - **Virtual USB Host (Protocol 7.00 & Mass Storage)** — Attach virtual VBUS, enumerate the emulated calculator over SH7305 USB 2.0, query Protocol 7.00 device info, send files into `fls0` over emulated USB, and inspect USB Mass Storage (BOT/SCSI) sectors.
 - **Web Worker Runtime & Time-Travel Rewind** — Runs WASM (`wasm-opt -O3`) and GIF encoding off the main thread for responsive `Max` speed mode, with a rolling savestate ring buffer for one-click rewind (`Alt+←`), timeline scrubbing, and debugger step-back.
 - **Interactive Debugger** — Execution breakpoints, memory watchpoints, SH-4A + SH4AL-DSP disassembly with Casio fx-9860GII syscall name resolution, step-back rewind, hardware/MMIO/cache/MMU inspector, ELF and `.map` symbol loading, and a cycle/cache profiler.
@@ -30,6 +30,8 @@ cargo kani -p sh7305 --lib --output-format=terse --jobs 4
 cd web
 npm ci
 npm test
+npm run build
+npm run test:e2e
 npm run dev
 ```
 
@@ -43,7 +45,7 @@ cd web && npm run build
 
 ## CI & GitHub Pages
 
-- `.github/workflows/ci.yml` — Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, Vitest frontend tests (`npm test`), and the full WASM (`wasm-opt -O3`) + TypeScript + Vite production build on pushes to `main` and pull requests.
+- `.github/workflows/ci.yml` — Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, Vitest frontend tests (`npm test`), the full WASM (`wasm-opt -O3`) + TypeScript + Vite production build, and Playwright Chromium E2E smoke tests (`npm run test:e2e`) on pushes to `main` and pull requests.
 - `.github/workflows/pages.yml` — Builds `web/dist` with `VITE_BASE=./` and deploys to GitHub Pages on pushes to `main` or manual `workflow_dispatch`. Enable **Settings → Pages → Source: GitHub Actions** in the repository to activate deployment.
 
 ## Hardware & Developer Tools
