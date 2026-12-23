@@ -12,7 +12,13 @@ import { GifRecorder } from "./gif";
 import { LcdRenderer } from "./lcd";
 import { SerialLinkModal } from "./link";
 import { MacrosModal } from "./macros";
-import { onAppInstalled, onInstallAvailable, promptInstall, registerPwa } from "./pwa";
+import {
+  type InstallMode,
+  onAppInstalled,
+  onInstallModeChange,
+  promptInstall,
+  registerPwa,
+} from "./pwa";
 import { ShortcutsModal } from "./shortcuts";
 import { SlotsModal } from "./slots";
 import {
@@ -122,6 +128,10 @@ async function main() {
   const macrosModalEl = document.getElementById("macros-modal") as HTMLDialogElement;
   const vusbModalEl = document.getElementById("vusb-modal") as HTMLDialogElement;
   const rewindModalEl = document.getElementById("rewind-modal") as HTMLDialogElement;
+  const installModalEl = document.getElementById("install-modal") as HTMLDialogElement;
+  const installIosSafariNote = document.getElementById("install-ios-safari-note") as HTMLElement;
+  const installCloseBtn = document.getElementById("install-close") as HTMLButtonElement;
+  const installDoneBtn = document.getElementById("install-done") as HTMLButtonElement;
   const toastEl = document.getElementById("toast") as HTMLElement;
 
   // Rewind & More-menu status controls
@@ -716,7 +726,8 @@ async function main() {
     linkModalEl.open ||
     macrosModalEl.open ||
     vusbModalEl.open ||
-    rewindModalEl.open;
+    rewindModalEl.open ||
+    installModalEl.open;
 
   window.addEventListener(
     "keydown",
@@ -1448,19 +1459,42 @@ async function main() {
     toggleDebugger();
   });
 
-  // PWA install prompt entry in More menu
+  // PWA install entry in More menu (native prompt on Chromium, Home Screen guide on iOS)
   const btnInstallPwa = document.getElementById("btn-install-pwa") as HTMLButtonElement;
-  onInstallAvailable((available) => {
-    btnInstallPwa.classList.toggle("hidden", !available);
+  let installMode: InstallMode = "none";
+  const closeInstallModal = () => {
+    if (installModalEl.open) installModalEl.close();
+  };
+  installCloseBtn.addEventListener("click", closeInstallModal, { signal: ac.signal });
+  installDoneBtn.addEventListener("click", closeInstallModal, { signal: ac.signal });
+  installModalEl.addEventListener(
+    "click",
+    (e) => {
+      if (e.target === installModalEl) closeInstallModal();
+    },
+    { signal: ac.signal },
+  );
+  onInstallModeChange((mode) => {
+    installMode = mode;
+    btnInstallPwa.classList.toggle("hidden", mode === "none");
   }, ac.signal);
   onAppInstalled(() => {
     showToast("SH7305 Calculator installed", "ok");
   }, ac.signal);
   btnInstallPwa.addEventListener("click", async () => {
     closeMenus();
-    const outcome = await promptInstall();
-    if (outcome === "accepted") {
-      showToast("Installing SH7305 Calculator…", "ok");
+    if (installMode === "prompt") {
+      const outcome = await promptInstall();
+      if (outcome === "accepted") {
+        showToast("Installing SH7305 Calculator…", "ok");
+      }
+      return;
+    }
+    if (installMode === "ios-safari" || installMode === "ios-other") {
+      installIosSafariNote.classList.toggle("hidden", installMode !== "ios-other");
+      if (!installModalEl.open) {
+        installModalEl.showModal();
+      }
     }
   });
 

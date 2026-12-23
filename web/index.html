@@ -494,6 +494,36 @@
       </div>
     </dialog>
 
+    <dialog id="install-modal" class="modal" aria-labelledby="install-modal-title">
+      <div class="modal-header">
+        <h2 id="install-modal-title">Install SH7305 Calculator</h2>
+        <button id="install-close" class="icon-btn" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="install-ios-safari-note" class="usb-banner warn hidden">
+          If <strong>Add to Home Screen</strong> isn&rsquo;t shown in this browser, open this page in
+          <strong>Safari</strong> first.
+        </div>
+
+        <ol class="usb-steps">
+          <li>Tap the <strong>Share</strong> button (the square with an upward arrow) in your browser toolbar.</li>
+          <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+          <li>Tap <strong>Add</strong> to place SH7305 on your Home Screen.</li>
+        </ol>
+
+        <p class="usb-note">
+          Once added, open SH7305 from your Home Screen for full-screen, offline use. iOS does not allow websites to trigger this install prompt automatically.
+        </p>
+      </div>
+
+      <div class="modal-footer">
+        <div class="modal-footer-actions">
+          <button id="install-done" class="btn primary" type="button">Done</button>
+        </div>
+      </div>
+    </dialog>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script type="module" src="/src/main.ts"></script>

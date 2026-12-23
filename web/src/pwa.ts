@@ -5,14 +5,58 @@ interface BeforeInstallPromptEvent extends Event {
   readonly userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
 }
 
+export type InstallMode = "prompt" | "ios-safari" | "ios-other" | "none";
+
+export interface InstallEnv {
+  hasPrompt: boolean;
+  standalone: boolean;
+  userAgent: string;
+  platform: string;
+  maxTouchPoints: number;
+}
+
+const IOS_NON_SAFARI_RE =
+  /CriOS|FxiOS|EdgiOS|OPiOS|YaBrowser|DuckDuckGo|GSA|FBAN|FBAV|Instagram|Line|MicroMessenger/i;
+
+export function detectInstallMode(env: InstallEnv): InstallMode {
+  if (env.standalone) return "none";
+  if (env.hasPrompt) return "prompt";
+
+  const isIos =
+    /iPad|iPhone|iPod/i.test(env.userAgent) ||
+    (env.platform === "MacIntel" && env.maxTouchPoints > 1);
+  if (!isIos) return "none";
+
+  const isSafari = /Safari\//i.test(env.userAgent) && !IOS_NON_SAFARI_RE.test(env.userAgent);
+  return isSafari ? "ios-safari" : "ios-other";
+}
+
+function isStandaloneDisplay(): boolean {
+  const nav = navigator as Navigator & { standalone?: boolean };
+  return (
+    nav.standalone === true ||
+    Boolean(window.matchMedia?.("(display-mode: standalone)").matches)
+  );
+}
+
 let deferredPrompt: BeforeInstallPromptEvent | null = null;
-const installListeners = new Set<(available: boolean) => void>();
+const installListeners = new Set<(mode: InstallMode) => void>();
 let installEventsBound = false;
 
+export function getInstallMode(): InstallMode {
+  return detectInstallMode({
+    hasPrompt: deferredPrompt !== null,
+    standalone: isStandaloneDisplay(),
+    userAgent: navigator.userAgent ?? "",
+    platform: navigator.platform ?? "",
+    maxTouchPoints: navigator.maxTouchPoints ?? 0,
+  });
+}
+
 function notifyInstallListeners(): void {
-  const available = deferredPrompt !== null;
+  const mode = getInstallMode();
   for (const cb of installListeners) {
-    cb(available);
+    cb(mode);
   }
 }
 
@@ -28,6 +72,10 @@ function bindInstallEvents(): void {
 
   window.addEventListener("appinstalled", () => {
     deferredPrompt = null;
+    notifyInstallListeners();
+  });
+
+  window.matchMedia?.("(display-mode: standalone)").addEventListener?.("change", () => {
     notifyInstallListeners();
   });
 }
@@ -53,13 +101,13 @@ export function registerPwa(): void {
   }
 }
 
-export function onInstallAvailable(
-  cb: (available: boolean) => void,
+export function onInstallModeChange(
+  cb: (mode: InstallMode) => void,
   signal?: AbortSignal,
 ): void {
   bindInstallEvents();
   installListeners.add(cb);
-  cb(deferredPrompt !== null);
+  cb(getInstallMode());
   signal?.addEventListener("abort", () => installListeners.delete(cb), { once: true });
 }
 
