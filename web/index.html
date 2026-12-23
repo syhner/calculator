@@ -39,6 +39,15 @@
                 Test ROM
               </button>
               <button
+                id="btn-addins-menu"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Browse and run built-in open-source .g1a add-ins (no Casio ROM required)"
+              >
+                Built-in Add-ins…
+              </button>
+              <button
                 id="btn-run-g1a"
                 class="dropdown-item"
                 type="button"
@@ -83,6 +92,14 @@
             <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
             <input id="g1a-input" type="file" accept=".g1a,.g2a" hidden />
           </div>
+          <button
+            id="btn-addins"
+            class="btn desktop-only-btn"
+            type="button"
+            title="Browse and run built-in open-source .g1a add-ins"
+          >
+            Add-ins
+          </button>
           <button
             id="btn-files"
             class="btn"
@@ -529,6 +546,8 @@
     <dialog id="macros-modal" class="modal modal-wide" aria-label="Keystroke Macros"></dialog>
 
     <dialog id="vusb-modal" class="modal modal-wide" aria-label="Virtual USB Host"></dialog>
+
+    <dialog id="addins-modal" class="modal modal-wide addins-dialog" aria-label="Built-in Add-ins"></dialog>
 
     <dialog id="rewind-modal" class="modal" aria-labelledby="rewind-modal-title">
       <div class="modal-header">

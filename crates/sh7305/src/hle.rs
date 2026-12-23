@@ -8,7 +8,7 @@
 //!   to virtual `0x0030_0000..` (entry point `0x0030_0200`).
 //! - Physical NOR Flash `0x0027_0000..0x0040_0000`: `fls0` Storage Memory volume (backing `Bfile_*`).
 //! - Physical RAM `0x0800_0000..0x0807_0000` (448 KiB): mapped via UTLB to virtual `0x0810_0000..`
-//!   for `.data`/`.bss` and stack (`R15 = 0x8806_E000`, valid in both P1 and P2).
+//!   for `.data`/`.bss` and stack (`R15 = 0x8806_C000`, below `gint`'s `0x8806_CE00..0x8806_E000` VBR).
 //! - Physical RAM `0x0807_0000..0x0808_0000` (top 64 KiB, P1 `0x8807_0000..`):
 //!   - `0x8807_0000..0x8807_0400`: primary 1024-byte VRAM (`GetVRAMAddress`)
 //!   - `0x8807_0400..0x8807_1800`: 5 × 1024-byte `SaveDisp`/`RestoreDisp` slots (`1..=5`)
@@ -33,8 +33,8 @@ pub(crate) const HLE_G1A_FLASH_PHYS: usize = 0x0002_0000;
 /// Maximum `.g1a` size that fits before `fls0` (`0x0027_0000`), leaving 64 KiB guard space.
 pub const HLE_MAX_G1A_BYTES: usize = FLS0_START - HLE_G1A_FLASH_PHYS - 0x10000;
 
-/// Initial stack pointer (P1 cached RAM, also directly aliasable to P2 uncached for DMA/SQ).
-const HLE_INITIAL_SP: u32 = 0x8806_E000;
+/// Initial stack pointer (P1 cached RAM, below the `0x8806_CE00..0x8806_E000` region `gint` uses for VBR).
+const HLE_INITIAL_SP: u32 = 0x8806_C000;
 /// Sentinel return PC placed in `PR` at add-in entry so returning from `AddIn_main` halts cleanly.
 pub const HLE_EXIT_PC: u32 = 0x8001_0074;
 /// Sentinel return PC placed in `PR` when invoking an HLE `Timer_Install` or quit SH-4A callback.
@@ -2740,5 +2740,61 @@ mod tests {
         m.step_cycles(50_000);
         assert!(m.cpu.halted);
         assert_eq!(m.bus.read32(0x0810_0600).unwrap(), 1);
+    }
+
+    #[test]
+    fn hle_boots_all_bundled_web_addins_cleanly() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/public/addins");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("web/public/addins directory should exist")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("g1a"))
+            })
+            .collect();
+        assert!(
+            !entries.is_empty(),
+            "expected at least one bundled .g1a add-in in {}",
+            dir.display()
+        );
+
+        let licenses =
+            std::fs::read_to_string(dir.join("LICENSES.md")).expect("LICENSES.md should exist");
+
+        for path in entries {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                licenses.contains(&name),
+                "LICENSES.md missing attribution for bundled add-in {name}"
+            );
+            let data = std::fs::read(&path).unwrap();
+            let mut m = Machine::new();
+            m.load_g1a(&data)
+                .unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
+            for _ in 0..60 {
+                m.step_cycles(100_000);
+            }
+            let mut fb = [0u8; LCD_HEIGHT * LCD_VISIBLE_COLS];
+            m.copy_framebuffer(&mut fb);
+            let dark_pixels: u32 = fb.iter().map(|b| b.count_ones()).sum();
+            assert!(
+                dark_pixels > 200,
+                "bundled add-in {name} rendered only {dark_pixels} dark pixels"
+            );
+            let hle = m.hle.as_ref().unwrap();
+            assert!(
+                hle.unhandled_syscalls.is_empty(),
+                "bundled add-in {name} hit unhandled syscalls: {:?}",
+                hle.unhandled_syscalls
+            );
+            assert!(
+                !m.cpu.halted && m.cpu.pc < 0xA000_0000,
+                "bundled add-in {name} crashed or exited unexpectedly (pc=0x{:08X})",
+                m.cpu.pc
+            );
+        }
     }
 }

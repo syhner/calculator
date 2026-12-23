@@ -11,6 +11,7 @@
 *.bin
 *.fls
 *.g1a
+!web/public/addins/*.g1a
 *.g1m
 *.g2m
 /roms/

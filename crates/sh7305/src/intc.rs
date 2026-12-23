@@ -221,13 +221,13 @@ impl Intc {
             0xB80 => (self.imr[5] & (1 << 4)) != 0,
             0xBA0 => (self.imr[5] & (1 << 5)) != 0,
             0xBC0 => (self.imr[5] & (1 << 6)) != 0,
-            // ETMU0..5 masks: IMR6.3, IMR5.1, IMR5.2, IMR2.0, IMR6.4, IMR9.0
+            // ETMU0..5 masks: IMR6.3, IMR5.1, IMR5.2, IMR2.0, IMR6.4, IMR8.1
             0x900 => (self.imr[2] & (1 << 0)) != 0,
             0x9E0 => (self.imr[6] & (1 << 3)) != 0,
             0xC20 => (self.imr[5] & (1 << 1)) != 0,
             0xC40 => (self.imr[5] & (1 << 2)) != 0,
             0xD00 => (self.imr[6] & (1 << 4)) != 0,
-            0xFA0 => (self.imr[9] & (1 << 0)) != 0,
+            0xFA0 => (self.imr[8] & (1 << 1)) != 0,
             // IMR5 (0xA408_0094): bit 0 = SCIF0, bit 7 = KEYSC
             0xC00 => (self.imr[5] & (1 << 0)) != 0,
             0xBE0 => (self.imr[5] & (1 << 7)) != 0,
@@ -384,6 +384,27 @@ mod tests {
         );
         intc.write8(0xA414_0024, 0x00); // clear INTREQ00
         assert_eq!(intc.highest_pending(10), None);
+    }
+
+    #[test]
+    fn etmu5_uses_imr8_bit1_and_iprl_high_nibble() {
+        let mut intc = Intc::new();
+        intc.write16(0xA408_002C, 0x7000); // IPRL ETMU5 = priority 7
+        intc.raise(0xFA0);
+        // Masked by default
+        assert_eq!(intc.highest_pending(0), None);
+        // Clearing IMR9 bit 0 must not unmask ETMU5
+        intc.write8(0xA408_00E4, 0x01);
+        assert_eq!(intc.highest_pending(0), None);
+        // Unmask IMR8 bit 1 via IMCR8 (0xA408_00E0)
+        intc.write8(0xA408_00E0, 0x02);
+        assert_eq!(
+            intc.highest_pending(0),
+            Some(PendingIrq {
+                intevt: 0xFA0,
+                level: 7
+            })
+        );
     }
 }
 

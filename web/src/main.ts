@@ -1,3 +1,4 @@
+import { AddinsModal } from "./addins";
 import {
   EmuClient,
   type EmuFrameEvent,
@@ -129,6 +130,7 @@ async function main() {
   const linkModalEl = document.getElementById("link-modal") as HTMLDialogElement;
   const macrosModalEl = document.getElementById("macros-modal") as HTMLDialogElement;
   const vusbModalEl = document.getElementById("vusb-modal") as HTMLDialogElement;
+  const addinsModalEl = document.getElementById("addins-modal") as HTMLDialogElement;
   const rewindModalEl = document.getElementById("rewind-modal") as HTMLDialogElement;
   const installModalEl = document.getElementById("install-modal") as HTMLDialogElement;
   const installIosSafariNote = document.getElementById("install-ios-safari-note") as HTMLElement;
@@ -460,6 +462,21 @@ async function main() {
     },
     ac.signal,
   );
+  const addinsModal = new AddinsModal(
+    addinsModalEl,
+    {
+      runG1a: (bytes, filename, displayName) => loadG1aBytes(bytes, filename, displayName),
+      installToFls0: async (bytes, filename) => {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        await filesModal.installFiles([new File([copy.buffer], filename)], false);
+      },
+      canInstallToFls0: () => !emu.isUsingTestRom() && !emu.isHleMode(),
+      openUploadG1a: () => g1aInput.click(),
+      showToast,
+    },
+    ac.signal,
+  );
   const slotsModal = new SlotsModal(
     slotsModalEl,
     emu,
@@ -776,6 +793,7 @@ async function main() {
     linkModalEl.open ||
     macrosModalEl.open ||
     vusbModalEl.open ||
+    addinsModalEl.open ||
     rewindModalEl.open ||
     installModalEl.open;
 
@@ -889,15 +907,18 @@ async function main() {
     await loadRomBytes(file.name, bytes);
   }
 
-  async function loadG1aFile(file: File) {
+  async function loadG1aBytes(
+    bytes: Uint8Array,
+    filename: string,
+    displayName?: string,
+  ): Promise<boolean> {
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
       const meta = JSON.parse(await emu.load_g1a(bytes)) as {
         internal_name?: string;
         version?: string;
       };
-      const label = meta.internal_name?.trim() || file.name;
-      currentRomName = file.name;
+      const label = displayName?.trim() || meta.internal_name?.trim() || filename;
+      currentRomName = filename;
       currentHleLabel = label;
       currentHleBytes = bytes;
       syncRtcFromHost();
@@ -911,7 +932,18 @@ async function main() {
       if (!hasSavedUserRom) {
         schedulePersist();
       }
-      showToast(`Running ${file.name} via HLE (no ROM)`, "ok");
+      showToast(`Running ${displayName ?? filename} via HLE (no ROM)`, "ok");
+      return true;
+    } catch (err) {
+      showToast(`Failed to run ${displayName ?? filename}: ${String(err)}`, "error");
+      return false;
+    }
+  }
+
+  async function loadG1aFile(file: File) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await loadG1aBytes(bytes, file.name);
     } catch (err) {
       showToast(`Failed to run ${file.name}: ${String(err)}`, "error");
     }
@@ -954,6 +986,11 @@ async function main() {
     } else {
       void filesModal.installFiles(files, true);
     }
+  });
+
+  document.getElementById("btn-addins")!.addEventListener("click", () => {
+    closeMenus();
+    addinsModal.open();
   });
 
   document.getElementById("btn-files")!.addEventListener("click", () => {
@@ -1020,6 +1057,11 @@ async function main() {
   document.getElementById("btn-upload-rom")!.addEventListener("click", () => {
     setLoadRomMenuOpen(false);
     romInput.click();
+  });
+
+  document.getElementById("btn-addins-menu")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    addinsModal.open();
   });
 
   document.getElementById("btn-run-g1a")!.addEventListener("click", () => {

@@ -400,4 +400,49 @@ test.describe("SH7305 Calculator Web App E2E", () => {
 
     assertNoErrors();
   });
+
+  test("opens Built-in Add-ins catalog, filters categories, and runs ChessOS via HLE", async ({
+    page,
+  }) => {
+    const assertNoErrors = attachErrorGuard(page);
+
+    await bootTestRom(page);
+
+    await page.locator("#btn-addins").click();
+    const modal = page.locator("#addins-modal");
+    await expect(modal).toHaveAttribute("open", "");
+    await expect(page.locator("#addins-list .addin-card")).toHaveCount(9);
+
+    // Category filters
+    await modal.locator('[data-filter="games"]').click();
+    await expect(page.locator("#addins-list .addin-card")).toHaveCount(2);
+    await modal.locator('[data-filter="utilities"]').click();
+    await expect(page.locator("#addins-list .addin-card")).toHaveCount(7);
+    await modal.locator('[data-filter="all"]').click();
+
+    // Launch ChessOS via HLE
+    const chessCard = modal.locator('.addin-card[data-addin-id="chessos"]');
+    await chessCard.getByRole("button", { name: "Run" }).click();
+    await expect(modal).not.toHaveAttribute("open", "");
+    await expect(page.locator("#rom-badge")).toHaveText("HLE · ChessOS");
+
+    // Wait for ChessOS title screen to render non-blank pixels
+    await expect
+      .poll(async () => (await readLcdRegionStats(page)).darkCount, {
+        message: "Expected ChessOS to render its title screen on #lcd-canvas",
+      })
+      .toBeGreaterThan(1000);
+
+    const beforeStart = await readLcdRegionStats(page);
+
+    // Press Enter (EXE) to enter the chessboard
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(async () => (await readLcdRegionStats(page)).darkCount, {
+        message: "Expected ChessOS to respond to EXE and draw the board",
+      })
+      .not.toBe(beforeStart.darkCount);
+
+    assertNoErrors();
+  });
 });
