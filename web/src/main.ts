@@ -772,6 +772,18 @@ async function main() {
     keyButtons.set(k.id, btn);
   }
 
+  // Block iOS Safari double-tap zoom, long-press callout, and accidental text selection on the calculator
+  calcShell.addEventListener(
+    "touchstart",
+    (e) => {
+      e.preventDefault();
+      closeMenus();
+    },
+    { passive: false, signal: ac.signal },
+  );
+  calcShell.addEventListener("selectstart", (e) => e.preventDefault(), { signal: ac.signal });
+  calcShell.addEventListener("dblclick", (e) => e.preventDefault(), { signal: ac.signal });
+
   // Physical keyboard bindings
   const pcKeyMap = buildPcKeyMap();
 

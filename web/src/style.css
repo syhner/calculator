@@ -23,6 +23,7 @@ html,
 body {
   height: 100%;
   overscroll-behavior: none;
+  touch-action: manipulation;
 }
 
 body {
@@ -50,6 +51,15 @@ body {
   #app {
     height: 100vh;
   }
+}
+
+.topbar,
+.topbar *,
+.calc-stage,
+.calc-stage * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .topbar {
@@ -295,6 +305,9 @@ body {
   border-radius: 7px;
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
   transition: background 0.12s, border-color 0.12s;
 }
 
@@ -338,6 +351,7 @@ body {
 .calc-stage {
   position: relative;
   flex: 0 0 auto;
+  touch-action: none;
 }
 
 .calc-shell {
@@ -351,7 +365,7 @@ body {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  touch-action: manipulation;
+  touch-action: none;
 }
 
 .calc-shell.drop-target {
@@ -860,7 +874,9 @@ body {
     inset 0 -1.5px 2px rgba(0, 0, 0, 0.35);
   cursor: pointer;
   user-select: none;
-  touch-action: manipulation;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
   transition: transform 0.04s ease, box-shadow 0.04s ease, filter 0.06s ease;
   display: flex;
   align-items: center;
@@ -2468,6 +2484,9 @@ body {
   border-radius: 5px;
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
   line-height: 1.2;
   transition: background 0.12s, color 0.12s;
 }
