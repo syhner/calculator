@@ -315,6 +315,17 @@ export class DebuggerPanel {
   private profStatusPill!: HTMLElement;
   private profMetricsEl!: HTMLElement;
   private profHotspotsEl!: HTMLElement;
+  private profHeadEl!: HTMLElement;
+  private profRowsEl!: HTMLElement;
+  private profRowEls: Array<{
+    row: HTMLButtonElement;
+    pc: HTMLSpanElement;
+    sym: HTMLSpanElement;
+    hits: HTMLSpanElement;
+    cycles: HTMLSpanElement;
+    pctTxt: HTMLSpanElement;
+    barFill: HTMLSpanElement;
+  }> = [];
 
   // Hardware & MMIO elements
   private hwBodyEl!: HTMLElement;
@@ -552,7 +563,16 @@ export class DebuggerPanel {
               <h3>Top Hotspots (by cycles)</h3>
               <span class="dbg-hint">click row → jump disasm</span>
             </div>
-            <div id="dbg-prof-hotspots" class="dbg-prof-table"></div>
+            <div id="dbg-prof-hotspots" class="dbg-prof-table">
+              <div id="dbg-prof-head" class="dbg-prof-head hidden">
+                <span>Address</span>
+                <span>Symbol</span>
+                <span class="dbg-prof-num">Hits</span>
+                <span class="dbg-prof-num">Cycles</span>
+                <span class="dbg-prof-num">Share</span>
+              </div>
+              <div id="dbg-prof-rows" class="dbg-prof-rows"></div>
+            </div>
           </div>
         </div>
 
@@ -631,6 +651,8 @@ export class DebuggerPanel {
     this.profStatusPill = q("#dbg-prof-status");
     this.profMetricsEl = q("#dbg-prof-metrics");
     this.profHotspotsEl = q("#dbg-prof-hotspots");
+    this.profHeadEl = q("#dbg-prof-head");
+    this.profRowsEl = q("#dbg-prof-rows");
 
     this.hwBodyEl = q("#dbg-hw-body");
     this.mmioBodyEl = q("#dbg-mmio-body");
@@ -1512,6 +1534,46 @@ export class DebuggerPanel {
     }
   }
 
+  private setProfEmpty(message: string) {
+    this.profHeadEl.classList.add("hidden");
+    this.profRowEls.length = 0;
+    const existing = this.profRowsEl.firstElementChild;
+    if (
+      this.profRowsEl.childElementCount === 1 &&
+      existing?.classList.contains("dbg-empty") &&
+      existing.textContent === message
+    ) {
+      return;
+    }
+    this.profRowsEl.innerHTML = `<div class="dbg-empty">${escapeHtml(message)}</div>`;
+  }
+
+  private createProfRow() {
+    const row = document.createElement("button");
+    row.className = "dbg-prof-row";
+    row.type = "button";
+    row.innerHTML = `
+      <span class="dbg-prof-pc"></span>
+      <span class="dbg-prof-sym"></span>
+      <span class="dbg-prof-num"></span>
+      <span class="dbg-prof-num"></span>
+      <span class="dbg-prof-pct">
+        <span class="dbg-prof-pct-txt"></span>
+        <span class="dbg-prof-bar-wrap"><span class="dbg-prof-bar-fill"></span></span>
+      </span>
+    `;
+    const nums = row.querySelectorAll<HTMLSpanElement>(".dbg-prof-num");
+    return {
+      row,
+      pc: row.querySelector<HTMLSpanElement>(".dbg-prof-pc")!,
+      sym: row.querySelector<HTMLSpanElement>(".dbg-prof-sym")!,
+      hits: nums[0],
+      cycles: nums[1],
+      pctTxt: row.querySelector<HTMLSpanElement>(".dbg-prof-pct-txt")!,
+      barFill: row.querySelector<HTMLSpanElement>(".dbg-prof-bar-fill")!,
+    };
+  }
+
   private renderProfilerTab() {
     if (!this.emu.profiler_snapshot_json || !this.emu.is_profiler_enabled) {
       this.profToggleBtn.disabled = true;
@@ -1519,7 +1581,7 @@ export class DebuggerPanel {
       this.profStatusPill.textContent = "UNAVAILABLE";
       this.profStatusPill.className = "dbg-pill warn";
       this.profMetricsEl.innerHTML = "";
-      this.profHotspotsEl.innerHTML = `<div class="dbg-empty">Rebuild WASM (npm run build:wasm) to enable the Cycle &amp; Cache Profiler.</div>`;
+      this.setProfEmpty("Rebuild WASM (npm run build:wasm) to enable the Cycle & Cache Profiler.");
       return;
     }
 
@@ -1576,44 +1638,45 @@ export class DebuggerPanel {
     `;
 
     if (snap.hotspots.length === 0) {
-      this.profHotspotsEl.innerHTML = `<div class="dbg-empty">${
+      this.setProfEmpty(
         snap.enabled
           ? "Recording — run or step to collect PC cycle hotspots"
-          : "Click Start to profile CPU cycles, hotspots, and cache hit rates"
-      }</div>`;
+          : "Click Start to profile CPU cycles, hotspots, and cache hit rates",
+      );
       return;
     }
 
-    const denom = activeCycles > 0 ? activeCycles : Math.max(1, snap.total_cycles);
-    const rowsHtml = snap.hotspots
-      .map((h) => {
-        const pct = Math.min(100, (h.cycles / denom) * 100);
-        const sym = !this.symbols.isEmpty ? this.symbols.formatAddr(h.pc) : null;
-        return `
-          <button class="dbg-prof-row" data-disasm-jump="${h.pc >>> 0}" title="Jump disassembly to 0x${hex(h.pc)}${sym ? ` (${escapeHtml(sym)})` : ""}" type="button">
-            <span class="dbg-prof-pc">${hex(h.pc)}</span>
-            <span class="dbg-prof-sym${sym ? "" : " none"}">${sym ? escapeHtml(sym) : "—"}</span>
-            <span class="dbg-prof-num">${formatCompactCount(h.hits)}</span>
-            <span class="dbg-prof-num">${formatCompactCount(h.cycles)}</span>
-            <span class="dbg-prof-pct">
-              <span class="dbg-prof-pct-txt">${pct.toFixed(1)}%</span>
-              <span class="dbg-prof-bar-wrap"><span class="dbg-prof-bar-fill" style="width:${pct.toFixed(1)}%"></span></span>
-            </span>
-          </button>
-        `;
-      })
-      .join("");
+    this.profHeadEl.classList.remove("hidden");
+    if (this.profRowEls.length === 0) {
+      this.profRowsEl.textContent = "";
+    }
+    while (this.profRowEls.length < snap.hotspots.length) {
+      const entry = this.createProfRow();
+      this.profRowEls.push(entry);
+      this.profRowsEl.appendChild(entry.row);
+    }
+    while (this.profRowEls.length > snap.hotspots.length) {
+      this.profRowEls.pop()!.row.remove();
+    }
 
-    this.profHotspotsEl.innerHTML = `
-      <div class="dbg-prof-head">
-        <span>Address</span>
-        <span>Symbol</span>
-        <span class="dbg-prof-num">Hits</span>
-        <span class="dbg-prof-num">Cycles</span>
-        <span class="dbg-prof-num">Share</span>
-      </div>
-      <div class="dbg-prof-rows">${rowsHtml}</div>
-    `;
+    const denom = activeCycles > 0 ? activeCycles : Math.max(1, snap.total_cycles);
+    for (let i = 0; i < snap.hotspots.length; i++) {
+      const h = snap.hotspots[i];
+      const el = this.profRowEls[i];
+      const pct = Math.min(100, (h.cycles / denom) * 100);
+      const pctStr = `${pct.toFixed(1)}%`;
+      const sym = !this.symbols.isEmpty ? this.symbols.formatAddr(h.pc) : null;
+      const pcHex = hex(h.pc);
+      el.row.dataset.disasmJump = String(h.pc >>> 0);
+      el.row.title = `Jump disassembly to 0x${pcHex}${sym ? ` (${sym})` : ""}`;
+      el.pc.textContent = pcHex;
+      el.sym.textContent = sym ?? "—";
+      el.sym.classList.toggle("none", !sym);
+      el.hits.textContent = formatCompactCount(h.hits);
+      el.cycles.textContent = formatCompactCount(h.cycles);
+      el.pctTxt.textContent = pctStr;
+      el.barFill.style.width = pctStr;
+    }
   }
 
   private renderHardwareTab() {
