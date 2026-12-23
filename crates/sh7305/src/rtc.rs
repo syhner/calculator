@@ -101,6 +101,77 @@ impl Rtc {
         (self.rcr1 & 0x80) != 0 && (self.rcr1 & 0x10) != 0
     }
 
+    fn any_alarm_enabled(&self) -> bool {
+        ((self.alarm_sec
+            | self.alarm_min
+            | self.alarm_hour
+            | self.alarm_weekday
+            | self.alarm_day
+            | self.alarm_month)
+            & 0x80)
+            != 0
+    }
+
+    /// Exact number of CPU cycles until an enabled, unmasked RTC interrupt source can next fire
+    /// (`0` if one is already pending, `None` if none can fire).
+    ///
+    /// For alarm interrupts (`wake_alarm`), returns cycles until the next 1-second rollover where
+    /// an alarm match is checked (upper bound of 1 wakeup check per emulated second).
+    pub fn cycles_until_irq(
+        &self,
+        wake_alarm: bool,
+        wake_periodic: bool,
+        wake_carry: bool,
+        cpu_hz: u32,
+    ) -> Option<u128> {
+        if (wake_alarm && self.is_alarm_irq_pending())
+            || (wake_periodic && self.is_periodic_irq_pending())
+            || (wake_carry && self.is_carry_irq_pending())
+        {
+            return Some(0);
+        }
+        if (self.rcr2 & 0x01) == 0 || cpu_hz == 0 {
+            return None;
+        }
+
+        let mut min_ticks: Option<u128> = None;
+        let ticks_to_second = 256u128 - (self.sub256 as u128);
+
+        if wake_carry && (self.rcr1 & 0x10) != 0 {
+            min_ticks = Some(ticks_to_second);
+        }
+        if wake_alarm && (self.rcr1 & 0x08) != 0 && self.any_alarm_enabled() {
+            min_ticks = Some(min_ticks.map_or(ticks_to_second, |b| b.min(ticks_to_second)));
+        }
+        if wake_periodic {
+            let pes = (self.rcr2 >> 4) & 0x07;
+            if pes != 0 {
+                let t = match pes {
+                    1 => 1,
+                    2 => 4 - ((self.sub256 as u128) & 3),
+                    3 => 16 - ((self.sub256 as u128) & 15),
+                    4 => 64 - ((self.sub256 as u128) & 63),
+                    5 => 128 - ((self.sub256 as u128) & 127),
+                    6 => ticks_to_second,
+                    7 => {
+                        if (self.sec & 1) != 0 {
+                            ticks_to_second
+                        } else {
+                            ticks_to_second + 256
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                min_ticks = Some(min_ticks.map_or(t, |b| b.min(t)));
+            }
+        }
+
+        min_ticks.map(|ticks| {
+            let num = (ticks * (cpu_hz as u128)).saturating_sub(self.cycle_acc as u128);
+            num.div_ceil(256)
+        })
+    }
+
     /// Advances RTC given CPU cycles at `cpu_hz` (exact 256 Hz base divider, zero drift).
     /// Returns true if a periodic interrupt (PEF + PES != 0) should fire.
     pub fn tick(&mut self, cycles: u32, cpu_hz: u32) -> bool {

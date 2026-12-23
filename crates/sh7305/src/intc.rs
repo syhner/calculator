@@ -95,6 +95,11 @@ impl Intc {
         )
     }
 
+    /// Returns true if `intevt` is unmasked in INTC and has priority strictly greater than `imask`.
+    pub fn can_wake(&self, intevt: u32, imask: u8) -> bool {
+        !self.is_masked(intevt) && self.priority_for(intevt) > imask
+    }
+
     /// Returns human-readable SH7305 interrupt source name for an `INTEVT` code.
     pub fn vector_name(intevt: u32) -> &'static str {
         match intevt {

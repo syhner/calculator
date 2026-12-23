@@ -83,6 +83,27 @@ impl Etmu {
         irqs
     }
 
+    /// Exact number of CPU cycles until any channel in `wakeable_mask` asserts an enabled
+    /// underflow interrupt (`0` if one is already pending, `None` if none can fire).
+    pub fn cycles_until_irq(&self, wakeable_mask: u8, cpu_hz: u32) -> Option<u128> {
+        let mut best: Option<u128> = None;
+        for (i, ch) in self.channels.iter().enumerate() {
+            if (wakeable_mask & (1 << i)) == 0 || (ch.tcr & 0x01) == 0 {
+                continue;
+            }
+            if (ch.tcr & 0x02) != 0 {
+                return Some(0);
+            }
+            if cpu_hz > 0 && (ch.tstr & 1) != 0 {
+                let needed_ticks = (ch.tcnt as u128) + 1;
+                let num = (needed_ticks * (cpu_hz as u128)).saturating_sub(self.cycle_acc as u128);
+                let cyc = num.div_ceil(ETMU_HZ as u128);
+                best = Some(best.map_or(cyc, |b| b.min(cyc)));
+            }
+        }
+        best
+    }
+
     pub fn read8(&self, addr: u32) -> u8 {
         let Some((ch, reg)) = Self::decode(addr) else {
             return 0;

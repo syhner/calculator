@@ -98,11 +98,10 @@ impl Machine {
     /// Runs approximately `budget` CPU cycles, servicing peripheral timers and interrupts.
     pub fn step_cycles(&mut self, budget: u32) -> u32 {
         const CHUNK: u32 = 128;
-        const SLEEP_CHUNK: u32 = 4096;
         let mut done = 0u32;
         while done < budget && !self.cpu.halted {
             if self.cpu.sleeping {
-                let skip = (budget - done).min(SLEEP_CHUNK);
+                let skip = self.cycles_until_sleep_wakeup(budget - done);
                 self.cpu.cycles += skip as u64;
                 self.tick_peripherals(skip);
                 done += skip;
@@ -117,6 +116,87 @@ impl Machine {
             done += chunk_done;
         }
         done
+    }
+
+    /// Computes the exact number of CPU cycles (clamped to `1..=max_cycles`) until the next
+    /// unmasked interrupt capable of waking the CPU from `SLEEP` (priority > `SR.IMASK`).
+    pub(crate) fn cycles_until_sleep_wakeup(&self, max_cycles: u32) -> u32 {
+        if max_cycles <= 1 {
+            return max_cycles;
+        }
+        let imask = self.cpu.imask();
+        let intc = &self.bus.intc;
+
+        // Any interrupt already asserted and unmasked above IMASK wakes immediately.
+        if intc.highest_pending(imask).is_some()
+            || (self.bus.usb.is_irq_pending() && intc.can_wake(0xA20, imask))
+            || ((self.bus.cpg.mstpcr0 & (1 << 7)) == 0
+                && self.bus.scif.is_irq_pending()
+                && intc.can_wake(0xC00, imask))
+        {
+            return 1;
+        }
+
+        let cpu_hz = self.bus.cpg.cpu_hz();
+        let pphi_hz = self.bus.cpg.pphi_hz();
+        let mut best: u128 = max_cycles as u128;
+
+        // TMU0..2 (clocked by Pphi)
+        let mut tmu_mask = 0u8;
+        for (i, &evt) in TMU_INT_EVENTS.iter().enumerate() {
+            if intc.can_wake(evt, imask) {
+                tmu_mask |= 1 << i;
+            }
+        }
+        if tmu_mask != 0
+            && let Some(pphi_needed) = self.bus.tmu.pphi_cycles_until_irq(tmu_mask)
+        {
+            let cyc = if pphi_needed == 0 {
+                0
+            } else if pphi_hz > 0 {
+                (pphi_needed * (cpu_hz as u128))
+                    .saturating_sub(self.pphi_acc as u128)
+                    .div_ceil(pphi_hz as u128)
+            } else {
+                best
+            };
+            best = best.min(cyc);
+        }
+
+        // ETMU0..5 (clocked at 32.768 kHz)
+        let mut etmu_mask = 0u8;
+        for (i, &evt) in ETMU_INT_EVENTS.iter().enumerate() {
+            if intc.can_wake(evt, imask) {
+                etmu_mask |= 1 << i;
+            }
+        }
+        if etmu_mask != 0
+            && let Some(cyc) = self.bus.etmu.cycles_until_irq(etmu_mask, cpu_hz)
+        {
+            best = best.min(cyc);
+        }
+
+        // RTC (ATI 0xA80, PRI 0xAA0, CUI 0xAC0)
+        let wake_alarm = intc.can_wake(0xA80, imask);
+        let wake_periodic = intc.can_wake(0xAA0, imask);
+        let wake_carry = intc.can_wake(0xAC0, imask);
+        if (wake_alarm || wake_periodic || wake_carry)
+            && let Some(cyc) =
+                self.bus
+                    .rtc
+                    .cycles_until_irq(wake_alarm, wake_periodic, wake_carry, cpu_hz)
+        {
+            best = best.min(cyc);
+        }
+
+        // KEYSC (0xBE0: manual scan completion & held-key periodic scan)
+        if intc.can_wake(0xBE0, imask)
+            && let Some(cyc) = self.bus.keysc.cycles_until_irq(cpu_hz)
+        {
+            best = best.min(cyc as u128);
+        }
+
+        (best as u32).clamp(1, max_cycles)
     }
 
     /// Current live SH7305 CPU clock frequency (`Iphi`) derived from CPG registers.
@@ -560,5 +640,167 @@ mod tests {
         m.bus.write8(0xA408_00A8, 0x01).unwrap();
         m.bus.write8(0xA408_00E8, 0x04).unwrap();
         assert_eq!(m.bus.intc.highest_pending(0).map(|p| p.intevt), Some(0xA80));
+    }
+
+    /// Helper: prepares a machine sitting in `SLEEP` with `VBR = 0x8800_1000` and a `NOP` at `VBR+0x600`.
+    fn sleeping_machine() -> Machine {
+        let mut m = Machine::new();
+        // Place SLEEP (0x001B) + NOP at 0x8800_0000 and NOP at VBR+0x600 (0x8800_1600)
+        m.bus.write16(0x8800_0000, 0x001B).unwrap();
+        m.bus.write16(0x8800_0002, 0x0009).unwrap();
+        m.bus.write16(0x8800_1600, 0x0009).unwrap();
+        m.cpu.pc = 0x8800_0000;
+        m.cpu.vbr = 0x8800_1000;
+        m.cpu.set_sr(0x4000_0000); // MD=1, BL=0, IMASK=0
+        m.step_instruction(); // execute SLEEP
+        assert!(m.cpu.sleeping);
+        m
+    }
+
+    #[test]
+    fn sleep_jump_jumps_full_budget_when_no_wakeable_irq_exists() {
+        let mut m = sleeping_machine();
+        // Start TMU0 with UNIE=1, but leave it masked in INTC -> must NOT shorten sleep jump
+        m.bus.write32(0xA449_0008, 100).unwrap();
+        m.bus.write32(0xA449_000C, 5).unwrap();
+        m.bus.write16(0xA449_0010, 1 << 5).unwrap(); // Pphi/4, UNIE=1
+        m.bus.write8(0xA449_0004, 1).unwrap();
+
+        assert_eq!(m.cycles_until_sleep_wakeup(1_000_000), 1_000_000);
+        let start_cycles = m.cpu.cycles;
+        m.step_cycles(1_000_000);
+        assert!(m.cpu.sleeping);
+        assert_eq!(m.cpu.cycles - start_cycles, 1_000_000);
+        // Timer still ticked properly during the single large jump
+        assert_ne!(m.bus.read16(0xA449_0010).unwrap() & (1 << 8), 0);
+    }
+
+    #[test]
+    fn sleep_jump_wakes_on_exact_tmu_and_etmu_cycles() {
+        // --- TMU0 exact wakeup (with non-zero pphi_acc) ---
+        let mut m = sleeping_machine();
+        m.bus.write16(0xA408_0000, 0x5000).unwrap(); // IPRA TMU0 prio 5
+        m.bus.write8(0xA408_00D0, 1 << 4).unwrap(); // IMCR4 unmask TMU0
+        m.bus.write32(0xA449_0008, 500).unwrap();
+        m.bus.write32(0xA449_000C, 123).unwrap();
+        m.bus.write16(0xA449_0010, (1 << 5) | 1).unwrap(); // Pphi/16, UNIE=1
+        m.bus.write8(0xA449_0004, 1).unwrap();
+
+        let exact = m.cycles_until_sleep_wakeup(10_000_000);
+        assert!(exact > 1 && exact < 10_000_000);
+
+        let mut before = m.clone();
+        before.step_cycles(exact - 1);
+        assert!(
+            before.cpu.sleeping,
+            "must still sleep 1 cycle before TMU0 underflow"
+        );
+
+        m.step_cycles(exact);
+        assert!(!m.cpu.sleeping, "must wake on exact TMU0 underflow cycle");
+        assert_eq!(m.bus.intevt, 0x400);
+        assert_eq!(m.cpu.pc, 0x8800_1600);
+
+        // --- ETMU3 exact wakeup ---
+        let mut m2 = sleeping_machine();
+        m2.bus.write16(0xA408_0010, 0x0060).unwrap(); // ETMU3 (0x900) prio 6
+        m2.bus.write8(0xA408_00C8, 1 << 0).unwrap(); // IMCR2 unmask ETMU3
+        m2.bus.write32(0xA44D_0094, 50).unwrap();
+        m2.bus.write32(0xA44D_0098, 17).unwrap();
+        m2.bus.write8(0xA44D_009C, 0x01).unwrap(); // UNIE=1
+        m2.bus.write8(0xA44D_0090, 0x01).unwrap(); // start
+
+        let exact2 = m2.cycles_until_sleep_wakeup(10_000_000);
+        assert!(exact2 > 1 && exact2 < 10_000_000);
+
+        let mut before2 = m2.clone();
+        before2.step_cycles(exact2 - 1);
+        assert!(
+            before2.cpu.sleeping,
+            "must still sleep 1 cycle before ETMU3 underflow"
+        );
+
+        m2.step_cycles(exact2);
+        assert!(!m2.cpu.sleeping, "must wake on exact ETMU3 underflow cycle");
+        assert_eq!(m2.bus.intevt, 0x900);
+        assert_eq!(m2.cpu.pc, 0x8800_1600);
+    }
+
+    #[test]
+    fn sleep_jump_wakes_on_exact_rtc_periodic_carry_and_alarm_cycles() {
+        // Test every RTC periodic divider PES = 1..=7
+        for pes in 1u8..=7 {
+            let mut m = sleeping_machine();
+            m.bus.rtc.set_datetime(2026, 6, 15, 1, 8, 30, 0);
+            m.bus.write16(0xA408_0028, 0x5000).unwrap(); // IPRK RTC prio 5
+            m.bus.write8(0xA408_00E8, 0x02).unwrap(); // IMCR10 bit 1 = PRI (0xAA0)
+            m.bus.write8(0xA413_FEDE, (pes << 4) | 0x01).unwrap(); // RCR2: PES + START
+
+            let exact = m.cycles_until_sleep_wakeup(100_000_000);
+            assert!(exact > 1 && exact < 100_000_000, "PES={pes} exact={exact}");
+
+            let mut before = m.clone();
+            before.step_cycles(exact - 1);
+            assert!(
+                before.cpu.sleeping,
+                "PES={pes}: must still sleep 1 cycle early"
+            );
+
+            m.step_cycles(exact);
+            assert!(!m.cpu.sleeping, "PES={pes}: must wake on exact cycle");
+            assert_eq!(m.bus.intevt, 0xAA0);
+        }
+
+        // Test RTC alarm set 2 seconds ahead
+        let mut m = sleeping_machine();
+        m.bus.rtc.set_datetime(2026, 6, 15, 1, 8, 30, 10);
+        m.bus.write16(0xA408_0028, 0x5000).unwrap(); // IPRK RTC prio 5
+        m.bus.write8(0xA408_00E8, 0x04).unwrap(); // IMCR10 bit 2 = ATI (0xA80)
+        m.bus.write8(0xA413_FED0, 0x80 | 0x12).unwrap(); // RSECAR = 12s, ENB=1
+        m.bus.write8(0xA413_FEDC, 0x08).unwrap(); // RCR1: AIE=1
+
+        let two_secs = m.cpu_hz() * 2;
+        let mut before = m.clone();
+        before.step_cycles(two_secs - 1);
+        assert!(
+            before.cpu.sleeping,
+            "must still sleep 1 cycle before RTC alarm"
+        );
+
+        m.step_cycles(two_secs);
+        assert!(!m.cpu.sleeping, "must wake on exact RTC alarm cycle");
+        assert_eq!(m.bus.intevt, 0xA80);
+        assert_eq!(m.bus.rtc.sec, 12);
+    }
+
+    #[test]
+    fn sleep_jump_wakes_immediately_on_key_and_exact_on_keysc_scan() {
+        // 1. Key pressed while sleeping wakes after 1 cycle
+        let mut m = sleeping_machine();
+        m.bus.write16(0xA408_0014, 0x8000).unwrap(); // IPRF KEYSC prio 8
+        m.bus.write8(0xA408_00D4, 0x80).unwrap(); // IMCR5 unmask KEYSC (0xBE0)
+        m.bus.write16(0xA44B_0014, 0x0800).unwrap(); // KIUINTREG enable first-key-down
+        m.set_key(1, 2, true); // EXE
+
+        assert_eq!(m.cycles_until_sleep_wakeup(1_000_000), 1);
+        m.step_cycles(1);
+        assert!(!m.cpu.sleeping);
+        assert_eq!(m.bus.intevt, 0xBE0);
+
+        // 2. Manual scan completion wakes on exact cycle 512
+        let mut m2 = sleeping_machine();
+        m2.bus.write16(0xA408_0014, 0x8000).unwrap();
+        m2.bus.write8(0xA408_00D4, 0x80).unwrap();
+        m2.bus.write16(0xA44B_000C, 0x8000).unwrap(); // KIUCNTREG enable
+        m2.bus.write16(0xA44B_0014, 0x02FF).unwrap(); // clear flags, enable scan-complete (bit 9)
+        m2.bus.write16(0xA44B_0010, 0x0800).unwrap(); // trigger forced scan (512 cycles)
+
+        assert_eq!(m2.cycles_until_sleep_wakeup(1_000_000), 512);
+        let mut before = m2.clone();
+        before.step_cycles(511);
+        assert!(before.cpu.sleeping);
+        m2.step_cycles(512);
+        assert!(!m2.cpu.sleeping);
+        assert_eq!(m2.bus.intevt, 0xBE0);
     }
 }

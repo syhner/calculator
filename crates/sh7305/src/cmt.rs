@@ -100,9 +100,6 @@ impl Cmt {
                 continue;
             }
             let next = cur + (ticks as u64);
-            if next > mask {
-                ch.cmcsr |= 0x4000; // OVF
-            }
             if cur <= target && next >= target {
                 ch.cmcsr |= 0x8000; // CMF
                 if target == mask {
@@ -114,6 +111,7 @@ impl Cmt {
                     ch.cmcnt = ((next - target) % target) as u32;
                 }
             } else if next > mask {
+                ch.cmcsr |= 0x4000; // OVF
                 let wrapped = (next - wrap) & mask;
                 if wrapped >= target {
                     ch.cmcsr |= 0x8000; // CMF
@@ -260,5 +258,13 @@ mod tests {
         cmt.write32(0xA44A_0068, 0xFFFF);
         cmt.tick(8); // single-tick step to 0xFFFF sets both CMF and OVF
         assert_eq!(cmt.read16(0xA44A_0060) & 0xC000, 0xC000);
+
+        // Large single-shot tick on 16-bit free-running CMT with CMCOR < 0xFFFF must NOT spuriously set OVF
+        cmt.write16(0xA44A_0060, 0x0304); // clears CMF/OVF, CMS=1, CMM=1, Pphi/8
+        cmt.write32(0xA44A_0064, 0);
+        cmt.write32(0xA44A_0068, 100);
+        cmt.tick(8 * 100_000);
+        assert_eq!(cmt.read16(0xA44A_0060) & 0xC000, 0x8000); // CMF set, OVF clear
+        assert_eq!(cmt.read32(0xA44A_0064), 0);
     }
 }

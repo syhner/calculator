@@ -345,13 +345,12 @@ impl Machine {
             return (done, reason);
         }
 
-        const SLEEP_CHUNK: u32 = 4096;
         let mut done = 0u32;
 
         while done < budget && !self.cpu.halted {
             if self.cpu.sleeping {
                 let prev_irq = self.cpu.interrupt_count;
-                let skip = (budget - done).min(SLEEP_CHUNK);
+                let skip = self.cycles_until_sleep_wakeup(budget - done);
                 self.cpu.cycles += skip as u64;
                 self.tick_peripherals(skip);
                 if self.debug.profiler.enabled {

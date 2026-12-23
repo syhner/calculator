@@ -156,6 +156,28 @@ impl Keysc {
         self.irq_pending
     }
 
+    /// Exact number of CPU cycles until KEYSC can next assert an enabled interrupt during `tick`
+    /// (`0` if one is already pending, `None` if no timed scan IRQ is scheduled).
+    pub fn cycles_until_irq(&self, cpu_hz: u32) -> Option<u32> {
+        if self.irq_pending {
+            return Some(0);
+        }
+        // `tick` only ever sets status flag bit 1 (0x0002), gated by enable bit 9 (0x0200).
+        if (self.regs[4] & 0x0200) == 0 {
+            return None;
+        }
+        let mut best: Option<u32> = None;
+        if self.manual_scan_rem > 0 {
+            best = Some(self.manual_scan_rem);
+        }
+        if self.any_key_pressed() && (self.regs[0] & 0x8000) != 0 {
+            let interval_cycles = (cpu_hz / 50).max(1);
+            let rem = interval_cycles.saturating_sub(self.scan_acc).max(1);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        best
+    }
+
     pub fn take_irq(&mut self) -> bool {
         let p = self.irq_pending;
         self.irq_pending = false;

@@ -104,6 +104,28 @@ impl Tmu {
         irq_mask
     }
 
+    /// Exact number of `Pphi` cycles until any channel in `wakeable_mask` asserts an enabled
+    /// underflow interrupt (`0` if one is already pending, `None` if none can fire).
+    pub fn pphi_cycles_until_irq(&self, wakeable_mask: u8) -> Option<u128> {
+        let mut best: Option<u128> = None;
+        for (i, ch) in self.channels.iter().enumerate() {
+            if (wakeable_mask & (1 << i)) == 0 || !ch.underflow_irq_enabled() {
+                continue;
+            }
+            if ch.underflow_flag() {
+                return Some(0);
+            }
+            if (self.tstr & (1 << i)) != 0
+                && let Some(div) = ch.divider()
+            {
+                let needed_ticks = (ch.tcnt as u128) + 1;
+                let pphi = (needed_ticks * (div as u128)).saturating_sub(ch.prescale_acc as u128);
+                best = Some(best.map_or(pphi, |b| b.min(pphi)));
+            }
+        }
+        best
+    }
+
     pub fn read8(&self, offset: u32) -> u8 {
         match offset {
             0x04 => self.tstr,
