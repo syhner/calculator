@@ -1,6 +1,14 @@
-const CACHE_VERSION = "sh7305-calc-v1";
+const CACHE_VERSION = "sh7305-calc-v2";
 const CACHE_PREFIX = "sh7305-calc-";
-const SHELL_ASSETS = ["./", "./index.html", "./icon.svg", "./manifest.webmanifest"];
+const SHELL_ASSETS = [
+  "./",
+  "./index.html",
+  "./icon.svg",
+  "./icon-192.png",
+  "./icon-512.png",
+  "./icon-maskable-512.png",
+  "./manifest.webmanifest",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

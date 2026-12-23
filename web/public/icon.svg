@@ -8,34 +8,64 @@
       <stop offset="0%" stop-color="#bfd1b5" />
       <stop offset="100%" stop-color="#a8ba9e" />
     </linearGradient>
+    <linearGradient id="key-shift" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#edc64c" />
+      <stop offset="100%" stop-color="#c99c22" />
+    </linearGradient>
+    <linearGradient id="key-alpha" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e25444" />
+      <stop offset="100%" stop-color="#b83326" />
+    </linearGradient>
+    <linearGradient id="key-blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3a4978" />
+      <stop offset="100%" stop-color="#232d52" />
+    </linearGradient>
+    <linearGradient id="key-grey" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#aeb4bc" />
+      <stop offset="100%" stop-color="#8c929c" />
+    </linearGradient>
+    <linearGradient id="key-white" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f3f4ef" />
+      <stop offset="100%" stop-color="#dcdfd9" />
+    </linearGradient>
+    <linearGradient id="key-exe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8690d4" />
+      <stop offset="100%" stop-color="#6872ba" />
+    </linearGradient>
   </defs>
 
   <!-- Calculator body -->
   <rect x="8" y="3" width="48" height="58" rx="9" fill="url(#shell)" stroke="#485163" stroke-width="1.5" />
 
   <!-- LCD bezel & monochrome 128x64 screen -->
-  <rect x="13" y="8" width="38" height="24" rx="4" fill="#12151a" />
-  <rect x="15" y="10" width="34" height="20" rx="2" fill="url(#lcd)" />
+  <rect x="13" y="7" width="38" height="21" rx="3.5" fill="#12151a" />
+  <rect x="15" y="9" width="34" height="17" rx="2" fill="url(#lcd)" />
 
   <!-- Coordinate axes & plotted sine wave -->
-  <path d="M16.5 20 H47.5 M32 11.5 V28.5" stroke="#1a241c" stroke-opacity="0.28" stroke-width="1" />
-  <path d="M17.5 20 C21.8 10.8 27.7 10.8 32 20 S42.2 29.2 46.5 20" fill="none" stroke="#1a241c" stroke-width="2.2" stroke-linecap="round" />
+  <path d="M16.5 17.5 H47.5 M32 10.5 V24.5" stroke="#1a241c" stroke-opacity="0.28" stroke-width="1" />
+  <path d="M17.5 17.5 C21.8 9.8 27.7 9.8 32 17.5 S42.2 25.2 46.5 17.5" fill="none" stroke="#1a241c" stroke-width="2.1" stroke-linecap="round" />
 
-  <!-- Keypad: Row 1 (SHIFT, ALPHA, function keys) -->
-  <rect x="13" y="35" width="8" height="5" rx="1.6" fill="#d8a732" />
-  <rect x="23" y="35" width="8" height="5" rx="1.6" fill="#c94d4d" />
-  <rect x="33" y="35" width="8" height="5" rx="1.6" fill="#4e5769" />
-  <rect x="43" y="35" width="8" height="5" rx="1.6" fill="#4e5769" />
+  <!-- Keypad: Row 1 (SHIFT: yellow, blue, blue, grey) -->
+  <rect x="13" y="31" width="8" height="4.5" rx="1.4" fill="url(#key-shift)" />
+  <rect x="23" y="31" width="8" height="4.5" rx="1.4" fill="url(#key-blue)" />
+  <rect x="33" y="31" width="8" height="4.5" rx="1.4" fill="url(#key-blue)" />
+  <rect x="43" y="31" width="8" height="4.5" rx="1.4" fill="url(#key-grey)" />
 
-  <!-- Keypad: Row 2 (numbers + AC) -->
-  <rect x="13" y="42" width="8" height="6" rx="1.8" fill="#dfe5ee" />
-  <rect x="23" y="42" width="8" height="6" rx="1.8" fill="#dfe5ee" />
-  <rect x="33" y="42" width="8" height="6" rx="1.8" fill="#dfe5ee" />
-  <rect x="43" y="42" width="8" height="6" rx="1.8" fill="#c9573b" />
+  <!-- Keypad: Row 2 (ALPHA: red, blue, blue, blue) -->
+  <rect x="13" y="37.5" width="8" height="4.5" rx="1.4" fill="url(#key-alpha)" />
+  <rect x="23" y="37.5" width="8" height="4.5" rx="1.4" fill="url(#key-blue)" />
+  <rect x="33" y="37.5" width="8" height="4.5" rx="1.4" fill="url(#key-blue)" />
+  <rect x="43" y="37.5" width="8" height="4.5" rx="1.4" fill="url(#key-blue)" />
 
-  <!-- Keypad: Row 3 (numbers + operator + EXE) -->
-  <rect x="13" y="50" width="8" height="6" rx="1.8" fill="#dfe5ee" />
-  <rect x="23" y="50" width="8" height="6" rx="1.8" fill="#dfe5ee" />
-  <rect x="33" y="50" width="8" height="6" rx="1.8" fill="#4e5769" />
-  <rect x="43" y="50" width="8" height="6" rx="1.8" fill="#3b78de" />
+  <!-- Keypad: Row 3 (AC/ON: white, white, grey, grey) -->
+  <rect x="13" y="44.5" width="8" height="5" rx="1.6" fill="url(#key-white)" />
+  <rect x="23" y="44.5" width="8" height="5" rx="1.6" fill="url(#key-white)" />
+  <rect x="33" y="44.5" width="8" height="5" rx="1.6" fill="url(#key-grey)" />
+  <rect x="43" y="44.5" width="8" height="5" rx="1.6" fill="url(#key-grey)" />
+
+  <!-- Keypad: Row 4 (EXE: white, white, white, light blue) -->
+  <rect x="13" y="51.5" width="8" height="5" rx="1.6" fill="url(#key-white)" />
+  <rect x="23" y="51.5" width="8" height="5" rx="1.6" fill="url(#key-white)" />
+  <rect x="33" y="51.5" width="8" height="5" rx="1.6" fill="url(#key-white)" />
+  <rect x="43" y="51.5" width="8" height="5" rx="1.6" fill="url(#key-exe)" />
 </svg>

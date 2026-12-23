@@ -9,7 +9,7 @@ import { DebuggerPanel } from "./debugger";
 import { FilesModal, isRomFile } from "./files";
 import { LcdRenderer } from "./lcd";
 import { SerialLinkModal } from "./link";
-import { registerPwa } from "./pwa";
+import { onAppInstalled, onInstallAvailable, promptInstall, registerPwa } from "./pwa";
 import { ShortcutsModal } from "./shortcuts";
 import { SlotsModal } from "./slots";
 import {
@@ -181,33 +181,58 @@ async function main() {
   const shortcutsModal = new ShortcutsModal(shortcutsModalEl, ac.signal);
   const serialLinkModal = new SerialLinkModal(linkModalEl, emu, ac.signal);
   const keyButtons = new Map<string, HTMLButtonElement>();
-  const activePointerKeys = new Set<string>();
+  // True multi-touch tracking keyed by pointerId so simultaneous presses (e.g. SHIFT + key) work cleanly
+  const activePointers = new Map<number, { key: CalcKey; btn: HTMLButtonElement }>();
+  const activePcKeys = new Map<string, CalcKey>();
+
+  const isKeyCurrentlyHeld = (keyId: string): boolean => {
+    for (const p of activePointers.values()) {
+      if (p.key.id === keyId) return true;
+    }
+    for (const k of activePcKeys.values()) {
+      if (k.id === keyId) return true;
+    }
+    return false;
+  };
+
   for (const k of ALL_KEYS) {
     const btn = document.querySelector<HTMLButtonElement>(`[data-key-id="${k.id}"]`);
     if (!btn) continue;
 
     const press = (e: PointerEvent) => {
       e.preventDefault();
-      btn.setPointerCapture(e.pointerId);
+      if (activePointers.has(e.pointerId)) return;
+      try {
+        btn.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic or already-ended pointers
+      }
+      activePointers.set(e.pointerId, { key: k, btn });
       btn.classList.add("pressed");
-      activePointerKeys.add(k.id);
       emu.set_key(k.row, k.col, true);
+      if (e.pointerType === "touch" && typeof navigator.vibrate === "function") {
+        navigator.vibrate(8);
+      }
     };
-    const release = () => {
-      btn.classList.remove("pressed");
-      activePointerKeys.delete(k.id);
-      emu.set_key(k.row, k.col, false);
+    const release = (e: PointerEvent) => {
+      const entry = activePointers.get(e.pointerId);
+      if (!entry) return;
+      activePointers.delete(e.pointerId);
+      if (!isKeyCurrentlyHeld(entry.key.id)) {
+        entry.btn.classList.remove("pressed");
+        emu.set_key(entry.key.row, entry.key.col, false);
+      }
     };
 
     btn.addEventListener("pointerdown", press, { signal: ac.signal });
     btn.addEventListener("pointerup", release, { signal: ac.signal });
     btn.addEventListener("pointercancel", release, { signal: ac.signal });
+    btn.addEventListener("lostpointercapture", release, { signal: ac.signal });
     keyButtons.set(k.id, btn);
   }
 
   // Physical keyboard bindings
   const pcKeyMap = buildPcKeyMap();
-  const activePcKeys = new Map<string, CalcKey>();
 
   const isTypingInField = (): boolean => {
     const el = document.activeElement;
@@ -230,7 +255,7 @@ async function main() {
         }
         if (!usbModal.open && !filesModalEl.open && !slotsModalEl.open && !linkModalEl.open) {
           e.preventDefault();
-          setLoadRomMenuOpen(false);
+          closeMenus();
           shortcutsModal.open();
           return;
         }
@@ -263,8 +288,10 @@ async function main() {
       const mapped = activePcKeys.get(e.key);
       if (!mapped) return;
       activePcKeys.delete(e.key);
-      emu.set_key(mapped.row, mapped.col, false);
-      keyButtons.get(mapped.id)?.classList.remove("pressed");
+      if (!isKeyCurrentlyHeld(mapped.id)) {
+        emu.set_key(mapped.row, mapped.col, false);
+        keyButtons.get(mapped.id)?.classList.remove("pressed");
+      }
     },
     { signal: ac.signal },
   );
@@ -275,7 +302,7 @@ async function main() {
       emu.clear_keys();
       for (const btn of keyButtons.values()) btn.classList.remove("pressed");
       activePcKeys.clear();
-      activePointerKeys.clear();
+      activePointers.clear();
     },
     { signal: ac.signal },
   );
@@ -328,18 +355,36 @@ async function main() {
   });
 
   document.getElementById("btn-files")!.addEventListener("click", () => {
-    setLoadRomMenuOpen(false);
+    closeMenus();
     filesModal.open();
   });
 
-  // Topbar actions: Load ROM dropdown (Upload file / Test ROM) & Download ROM
+  // Topbar dropdown menus (ROM & More tools)
   const loadRomMenu = document.getElementById("load-rom-menu") as HTMLElement;
   const btnLoadRom = document.getElementById("btn-load-rom") as HTMLButtonElement;
   const loadRomDropdown = document.getElementById("load-rom-dropdown") as HTMLElement;
+  const moreMenu = document.getElementById("more-menu") as HTMLElement;
+  const btnMore = document.getElementById("btn-more") as HTMLButtonElement;
+  const moreDropdown = document.getElementById("more-dropdown") as HTMLElement;
 
   const setLoadRomMenuOpen = (open: boolean) => {
+    if (open) setMoreMenuOpen(false);
     loadRomDropdown.classList.toggle("hidden", !open);
     btnLoadRom.setAttribute("aria-expanded", String(open));
+  };
+
+  const setMoreMenuOpen = (open: boolean) => {
+    if (open) {
+      loadRomDropdown.classList.add("hidden");
+      btnLoadRom.setAttribute("aria-expanded", "false");
+    }
+    moreDropdown.classList.toggle("hidden", !open);
+    btnMore.setAttribute("aria-expanded", String(open));
+  };
+
+  const closeMenus = () => {
+    setLoadRomMenuOpen(false);
+    setMoreMenuOpen(false);
   };
 
   btnLoadRom.addEventListener("click", (e) => {
@@ -347,12 +392,17 @@ async function main() {
     setLoadRomMenuOpen(loadRomDropdown.classList.contains("hidden"));
   });
 
+  btnMore.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setMoreMenuOpen(moreDropdown.classList.contains("hidden"));
+  });
+
   document.addEventListener(
     "click",
     (e) => {
-      if (!loadRomMenu.contains(e.target as Node)) {
-        setLoadRomMenuOpen(false);
-      }
+      const target = e.target as Node;
+      if (!loadRomMenu.contains(target)) setLoadRomMenuOpen(false);
+      if (!moreMenu.contains(target)) setMoreMenuOpen(false);
     },
     { signal: ac.signal },
   );
@@ -360,7 +410,7 @@ async function main() {
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Escape") setLoadRomMenuOpen(false);
+      if (e.key === "Escape") closeMenus();
     },
     { signal: ac.signal },
   );
@@ -408,6 +458,7 @@ async function main() {
   });
 
   document.getElementById("btn-download-rom")!.addEventListener("click", () => {
+    closeMenus();
     const bytes = emu.export_flash();
     const filename = emu.is_using_test_rom() ? "test-rom.rom" : currentRomName;
     const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
@@ -678,6 +729,7 @@ async function main() {
   });
 
   document.getElementById("btn-reset")!.addEventListener("click", () => {
+    closeMenus();
     emu.reset();
     syncRtcFromHost();
     void runExclusiveStorageOp(() => clearSavedState()).catch(() => {});
@@ -700,12 +752,27 @@ async function main() {
     });
   }
 
-  // Grayscale LCD frame-blending toggle
+  // More menu status indicators (Grayscale LCD + Serial Link + Mobile Debugger)
+  const moreStatusDot = document.getElementById("more-status-dot") as HTMLElement;
   const btnGrayscale = document.getElementById("btn-grayscale") as HTMLButtonElement;
+  const grayscalePill = document.getElementById("grayscale-pill") as HTMLElement;
+  const linkPill = document.getElementById("link-pill") as HTMLElement;
+  const btnDebugToggle = document.getElementById("btn-debug-toggle") as HTMLButtonElement;
+  const btnDebugMobile = document.getElementById("btn-debug-mobile") as HTMLButtonElement;
+  const debugMobilePill = document.getElementById("debug-mobile-pill") as HTMLElement;
+
+  let lastLinkActive = false;
+  const syncMoreStatusDot = () => {
+    const grayOn = lcd.getMode() === "grayscale";
+    moreStatusDot.classList.toggle("hidden", !grayOn && !lastLinkActive);
+  };
+
   const syncGrayscaleUi = () => {
     const enabled = lcd.getMode() === "grayscale";
-    btnGrayscale.classList.toggle("active", enabled);
-    btnGrayscale.setAttribute("aria-pressed", String(enabled));
+    btnGrayscale.setAttribute("aria-checked", String(enabled));
+    grayscalePill.textContent = enabled ? "On" : "Off";
+    grayscalePill.classList.toggle("on", enabled);
+    syncMoreStatusDot();
   };
   syncGrayscaleUi();
   btnGrayscale.addEventListener("click", () => {
@@ -713,25 +780,18 @@ async function main() {
     lcd.setMode(next);
     syncGrayscaleUi();
     refreshLcd(true, false);
+    closeMenus();
     showToast(
       next === "grayscale" ? "Grayscale LCD blending enabled" : "Crisp monochrome LCD enabled",
       "ok",
     );
   });
 
-  // One-click LCD screenshot (Shift+click copies PNG to clipboard)
-  document.getElementById("btn-screenshot")!.addEventListener("click", async (e) => {
+  // Download or copy 128×64 LCD screenshot PNG
+  document.getElementById("btn-screenshot")!.addEventListener("click", async () => {
+    closeMenus();
     try {
       const blob = await lcd.capturePngBlob();
-      if (e.shiftKey) {
-        if (typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function") {
-          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-          showToast("Copied LCD screenshot to clipboard", "ok");
-        } else {
-          showToast("Clipboard image copy is unavailable in this browser", "error");
-        }
-        return;
-      }
       const filename = `sh7305-lcd-${formatFileTimestamp()}.png`;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -741,31 +801,72 @@ async function main() {
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(`Saved ${filename} (Shift+click to copy)`, "ok");
+      showToast(`Saved ${filename}`, "ok");
     } catch (err) {
       showToast(`Screenshot failed: ${String(err)}`, "error");
     }
   });
 
+  document.getElementById("btn-copy-screenshot")!.addEventListener("click", async () => {
+    closeMenus();
+    try {
+      if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
+        showToast("Clipboard image copy is unavailable in this browser", "error");
+        return;
+      }
+      const blob = await lcd.capturePngBlob();
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      showToast("Copied LCD screenshot to clipboard", "ok");
+    } catch (err) {
+      showToast(`Copy screenshot failed: ${String(err)}`, "error");
+    }
+  });
+
   // Virtual 3-pin serial link (SCIF0) modal
-  const btnLink = document.getElementById("btn-link") as HTMLButtonElement;
-  btnLink.addEventListener("click", () => {
-    setLoadRomMenuOpen(false);
+  document.getElementById("btn-link")!.addEventListener("click", () => {
+    closeMenus();
     serialLinkModal.open();
   });
 
   // Keyboard shortcuts cheat sheet
   document.getElementById("btn-shortcuts")!.addEventListener("click", () => {
-    setLoadRomMenuOpen(false);
+    closeMenus();
     shortcutsModal.open();
   });
 
-  document.getElementById("btn-debug-toggle")!.addEventListener("click", (e) => {
+  // Debugger toggle (desktop topbar button + mobile More menu item)
+  const toggleDebugger = () => {
     const nextVisible = !dbgPanel.isVisible();
     dbgPanel.setVisible(nextVisible);
-    (e.currentTarget as HTMLButtonElement).classList.toggle("active", nextVisible);
+    btnDebugToggle.classList.toggle("active", nextVisible);
+    btnDebugMobile.setAttribute("aria-checked", String(nextVisible));
+    debugMobilePill.textContent = nextVisible ? "On" : "Off";
+    debugMobilePill.classList.toggle("on", nextVisible);
     fitCalculator();
-registerPwa();
+  };
+  btnDebugToggle.addEventListener("click", () => {
+    closeMenus();
+    toggleDebugger();
+  });
+  btnDebugMobile.addEventListener("click", () => {
+    closeMenus();
+    toggleDebugger();
+  });
+
+  // PWA install prompt entry in More menu
+  const btnInstallPwa = document.getElementById("btn-install-pwa") as HTMLButtonElement;
+  onInstallAvailable((available) => {
+    btnInstallPwa.classList.toggle("hidden", !available);
+  }, ac.signal);
+  onAppInstalled(() => {
+    showToast("SH7305 Calculator installed", "ok");
+  }, ac.signal);
+  btnInstallPwa.addEventListener("click", async () => {
+    closeMenus();
+    const outcome = await promptInstall();
+    if (outcome === "accepted") {
+      showToast("Installing SH7305 Calculator…", "ok");
+    }
   });
 
   // Serialize IndexedDB writes and pair savestate + dirty NOR flash (`fls0`) in one transaction.
@@ -866,7 +967,7 @@ registerPwa();
     if (!paused) {
       // Pace down while a key is physically held in high-speed modes so a normal
       // tap does not trigger Casio OS key auto-repeat across menus.
-      const keyHeld = activePcKeys.size > 0 || activePointerKeys.size > 0;
+      const keyHeld = activePcKeys.size > 0 || activePointers.size > 0;
       if (speedMode === "max" && !keyHeld) {
         const deadline = performance.now() + MAX_SPEED_BUDGET_MS;
         const chunkCycles = Math.max(10_000, Math.round((4 / 1000) * emu.cpu_hz()));
@@ -891,13 +992,23 @@ registerPwa();
       syncBacklight(false);
       refreshLcd(lcd.getMode() === "grayscale", true);
       serialLinkModal.tick();
-      btnLink.classList.toggle("active", serialLinkModal.isLinked());
+      const linked = serialLinkModal.isLinked();
+      if (linked !== lastLinkActive) {
+        lastLinkActive = linked;
+        linkPill.classList.toggle("hidden", !linked);
+        syncMoreStatusDot();
+      }
       if (dbgPanel.isVisible() && frameCount % 6 === 0) {
         dbgPanel.refresh(false);
       }
     } else {
       serialLinkModal.tick();
-      btnLink.classList.toggle("active", serialLinkModal.isLinked());
+      const linked = serialLinkModal.isLinked();
+      if (linked !== lastLinkActive) {
+        lastLinkActive = linked;
+        linkPill.classList.toggle("hidden", !linked);
+        syncMoreStatusDot();
+      }
     }
     frameCount++;
     rafId = requestAnimationFrame(frame);
@@ -908,7 +1019,6 @@ registerPwa();
   if (workspace) resizeObserver.observe(workspace);
   void document.fonts?.ready.then(() => fitCalculator());
   fitCalculator();
-registerPwa();
 
   // Prevent duplicate animation loops and key listeners during Vite HMR
   const hot = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;

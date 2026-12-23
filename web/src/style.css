@@ -17,6 +17,7 @@
 html,
 body {
   height: 100%;
+  overscroll-behavior: none;
 }
 
 body {
@@ -24,6 +25,7 @@ body {
   background: radial-gradient(circle at top, #1b2029, var(--bg) 65%);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  -webkit-tap-highlight-color: transparent;
 }
 
 #app {
@@ -31,6 +33,7 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .topbar {
@@ -40,18 +43,20 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 20px;
+  gap: 10px;
+  padding: calc(10px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) 10px
+    calc(18px + env(safe-area-inset-left));
   border-bottom: 1px solid var(--border);
-  background: rgba(17, 19, 23, 0.85);
+  background: rgba(17, 19, 23, 0.88);
   backdrop-filter: blur(8px);
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   font-size: 15px;
+  min-width: 0;
 }
 
 .badge {
@@ -61,6 +66,10 @@ body {
   background: #242b36;
   color: var(--muted);
   border: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
 }
 
 .badge.user-rom {
@@ -71,9 +80,10 @@ body {
 
 .toolbar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  flex-shrink: 0;
 }
 
 .dropdown {
@@ -84,7 +94,7 @@ body {
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  min-width: 168px;
+  min-width: 196px;
   padding: 4px;
   background: var(--panel);
   border: 1px solid var(--border);
@@ -94,6 +104,11 @@ body {
   flex-direction: column;
   gap: 2px;
   z-index: 30;
+}
+
+.dropdown-menu.align-right {
+  left: auto;
+  right: 0;
 }
 
 .dropdown-item {
@@ -108,6 +123,53 @@ body {
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.menu-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #232934;
+  color: var(--muted);
+  border: 1px solid #323a48;
+}
+
+.menu-pill.on {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #93c5fd;
+}
+
+.btn-more {
+  position: relative;
+  min-width: 32px;
+  padding: 6px 9px;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.status-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #60a5fa;
+  box-shadow: 0 0 0 1.5px var(--panel);
+}
+
+.mobile-only-item {
+  display: none;
 }
 
 .dropdown-item:hover {
@@ -170,7 +232,8 @@ body {
   justify-content: center;
   align-items: center;
   gap: 24px;
-  padding: 14px 16px;
+  padding: 12px calc(16px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom))
+    calc(16px + env(safe-area-inset-left));
   overflow: hidden;
 }
 
@@ -192,6 +255,10 @@ body {
     inset 0 -3px 6px rgba(0, 0, 0, 0.24);
   transform-origin: top left;
   transition: box-shadow 0.15s, border-color 0.15s;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
 }
 
 .calc-shell.drop-target {
@@ -620,6 +687,56 @@ body {
   .debugger {
     height: auto;
     max-height: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .topbar {
+    padding: calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px
+      calc(10px + env(safe-area-inset-left));
+    gap: 8px;
+  }
+  .brand {
+    gap: 6px;
+    font-size: 14px;
+  }
+  .brand strong {
+    display: none;
+  }
+  .badge {
+    max-width: 96px;
+    font-size: 11px;
+    padding: 2px 7px;
+  }
+  .toolbar {
+    gap: 5px;
+  }
+  .toolbar .btn {
+    padding: 6px 9px;
+    font-size: 11.5px;
+  }
+  .toolbar .btn-more {
+    padding: 6px 8px;
+  }
+  .seg-btn {
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+  .desktop-only-btn {
+    display: none;
+  }
+  .mobile-only-item {
+    display: flex;
+  }
+  .workspace {
+    padding: 8px calc(8px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom))
+      calc(8px + env(safe-area-inset-left));
+  }
+}
+
+@media (max-width: 420px) {
+  .badge {
+    display: none;
   }
 }
 
@@ -1774,23 +1891,6 @@ body {
 .seg-btn.active {
   background: rgba(59, 130, 246, 0.22);
   color: #93c5fd;
-}
-
-.btn-icon-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.btn-help {
-  min-width: 28px;
-  padding: 6px 8px;
-  font-weight: 700;
-  color: var(--muted);
-}
-
-.btn-help:hover {
-  color: var(--text);
 }
 
 /* Save Slots modal */

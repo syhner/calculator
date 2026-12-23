@@ -26,7 +26,7 @@ const PC_KEY_DISPLAY: Record<string, string> = {
 const GLOBAL_SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ["?"], label: "Toggle keyboard shortcuts" },
   { keys: ["Esc"], label: "Close open menu or dialog" },
-  { keys: ["Shift", "Screenshot"], label: "Copy LCD PNG to clipboard" },
+  { keys: ["⋯", "Screenshot"], label: "Save or copy 128×64 LCD PNG" },
   { keys: ["Drag & Drop"], label: "Load ROM, .g1a/.g1m, or .shstate" },
 ];
 
