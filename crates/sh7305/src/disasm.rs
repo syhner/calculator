@@ -1,6 +1,7 @@
 //! SH-4A & SH4AL-DSP instruction disassembler for the debugger UI.
 
 use crate::bus::Bus;
+use crate::debug::{CASIO_SYSCALL_DISPATCH, casio_syscall_name};
 
 /// Structured disassembled instruction with raw words, byte length, and annotations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,8 +89,27 @@ pub fn disassemble_at_bus(bus: &Bus, pc: u32) -> DisasmLine {
             let disp = (op1 & 0xFF) as u32;
             let lit_addr = (pc.wrapping_add(4) & !3).wrapping_add(disp * 4);
             match bus.peek32_checked(lit_addr) {
-                Some(0x8001_0070) => "=0x80010070 (syscall)".into(),
-                Some(val) => format!("=0x{val:08X}"),
+                Some(CASIO_SYSCALL_DISPATCH) => {
+                    let paired = peek_r0_imm(bus, pc.wrapping_add(2))
+                        .or_else(|| peek_r0_imm(bus, pc.wrapping_sub(2)))
+                        .and_then(casio_syscall_name);
+                    match paired {
+                        Some(name) => format!("=0x{CASIO_SYSCALL_DISPATCH:08X} (syscall: {name})"),
+                        None => format!("=0x{CASIO_SYSCALL_DISPATCH:08X} (syscall)"),
+                    }
+                }
+                Some(val) => {
+                    let is_r0 = ((op1 >> 8) & 0xF) == 0;
+                    if is_r0
+                        && (loads_syscall_dispatch(bus, pc.wrapping_sub(2))
+                            || loads_syscall_dispatch(bus, pc.wrapping_add(2)))
+                        && let Some(name) = casio_syscall_name(val)
+                    {
+                        format!("=0x{val:08X} ({name})")
+                    } else {
+                        format!("=0x{val:08X}")
+                    }
+                }
                 None => "=<unmapped>".into(),
             }
         }
@@ -97,7 +117,18 @@ pub fn disassemble_at_bus(bus: &Bus, pc: u32) -> DisasmLine {
             let disp = (op1 & 0xFF) as u32;
             let lit_addr = pc.wrapping_add(4).wrapping_add(disp * 2);
             match bus.peek16_checked(lit_addr) {
-                Some(val) => format!("=0x{val:04X}"),
+                Some(val) => {
+                    let is_r0 = ((op1 >> 8) & 0xF) == 0;
+                    if is_r0
+                        && (loads_syscall_dispatch(bus, pc.wrapping_sub(2))
+                            || loads_syscall_dispatch(bus, pc.wrapping_add(2)))
+                        && let Some(name) = casio_syscall_name(val as u32)
+                    {
+                        format!("=0x{val:04X} ({name})")
+                    } else {
+                        format!("=0x{val:04X}")
+                    }
+                }
                 None => "=<unmapped>".into(),
             }
         }
@@ -119,6 +150,36 @@ pub fn disassemble_at_bus(bus: &Bus, pc: u32) -> DisasmLine {
         comment,
         has_delay_slot: is_delayed_branch(op1),
     }
+}
+
+/// If the instruction at `pc` loads a constant into `r0` (`mov.l`, `mov.w`, or `mov #imm`),
+/// returns that constant value (used to identify Casio syscall trampoline IDs).
+fn peek_r0_imm(bus: &Bus, pc: u32) -> Option<u32> {
+    let op = bus.peek16_checked(pc)?;
+    match op >> 8 {
+        0xD0 => {
+            let lit = (pc.wrapping_add(4) & !3).wrapping_add(((op & 0xFF) as u32) * 4);
+            bus.peek32_checked(lit)
+        }
+        0x90 => {
+            let lit = pc.wrapping_add(4).wrapping_add(((op & 0xFF) as u32) * 2);
+            bus.peek16_checked(lit).map(|v| (v as i16) as i32 as u32)
+        }
+        0xE0 => Some(((op & 0xFF) as i8) as i32 as u32),
+        _ => None,
+    }
+}
+
+/// Returns true if the instruction at `pc` is `mov.l @(disp,pc), rN` loading `0x8001_0070`.
+fn loads_syscall_dispatch(bus: &Bus, pc: u32) -> bool {
+    let Some(op) = bus.peek16_checked(pc) else {
+        return false;
+    };
+    if (op >> 12) != 0xD {
+        return false;
+    }
+    let lit = (pc.wrapping_add(4) & !3).wrapping_add(((op & 0xFF) as u32) * 4);
+    bus.peek32_checked(lit) == Some(CASIO_SYSCALL_DISPATCH)
 }
 
 fn dsp_reg_name(code: u8) -> &'static str {

@@ -109,7 +109,14 @@ impl StopReason {
                 )
             }
             Self::Syscall { pc, number } => {
-                format!("Syscall #0x{number:04X} @ 0x{pc:08X}")
+                if pc == CASIO_SYSCALL_DISPATCH {
+                    match casio_syscall_name(number) {
+                        Some(name) => format!("Syscall #0x{number:04X} ({name}) @ 0x{pc:08X}"),
+                        None => format!("Syscall #0x{number:04X} @ 0x{pc:08X}"),
+                    }
+                } else {
+                    format!("TRAPA #0x{number:02X} @ 0x{pc:08X}")
+                }
             }
             Self::Halted => "CPU halted".into(),
         }
@@ -132,6 +139,65 @@ pub fn expevt_name(expevt: u32) -> &'static str {
         0x180 => "ILLEGAL_OP",
         0x1A0 => "SLOT_ILLEGAL",
         _ => "EXC",
+    }
+}
+
+/// Human-readable name for documented fx-9860G / fx-9860GII (SH-4A OS 02.0x) syscalls
+/// dispatched via `0x8001_0070` with the syscall ID in `R0`.
+pub fn casio_syscall_name(id: u32) -> Option<&'static str> {
+    match id {
+        // Display / VRAM
+        0x0028 => Some("Bdisp_PutDisp_DD"),
+        0x0135 => Some("GetVRAMAddress"),
+        0x0143 => Some("Bdisp_AllClr_VRAM"),
+        0x0153 => Some("Disp_Save"),
+        0x0154 => Some("Disp_Restore"),
+        0x0155 => Some("Disp_GetPtr"),
+        0x0158 => Some("Disp_Manage"),
+        // RTC & Timers
+        0x0039 => Some("RTC_Reset"),
+        0x003A => Some("RTC_GetTime"),
+        0x003B => Some("RTC_GetTicks"),
+        0x003C => Some("RTC_HasElapsed_ms"),
+        0x0118 => Some("Timer_Install"),
+        0x0119 => Some("Timer_Start"),
+        0x011A => Some("Timer_Stop"),
+        0x011B => Some("Timer_Deinstall"),
+        0x0420 => Some("Sleep"),
+        // Keyboard
+        0x0247 => Some("Bkey_GetKeyWait"),
+        0x090F => Some("GetKey"),
+        // USB / Unified Comm
+        0x028D => Some("Comm_Open"),
+        0x028E => Some("Comm_Close"),
+        0x028F => Some("Comm_WaitForAnyBuffer"),
+        0x0290 => Some("Comm_ReadOneByte"),
+        0x0292 => Some("Comm_WaitForAndReadNBytes"),
+        0x0293 => Some("Comm_TransmitNBytes"),
+        // 3-pin Serial (SCIF)
+        0x040C => Some("Serial_ReadOneByte"),
+        0x040E => Some("Serial_BufferedTransmitOneByte"),
+        0x0418 => Some("Serial_Open"),
+        0x0419 => Some("Serial_Close"),
+        // Storage Memory (Bfile)
+        0x0429 => Some("Bfile_IdentifyDevice_OS"),
+        0x042C => Some("Bfile_OpenFile_OS"),
+        0x042D => Some("Bfile_CloseFile_OS"),
+        0x042E => Some("Bfile_GetMediaFree_OS"),
+        0x042F => Some("Bfile_GetFileSize_OS"),
+        0x0432 => Some("Bfile_ReadFile_OS"),
+        0x0434 => Some("Bfile_CreateEntry_OS"),
+        0x0435 => Some("Bfile_WriteFile_OS"),
+        0x0439 => Some("Bfile_DeleteEntry"),
+        0x043B => Some("Bfile_FindFirst"),
+        0x043C => Some("Bfile_FindNext"),
+        0x043D => Some("Bfile_FindClose"),
+        // Heap / Memory
+        0x0ACC => Some("free"),
+        0x0ACD => Some("malloc"),
+        0x0E6B => Some("calloc"),
+        0x0E6C => Some("memmove"),
+        _ => None,
     }
 }
 
@@ -265,7 +331,7 @@ impl DebugState {
 }
 
 /// Casio fx-9860GII OS syscall dispatcher entry point.
-const CASIO_SYSCALL_DISPATCH: u32 = 0x8001_0070;
+pub const CASIO_SYSCALL_DISPATCH: u32 = 0x8001_0070;
 
 impl Machine {
     /// Adds or removes an execution breakpoint at `addr`. Returns `true` if now enabled.
@@ -728,6 +794,14 @@ impl Machine {
         let stop = self.debug.last_stop.describe();
         s.push_str("\"stop_reason\":");
         push_json_str(&mut s, &stop);
+        s.push_str(",\"syscall_name\":");
+        if c.pc == CASIO_SYSCALL_DISPATCH
+            && let Some(name) = casio_syscall_name(c.r[0])
+        {
+            push_json_str(&mut s, name);
+        } else {
+            s.push_str("null");
+        }
         s.push_str(",\"r\":[");
         for (i, &val) in c.r.iter().enumerate() {
             if i > 0 {
@@ -1034,7 +1108,7 @@ impl Machine {
             };
             let _ = write!(
                 s,
-                "{{\"pc\":{},\"op\":{},\"next_pc\":{},\"r0\":{},\"kind\":\"{}\",\"code\":{},\"text\":",
+                "{{\"pc\":{},\"op\":{},\"next_pc\":{},\"r0\":{},\"kind\":\"{}\",\"code\":{},\"syscall_name\":",
                 e.pc,
                 e.op,
                 e.next_pc,
@@ -1042,6 +1116,15 @@ impl Machine {
                 e.kind.as_str(),
                 e.code
             );
+            if e.kind == TraceKind::Syscall
+                && e.next_pc == CASIO_SYSCALL_DISPATCH
+                && let Some(name) = casio_syscall_name(e.code)
+            {
+                push_json_str(&mut s, name);
+            } else {
+                s.push_str("null");
+            }
+            s.push_str(",\"text\":");
             push_json_str(&mut s, &text);
             s.push('}');
         }
@@ -1269,6 +1352,55 @@ mod tests {
         assert_eq!(lines[1].text, "pclr a0");
         assert_eq!(lines[2].addr, 0x8800_0006);
         assert_eq!(lines[2].text, "nop");
+    }
+
+    #[test]
+    fn resolves_casio_syscall_names_in_stop_trace_and_disasm() {
+        let mut m = Machine::new();
+        // Standard Casio fx-9860G syscall trampoline at 0x8800_0000:
+        //   0x00: mov.l @(0x08), r2   (0xD201) -> 0x8001_0070
+        //   0x02: mov.l @(0x0C), r0   (0xD002) -> 0x0000_090F (GetKey)
+        //   0x04: jmp @r2             (0x422B)
+        //   0x06: nop                 (0x0009)
+        //   0x08: .long 0x8001_0070
+        //   0x0C: .long 0x0000_090F
+        let words: [u16; 8] = [
+            0xD201, 0xD002, 0x422B, 0x0009, 0x8001, 0x0070, 0x0000, 0x090F,
+        ];
+        for (i, &w) in words.iter().enumerate() {
+            m.bus.ram[i * 2] = (w >> 8) as u8;
+            m.bus.ram[i * 2 + 1] = w as u8;
+        }
+
+        let lines = m.disassemble_detailed(0x8800_0000, 2);
+        assert_eq!(lines[0].comment, "=0x80010070 (syscall: GetKey)");
+        assert_eq!(lines[1].comment, "=0x0000090F (GetKey)");
+
+        // Stepping through trampoline with break_on_syscall + trace enabled
+        m.cpu.pc = 0x8800_0000;
+        m.debug.break_on_syscall = true;
+        m.debug.trace_enabled = true;
+        let (_, reason) = m.run_cycles_debug(32);
+        assert_eq!(
+            reason,
+            StopReason::Syscall {
+                pc: CASIO_SYSCALL_DISPATCH,
+                number: 0x090F,
+            }
+        );
+        assert_eq!(
+            reason.describe(),
+            "Syscall #0x090F (GetKey) @ 0x80010070"
+        );
+        assert!(m.debug_cpu_json().contains("\"syscall_name\":\"GetKey\""));
+        assert!(m.debug_trace_json().contains("\"syscall_name\":\"GetKey\""));
+
+        // TRAPA does not falsely resolve as a Casio OS syscall
+        let trapa = StopReason::Syscall {
+            pc: 0x8800_0100,
+            number: 0x0028,
+        };
+        assert_eq!(trapa.describe(), "TRAPA #0x28 @ 0x88000100");
     }
 
     #[test]

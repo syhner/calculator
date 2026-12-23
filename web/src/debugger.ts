@@ -58,6 +58,7 @@ interface CpuSnapshot {
   mmucr: number;
   last_illegal: string | null;
   stop_reason: string;
+  syscall_name?: string | null;
   r: number[];
   r_bank: number[];
   dsp: {
@@ -111,6 +112,7 @@ interface TraceRow {
   r0: number;
   kind: string;
   code: number;
+  syscall_name?: string | null;
   text: string;
 }
 
@@ -1148,7 +1150,7 @@ export class DebuggerPanel {
       this.statusPill.textContent = paused ? "PAUSED · SLEEP" : "SLEEP";
       this.statusPill.className = "dbg-pill warn";
     } else if (paused) {
-      this.statusPill.textContent = "PAUSED";
+      this.statusPill.textContent = cpu.syscall_name ? `PAUSED · ${cpu.syscall_name}` : "PAUSED";
       this.statusPill.className = "dbg-pill paused";
     } else {
       this.statusPill.textContent = "RUNNING";
@@ -1490,6 +1492,8 @@ export class DebuggerPanel {
           if (t.kind === "call" && t.code) {
             const targetSym = !this.symbols.isEmpty ? this.symbols.formatAddr(t.code) : null;
             badgeDetail = targetSym ? ` ${escapeHtml(targetSym)}` : ` 0x${hex(t.code)}`;
+          } else if (t.kind === "syscall" && t.syscall_name) {
+            badgeDetail = ` 0x${hex(t.code, 4)} ${escapeHtml(t.syscall_name)}`;
           } else if (t.code) {
             badgeDetail = ` 0x${hex(t.code, t.kind === "syscall" ? 4 : 3)}`;
           }
