@@ -82,6 +82,10 @@ pub trait CacheMem {
 #[derive(Clone)]
 pub struct Cache {
     pub(crate) sets: Vec<CacheSet>,
+    /// Cumulative cache hits (not serialized in savestates).
+    pub hits: u64,
+    /// Cumulative cache misses (not serialized in savestates).
+    pub misses: u64,
 }
 
 impl Default for Cache {
@@ -94,7 +98,15 @@ impl Cache {
     pub fn new() -> Self {
         Self {
             sets: vec![CacheSet::default(); CACHE_SETS],
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.invalidate_all();
+        self.hits = 0;
+        self.misses = 0;
     }
 
     pub fn invalidate_all(&mut self) {
@@ -140,8 +152,10 @@ impl Cache {
     pub fn read_bytes<M: CacheMem>(&mut self, paddr: u32, out: &mut [u8], mem: &mut M) {
         let (set, tag, off) = Self::split(paddr);
         let way = if let Some(w) = self.find_way(set, tag) {
+            self.hits += 1;
             w
         } else {
+            self.misses += 1;
             let w = self.pick_victim(set);
             let old = self.sets[set].meta[w];
             if (old & (BIT_VALID | BIT_DIRTY)) == (BIT_VALID | BIT_DIRTY) {
@@ -162,8 +176,10 @@ impl Cache {
     pub fn write_copyback<M: CacheMem>(&mut self, paddr: u32, bytes: &[u8], mem: &mut M) {
         let (set, tag, off) = Self::split(paddr);
         let way = if let Some(w) = self.find_way(set, tag) {
+            self.hits += 1;
             w
         } else {
+            self.misses += 1;
             let w = self.pick_victim(set);
             let old = self.sets[set].meta[w];
             if (old & (BIT_VALID | BIT_DIRTY)) == (BIT_VALID | BIT_DIRTY) {
@@ -184,7 +200,18 @@ impl Cache {
     pub fn write_through_update(&mut self, paddr: u32, bytes: &[u8]) {
         let (set, tag, off) = Self::split(paddr);
         if let Some(way) = self.find_way(set, tag) {
+            self.hits += 1;
             self.sets[set].touch_lru(way);
+            self.sets[set].data[way][off..off + bytes.len()].copy_from_slice(bytes);
+        } else {
+            self.misses += 1;
+        }
+    }
+
+    /// Non-profiling debugger write-through update (keeps cache coherent without perturbing hit/miss stats).
+    pub fn poke_update(&mut self, paddr: u32, bytes: &[u8]) {
+        let (set, tag, off) = Self::split(paddr);
+        if let Some(way) = self.find_way(set, tag) {
             self.sets[set].data[way][off..off + bytes.len()].copy_from_slice(bytes);
         }
     }
@@ -514,7 +541,11 @@ mod kani_proofs {
             }
         }
 
-        let mut cache = Cache { sets: vec![set0] };
+        let mut cache = Cache {
+            sets: vec![set0],
+            hits: 0,
+            misses: 0,
+        };
         check_set_invariants(&cache.sets[0]);
 
         let line_idx: usize = kani::any();

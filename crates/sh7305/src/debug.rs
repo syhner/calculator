@@ -1,6 +1,6 @@
 //! Interactive debugger state, breakpoints, watchpoints, trace buffer, and stepping helpers.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::Machine;
 use crate::bus::{WatchHit, Watchpoint};
@@ -8,6 +8,9 @@ use crate::disasm::{self, DisasmLine};
 
 /// Maximum number of recent execution entries retained in the trace ring buffer.
 pub const TRACE_CAPACITY: usize = 128;
+
+/// Maximum unique PCs tracked in the cycle profiler to bound memory usage.
+pub const PROFILER_MAX_PCS: usize = 65_536;
 
 /// Kind of event recorded in the execution trace ring buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +135,94 @@ pub fn expevt_name(expevt: u32) -> &'static str {
     }
 }
 
+/// Ephemeral cycle and cache profiler state (default disabled, not persisted in savestates).
+#[derive(Clone, Default)]
+pub struct ProfilerState {
+    pub enabled: bool,
+    pub total_instructions: u64,
+    pub total_cycles: u64,
+    pub sleep_cycles: u64,
+    /// Per-PC `(hits, cycles)` counters, capped at [`PROFILER_MAX_PCS`] unique PCs.
+    pub pc_samples: HashMap<u32, (u64, u64)>,
+    // Baseline cache counters at the start of the active profiling window.
+    base_icache_hits: u64,
+    base_icache_misses: u64,
+    base_ocache_hits: u64,
+    base_ocache_misses: u64,
+    // Accumulated cache counts from completed profiling windows (across stop/start).
+    acc_icache_hits: u64,
+    acc_icache_misses: u64,
+    acc_ocache_hits: u64,
+    acc_ocache_misses: u64,
+}
+
+impl ProfilerState {
+    #[inline]
+    pub fn record_sample(&mut self, pc: u32, cycles: u32) {
+        let c = cycles as u64;
+        self.total_instructions += 1;
+        self.total_cycles += c;
+        if let Some(entry) = self.pc_samples.get_mut(&pc) {
+            entry.0 += 1;
+            entry.1 += c;
+        } else if self.pc_samples.len() < PROFILER_MAX_PCS {
+            self.pc_samples.insert(pc, (1, c));
+        }
+    }
+
+    #[inline]
+    pub fn record_sleep(&mut self, cycles: u32) {
+        let c = cycles as u64;
+        self.sleep_cycles += c;
+        self.total_cycles += c;
+    }
+
+    pub(crate) fn clear_with_baseline(
+        &mut self,
+        icache_hits: u64,
+        icache_misses: u64,
+        ocache_hits: u64,
+        ocache_misses: u64,
+    ) {
+        self.total_instructions = 0;
+        self.total_cycles = 0;
+        self.sleep_cycles = 0;
+        self.pc_samples.clear();
+        self.base_icache_hits = icache_hits;
+        self.base_icache_misses = icache_misses;
+        self.base_ocache_hits = ocache_hits;
+        self.base_ocache_misses = ocache_misses;
+        self.acc_icache_hits = 0;
+        self.acc_icache_misses = 0;
+        self.acc_ocache_hits = 0;
+        self.acc_ocache_misses = 0;
+    }
+
+    fn cache_totals(
+        &self,
+        cur_ih: u64,
+        cur_im: u64,
+        cur_oh: u64,
+        cur_om: u64,
+    ) -> (u64, u64, u64, u64) {
+        if self.enabled {
+            (
+                self.acc_icache_hits + cur_ih.saturating_sub(self.base_icache_hits),
+                self.acc_icache_misses + cur_im.saturating_sub(self.base_icache_misses),
+                self.acc_ocache_hits + cur_oh.saturating_sub(self.base_ocache_hits),
+                self.acc_ocache_misses + cur_om.saturating_sub(self.base_ocache_misses),
+            )
+        } else {
+            (
+                self.acc_icache_hits,
+                self.acc_icache_misses,
+                self.acc_ocache_hits,
+                self.acc_ocache_misses,
+            )
+        }
+    }
+}
+
 /// Ephemeral debugger configuration and trace state (not persisted in savestates).
 #[derive(Clone, Default)]
 pub struct DebugState {
@@ -144,6 +235,7 @@ pub struct DebugState {
     pub trace_enabled: bool,
     pub trace: VecDeque<TraceEntry>,
     pub last_stop: StopReason,
+    pub profiler: ProfilerState,
 }
 
 impl DebugState {
@@ -157,6 +249,7 @@ impl DebugState {
             || self.break_on_interrupt
             || self.break_on_syscall
             || self.trace_enabled
+            || self.profiler.enabled
     }
 
     pub fn push_trace(&mut self, entry: TraceEntry) {
@@ -261,6 +354,9 @@ impl Machine {
                 let skip = (budget - done).min(SLEEP_CHUNK);
                 self.cpu.cycles += skip as u64;
                 self.tick_peripherals(skip);
+                if self.debug.profiler.enabled {
+                    self.debug.profiler.record_sleep(skip);
+                }
                 done += skip;
 
                 if self.cpu.interrupt_count != prev_irq {
@@ -310,14 +406,28 @@ impl Machine {
     /// Executes a single instruction with full debugger hook checks and trace recording.
     pub fn step_instruction_debug(&mut self) -> (u32, StopReason) {
         self.bus.watch_hit = None;
+        let was_halted = self.cpu.halted;
+        let was_sleeping = self.cpu.sleeping;
         let pre_pc = self.cpu.pc;
-        let pre_op = self.bus.peek16(pre_pc);
+        let pre_op = if self.debug.trace_enabled || self.debug.break_on_syscall {
+            self.bus.peek16(pre_pc)
+        } else {
+            0
+        };
         let pre_r0 = self.cpu.r[0];
         let prev_exc = self.cpu.exception_count;
         let prev_irq = self.cpu.interrupt_count;
         let prev_ill = self.cpu.last_illegal;
 
         let c = self.step_instruction();
+
+        if self.debug.profiler.enabled && !was_halted {
+            if was_sleeping {
+                self.debug.profiler.record_sleep(c);
+            } else {
+                self.debug.profiler.record_sample(pre_pc, c);
+            }
+        }
 
         let exc_fired = self.cpu.exception_count != prev_exc;
         let irq_fired = self.cpu.interrupt_count != prev_irq;
@@ -369,7 +479,11 @@ impl Machine {
                 (pre_op & 0xFF) as u32
             };
             let reason = StopReason::Syscall {
-                pc: if is_casio_syscall { self.cpu.pc } else { pre_pc },
+                pc: if is_casio_syscall {
+                    self.cpu.pc
+                } else {
+                    pre_pc
+                },
                 number,
             };
             self.debug.last_stop = reason;
@@ -491,12 +605,7 @@ impl Machine {
 
     /// Disassembles `before` context instructions preceding `center` and `after` instructions
     /// starting cleanly at `center`.
-    pub fn disassemble_around(
-        &self,
-        center: u32,
-        before: usize,
-        after: usize,
-    ) -> Vec<DisasmLine> {
+    pub fn disassemble_around(&self, center: u32, before: usize, after: usize) -> Vec<DisasmLine> {
         let center = center & !1;
         let mut prefix = Vec::new();
         if before > 0 {
@@ -663,11 +772,7 @@ impl Machine {
                 s.push(',');
             }
             let is_bp = self.debug.breakpoints.contains(&line.addr);
-            let _ = write!(
-                s,
-                "{{\"addr\":{},\"op1\":{},\"op2\":",
-                line.addr, line.op1
-            );
+            let _ = write!(s, "{{\"addr\":{},\"op1\":{},\"op2\":", line.addr, line.op1);
             match line.op2 {
                 Some(w2) => {
                     let _ = write!(s, "{w2}");
@@ -945,6 +1050,83 @@ impl Machine {
         s
     }
 
+    /// Enables or disables the cycle & cache profiler.
+    /// Snapshots/folds cache hit/miss baselines cleanly so stats reflect only profiled windows.
+    pub fn set_profiler_enabled(&mut self, enabled: bool) {
+        let p = &mut self.debug.profiler;
+        if p.enabled == enabled {
+            return;
+        }
+        let ih = self.bus.icache.hits;
+        let im = self.bus.icache.misses;
+        let oh = self.bus.ocache.hits;
+        let om = self.bus.ocache.misses;
+        if enabled {
+            p.base_icache_hits = ih;
+            p.base_icache_misses = im;
+            p.base_ocache_hits = oh;
+            p.base_ocache_misses = om;
+            p.enabled = true;
+        } else {
+            p.acc_icache_hits += ih.saturating_sub(p.base_icache_hits);
+            p.acc_icache_misses += im.saturating_sub(p.base_icache_misses);
+            p.acc_ocache_hits += oh.saturating_sub(p.base_ocache_hits);
+            p.acc_ocache_misses += om.saturating_sub(p.base_ocache_misses);
+            p.enabled = false;
+        }
+    }
+
+    pub fn is_profiler_enabled(&self) -> bool {
+        self.debug.profiler.enabled
+    }
+
+    /// Clears all collected profiler counters and hotspots and resets cache counter baselines.
+    pub fn reset_profiler(&mut self) {
+        let ih = self.bus.icache.hits;
+        let im = self.bus.icache.misses;
+        let oh = self.bus.ocache.hits;
+        let om = self.bus.ocache.misses;
+        self.debug.profiler.clear_with_baseline(ih, im, oh, om);
+    }
+
+    /// Serializes profiler summary metrics and the top `top_n` PC hotspots (sorted by descending cycles) to JSON.
+    pub fn profiler_snapshot_json(&self, top_n: usize) -> String {
+        use std::fmt::Write;
+        let p = &self.debug.profiler;
+        let (ih, im, oh, om) = p.cache_totals(
+            self.bus.icache.hits,
+            self.bus.icache.misses,
+            self.bus.ocache.hits,
+            self.bus.ocache.misses,
+        );
+        let mut hotspots: Vec<(u32, u64, u64)> = p
+            .pc_samples
+            .iter()
+            .map(|(&pc, &(hits, cycles))| (pc, hits, cycles))
+            .collect();
+        hotspots.sort_unstable_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        hotspots.truncate(top_n);
+
+        let mut s = String::with_capacity(256 + hotspots.len() * 48);
+        let _ = write!(
+            s,
+            "{{\"enabled\":{},\"total_instructions\":{},\"total_cycles\":{},\"sleep_cycles\":{},\"icache_hits\":{},\"icache_misses\":{},\"ocache_hits\":{},\"ocache_misses\":{},\"hotspots\":[",
+            p.enabled, p.total_instructions, p.total_cycles, p.sleep_cycles, ih, im, oh, om,
+        );
+        for (i, &(pc, hits, cycles)) in hotspots.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{{\"pc\":{pc},\"hits\":{hits},\"cycles\":{cycles}}}");
+        }
+        s.push_str("]}");
+        s
+    }
+
     /// Serializes structured unhandled MMIO log entries to JSON.
     pub fn debug_mmio_json(&self) -> String {
         use std::fmt::Write;
@@ -1137,5 +1319,138 @@ mod tests {
         assert!(m.debug_breaks_json().starts_with('{'));
         assert!(m.debug_trace_json().starts_with('['));
         assert!(m.debug_mmio_json().starts_with('['));
+    }
+
+    #[test]
+    fn profiler_attributes_cycles_hits_sleep_and_resets_cleanly() {
+        let mut m = Machine::new();
+        // Loop in P1 RAM @ 0x8800_0000:
+        //   0x00: dt r0        (0x4010) - decrements r0, T=1 when 0
+        //   0x02: bf 0x88000000 (0x8BFD) - branch back while T==0
+        //   0x04: sleep        (0x001B)
+        //   0x06: nop          (0x0009)
+        let code: [u16; 4] = [0x4010, 0x8BFD, 0x001B, 0x0009];
+        for (i, &w) in code.iter().enumerate() {
+            m.bus.ram[i * 2] = (w >> 8) as u8;
+            m.bus.ram[i * 2 + 1] = w as u8;
+        }
+        m.cpu.pc = 0x8800_0000;
+        m.cpu.r[0] = 5;
+
+        // Disabled by default -> running cycles does not record samples.
+        assert!(!m.is_profiler_enabled());
+        m.run_cycles_debug(2);
+        assert_eq!(m.debug.profiler.total_instructions, 0);
+        assert!(m.debug.profiler.pc_samples.is_empty());
+
+        // Reset CPU state and enable profiler.
+        m.cpu.pc = 0x8800_0000;
+        m.cpu.r[0] = 5;
+        m.cpu.sleeping = false;
+        m.set_profiler_enabled(true);
+        assert!(m.is_profiler_enabled());
+
+        let (_, reason) = m.run_cycles_debug(200);
+        assert_eq!(reason, StopReason::None);
+
+        // 5 iterations of (dt + bf) + 1 sleep = 11 executed instructions, then remaining cycles are sleep.
+        let p = &m.debug.profiler;
+        assert_eq!(p.total_instructions, 11);
+        assert_eq!(p.pc_samples.get(&0x8800_0000).map(|x| x.0), Some(5));
+        assert_eq!(p.pc_samples.get(&0x8800_0002).map(|x| x.0), Some(5));
+        assert_eq!(p.pc_samples.get(&0x8800_0004).map(|x| x.0), Some(1));
+        assert!(p.sleep_cycles > 100);
+        assert!(p.total_cycles >= p.sleep_cycles + 11);
+
+        // Branch instruction (bf taken 4x -> 2 cycles each, 1x not taken -> 1 cycle = 9 cycles)
+        // should rank above dt (5 cycles) and sleep (1 cycle) in hotspots.
+        let json = m.profiler_snapshot_json(2);
+        assert!(json.contains("\"enabled\":true"));
+        assert!(json.contains("\"total_instructions\":11"));
+        let bf_pos = json.find(&format!("\"pc\":{}", 0x8800_0002u32)).unwrap();
+        let dt_pos = json.find(&format!("\"pc\":{}", 0x8800_0000u32)).unwrap();
+        assert!(
+            bf_pos < dt_pos,
+            "hotspots must be sorted by descending cycles: {json}"
+        );
+        assert!(
+            !json.contains(&format!("\"pc\":{}", 0x8800_0004u32)),
+            "top_n=2 must truncate third hotspot: {json}"
+        );
+
+        // Reset clears counters & samples while keeping profiler enabled state intact.
+        m.reset_profiler();
+        assert!(m.is_profiler_enabled());
+        assert_eq!(m.debug.profiler.total_instructions, 0);
+        assert_eq!(m.debug.profiler.total_cycles, 0);
+        assert_eq!(m.debug.profiler.sleep_cycles, 0);
+        assert!(m.debug.profiler.pc_samples.is_empty());
+    }
+
+    #[test]
+    fn profiler_tracks_icache_and_ocache_hits_and_misses_window() {
+        let mut m = Machine::new();
+        // Enable both I-Cache (CCR.ICE = bit 8) and O-Cache (CCR.OCE = bit 0, copy-back P0).
+        m.bus.ccr = (1 << 8) | 1;
+
+        // Program in P1 RAM @ 0x8800_0000 (cacheable via P1):
+        //   0x00: mov.l @r2, r1   (0x6122)
+        //   0x02: dt r0           (0x4010)
+        //   0x04: bf 0x88000000   (0x8BFC)
+        //   0x06: nop             (0x0009)
+        let code: [u16; 4] = [0x6122, 0x4010, 0x8BFC, 0x0009];
+        for (i, &w) in code.iter().enumerate() {
+            m.bus.ram[i * 2] = (w >> 8) as u8;
+            m.bus.ram[i * 2 + 1] = w as u8;
+        }
+
+        // Pre-profiler activity: warm a different data line to verify baseline subtraction.
+        let _ = m.bus.read32(0x8800_0400).unwrap();
+        assert_eq!(m.bus.ocache.misses, 1);
+        assert_eq!(m.bus.ocache.hits, 0);
+
+        m.cpu.pc = 0x8800_0000;
+        m.cpu.r[0] = 4;
+        m.cpu.r[2] = 0x8800_0100; // distinct cold cache line
+
+        m.set_profiler_enabled(true);
+        // Run 4 iterations of the 3-instruction loop (12 instructions).
+        for _ in 0..12 {
+            let _ = m.step_instruction_debug();
+        }
+        m.set_profiler_enabled(false);
+
+        // I-Cache: 12 fetches on one 32-byte line -> 1 miss, 11 hits.
+        // O-Cache: 4 reads at 0x8800_0100 -> 1 miss, 3 hits (pre-profiler miss excluded!).
+        let snap_after_stop = m.profiler_snapshot_json(10);
+        assert!(
+            snap_after_stop.contains("\"icache_hits\":11"),
+            "{snap_after_stop}"
+        );
+        assert!(
+            snap_after_stop.contains("\"icache_misses\":1"),
+            "{snap_after_stop}"
+        );
+        assert!(
+            snap_after_stop.contains("\"ocache_hits\":3"),
+            "{snap_after_stop}"
+        );
+        assert!(
+            snap_after_stop.contains("\"ocache_misses\":1"),
+            "{snap_after_stop}"
+        );
+
+        // Additional unprofiled cache accesses while stopped must NOT change frozen snapshot.
+        let _ = m.bus.read32(0x8800_0100).unwrap();
+        let _ = m.bus.read32(0x8800_0800).unwrap();
+        let snap_still_frozen = m.profiler_snapshot_json(10);
+        assert_eq!(snap_after_stop, snap_still_frozen);
+
+        // Machine reset clears hardware cache hit/miss counters.
+        m.reset();
+        assert_eq!(m.bus.icache.hits, 0);
+        assert_eq!(m.bus.icache.misses, 0);
+        assert_eq!(m.bus.ocache.hits, 0);
+        assert_eq!(m.bus.ocache.misses, 0);
     }
 }

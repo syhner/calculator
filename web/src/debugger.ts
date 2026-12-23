@@ -1,6 +1,33 @@
 import type { Emulator } from "./wasm/calculator_wasm";
+import { SymbolTable, parseSymbols } from "./symbols";
+import "./debugger-ext.css";
 
-type DbgTab = "cpu" | "mem" | "breaks" | "hw" | "mmio";
+type DbgTab = "cpu" | "mem" | "breaks" | "prof" | "hw" | "mmio";
+
+type ProfilerEmu = Emulator & {
+  set_profiler_enabled?: (enabled: boolean) => void;
+  is_profiler_enabled?: () => boolean;
+  reset_profiler?: () => void;
+  profiler_snapshot_json?: (top_n: number) => string;
+};
+
+interface ProfilerHotspot {
+  pc: number;
+  hits: number;
+  cycles: number;
+}
+
+interface ProfilerSnapshot {
+  enabled: boolean;
+  total_instructions: number;
+  total_cycles: number;
+  sleep_cycles: number;
+  icache_hits: number;
+  icache_misses: number;
+  ocache_hits: number;
+  ocache_misses: number;
+  hotspots: ProfilerHotspot[];
+}
 
 interface CpuSnapshot {
   pc: number;
@@ -195,15 +222,27 @@ function escapeHtml(s: string): string {
     .replaceAll('"', "&quot;");
 }
 
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}G`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  return Math.floor(n).toLocaleString();
+}
+
 const STEP_MAX_CYCLES = 2_000_000;
 
 export class DebuggerPanel {
-  private readonly emu: Emulator;
+  private readonly emu: ProfilerEmu;
   private readonly root: HTMLElement;
   private readonly hooks: DebuggerHooks;
   private visible = false;
   private activeTab: DbgTab = "cpu";
   private stopBanner = "";
+
+  // Loaded ELF / .map symbol table
+  private symbols = new SymbolTable();
+  private symFileName = "";
+  private symError = "";
 
   // CPU & Disassembly view state
   private prevCpu: CpuSnapshot | null = null;
@@ -224,13 +263,19 @@ export class DebuggerPanel {
   private statusMeta!: HTMLElement;
   private stopBannerEl!: HTMLElement;
   private stopBannerText!: HTMLElement;
+  private symFileInput!: HTMLInputElement;
+  private symClearBtn!: HTMLButtonElement;
+  private symStatusEl!: HTMLElement;
+  private symDatalistEl!: HTMLDataListElement;
   private tabButtons = new Map<DbgTab, HTMLButtonElement>();
   private tabPanes = new Map<DbgTab, HTMLElement>();
   private badgeBreaks!: HTMLElement;
+  private badgeProf!: HTMLElement;
   private badgeMmio!: HTMLElement;
 
   // CPU tab elements
   private srFlagsEl!: HTMLElement;
+  private btBarEl!: HTMLElement;
   private coreRegsEl!: HTMLElement;
   private gprRegsEl!: HTMLElement;
   private ctrlRegsEl!: HTMLElement;
@@ -262,13 +307,20 @@ export class DebuggerPanel {
   private chkTraceEnabled!: HTMLInputElement;
   private traceBodyEl!: HTMLElement;
 
+  // Profiler tab elements
+  private profToggleBtn!: HTMLButtonElement;
+  private profResetBtn!: HTMLButtonElement;
+  private profStatusPill!: HTMLElement;
+  private profMetricsEl!: HTMLElement;
+  private profHotspotsEl!: HTMLElement;
+
   // Hardware & MMIO elements
   private hwBodyEl!: HTMLElement;
   private mmioBodyEl!: HTMLElement;
 
   constructor(root: HTMLElement, emu: Emulator, hooks: DebuggerHooks, signal: AbortSignal) {
     this.root = root;
-    this.emu = emu;
+    this.emu = emu as ProfilerEmu;
     this.hooks = hooks;
     this.buildDom();
     this.bindEvents(signal);
@@ -320,6 +372,15 @@ export class DebuggerPanel {
           <span id="dbg-status-pill" class="dbg-pill running">RUNNING</span>
           <span id="dbg-status-meta" class="dbg-meta mono-inline"></span>
         </div>
+        <div class="dbg-sym-bar">
+          <div class="dbg-sym-controls">
+            <button id="dbg-sym-load" class="btn sm" type="button" title="Load symbols from 32-bit SH ELF or GNU .map / nm file">Symbols (.elf/.map)</button>
+            <input id="dbg-sym-input" type="file" accept=".elf,.map,.sym,.nm,.txt" class="hidden" />
+            <button id="dbg-sym-clear" class="btn sm hidden" type="button" title="Clear loaded symbols">Clear</button>
+          </div>
+          <span id="dbg-sym-status" class="dbg-sym-status">No symbols</span>
+          <datalist id="dbg-sym-datalist"></datalist>
+        </div>
         <div id="dbg-stop-banner" class="dbg-stop-banner hidden">
           <span id="dbg-stop-text"></span>
           <button id="dbg-stop-dismiss" class="icon-btn" type="button" aria-label="Dismiss">×</button>
@@ -332,6 +393,9 @@ export class DebuggerPanel {
         <button class="dbg-tab" data-tab="breaks" role="tab" aria-selected="false" type="button">
           Breaks <span id="dbg-badge-breaks" class="dbg-tab-badge hidden">0</span>
         </button>
+        <button class="dbg-tab" data-tab="prof" role="tab" aria-selected="false" type="button">
+          Profiler <span id="dbg-badge-prof" class="dbg-tab-badge live hidden">ON</span>
+        </button>
         <button class="dbg-tab" data-tab="hw" role="tab" aria-selected="false" type="button">Hardware</button>
         <button class="dbg-tab" data-tab="mmio" role="tab" aria-selected="false" type="button">
           MMIO <span id="dbg-badge-mmio" class="dbg-tab-badge hidden">0</span>
@@ -343,6 +407,7 @@ export class DebuggerPanel {
         <div class="dbg-pane" data-pane="cpu">
           <div id="dbg-illegal-banner" class="dbg-warn-banner hidden"></div>
           <div id="dbg-sr-flags" class="dbg-flags"></div>
+          <div id="dbg-bt-bar" class="dbg-bt-bar mono-inline hidden"></div>
 
           <div class="dbg-section">
             <div class="dbg-row">
@@ -373,7 +438,7 @@ export class DebuggerPanel {
               <h3>Disassembly</h3>
               <div class="dbg-inline-controls">
                 <label class="dbg-chk"><input id="dbg-disasm-follow" type="checkbox" checked /> Follow PC</label>
-                <input id="dbg-disasm-addr" class="dbg-input hex" type="text" placeholder="PC hex" spellcheck="false" />
+                <input id="dbg-disasm-addr" class="dbg-input addr-sym" type="text" placeholder="Hex or symbol" list="dbg-sym-datalist" spellcheck="false" />
               </div>
             </div>
             <div id="dbg-disasm-body" class="dbg-disasm"></div>
@@ -385,7 +450,7 @@ export class DebuggerPanel {
           <div class="dbg-section">
             <div class="dbg-row wrap">
               <div class="dbg-inline-controls">
-                <input id="dbg-mem-addr" class="dbg-input hex" type="text" value="88000000" spellcheck="false" />
+                <input id="dbg-mem-addr" class="dbg-input addr-sym" type="text" value="88000000" list="dbg-sym-datalist" spellcheck="false" />
                 <select id="dbg-mem-len" class="dbg-select">
                   <option value="64">64 B</option>
                   <option value="128" selected>128 B</option>
@@ -433,7 +498,7 @@ export class DebuggerPanel {
               <button id="dbg-bp-clear" class="btn sm" type="button">Clear</button>
             </div>
             <form id="dbg-bp-form" class="dbg-inline-form">
-              <input id="dbg-bp-addr" class="dbg-input hex" type="text" placeholder="80000000" spellcheck="false" />
+              <input id="dbg-bp-addr" class="dbg-input addr-sym" type="text" placeholder="Hex or symbol" list="dbg-sym-datalist" spellcheck="false" />
               <button class="btn sm primary" type="submit">Add BP</button>
             </form>
             <div id="dbg-bp-list" class="dbg-list"></div>
@@ -445,7 +510,7 @@ export class DebuggerPanel {
               <button id="dbg-wp-clear" class="btn sm" type="button">Clear</button>
             </div>
             <form id="dbg-wp-form" class="dbg-inline-form">
-              <input id="dbg-wp-addr" class="dbg-input hex" type="text" placeholder="88000000" spellcheck="false" />
+              <input id="dbg-wp-addr" class="dbg-input addr-sym" type="text" placeholder="Hex or symbol" list="dbg-sym-datalist" spellcheck="false" />
               <select id="dbg-wp-len" class="dbg-select">
                 <option value="1">1B</option>
                 <option value="2">2B</option>
@@ -467,6 +532,25 @@ export class DebuggerPanel {
               </div>
             </div>
             <div id="dbg-trace-body" class="dbg-trace"></div>
+          </div>
+        </div>
+
+        <!-- Cycle & Cache Profiler -->
+        <div class="dbg-pane hidden" data-pane="prof">
+          <div class="dbg-prof-toolbar">
+            <div class="dbg-inline-controls">
+              <button id="dbg-prof-toggle" class="btn sm primary" type="button">Start</button>
+              <button id="dbg-prof-reset" class="btn sm" type="button">Reset</button>
+            </div>
+            <span id="dbg-prof-status" class="dbg-pill paused">IDLE</span>
+          </div>
+          <div id="dbg-prof-metrics" class="dbg-prof-metrics"></div>
+          <div class="dbg-section">
+            <div class="dbg-row">
+              <h3>Top Hotspots (by cycles)</h3>
+              <span class="dbg-hint">click row → jump disasm</span>
+            </div>
+            <div id="dbg-prof-hotspots" class="dbg-prof-table"></div>
           </div>
         </div>
 
@@ -496,15 +580,21 @@ export class DebuggerPanel {
     this.statusMeta = q("#dbg-status-meta");
     this.stopBannerEl = q("#dbg-stop-banner");
     this.stopBannerText = q("#dbg-stop-text");
+    this.symFileInput = q("#dbg-sym-input");
+    this.symClearBtn = q("#dbg-sym-clear");
+    this.symStatusEl = q("#dbg-sym-status");
+    this.symDatalistEl = q("#dbg-sym-datalist");
     this.badgeBreaks = q("#dbg-badge-breaks");
+    this.badgeProf = q("#dbg-badge-prof");
     this.badgeMmio = q("#dbg-badge-mmio");
 
-    for (const tab of ["cpu", "mem", "breaks", "hw", "mmio"] as const) {
+    for (const tab of ["cpu", "mem", "breaks", "prof", "hw", "mmio"] as const) {
       this.tabButtons.set(tab, q(`[data-tab="${tab}"]`));
       this.tabPanes.set(tab, q(`[data-pane="${tab}"]`));
     }
 
     this.srFlagsEl = q("#dbg-sr-flags");
+    this.btBarEl = q("#dbg-bt-bar");
     this.coreRegsEl = q("#dbg-core-regs");
     this.gprRegsEl = q("#dbg-gpr-regs");
     this.ctrlRegsEl = q("#dbg-ctrl-regs");
@@ -534,6 +624,12 @@ export class DebuggerPanel {
     this.chkTraceEnabled = q("#dbg-trace-on");
     this.traceBodyEl = q("#dbg-trace-body");
 
+    this.profToggleBtn = q("#dbg-prof-toggle");
+    this.profResetBtn = q("#dbg-prof-reset");
+    this.profStatusPill = q("#dbg-prof-status");
+    this.profMetricsEl = q("#dbg-prof-metrics");
+    this.profHotspotsEl = q("#dbg-prof-hotspots");
+
     this.hwBodyEl = q("#dbg-hw-body");
     this.mmioBodyEl = q("#dbg-mmio-body");
   }
@@ -560,6 +656,44 @@ export class DebuggerPanel {
     on(this.root.querySelector("#dbg-stop-dismiss")!, "click", () => {
       this.stopBanner = "";
       this.stopBannerEl.classList.add("hidden");
+    });
+
+    // Symbols toolbar
+    on(this.root.querySelector("#dbg-sym-load")!, "click", () => {
+      this.symFileInput.click();
+    });
+    on(this.symFileInput, "change", () => {
+      const file = this.symFileInput.files?.[0];
+      this.symFileInput.value = "";
+      if (file) void this.loadSymbolsFile(file);
+    });
+    on(this.symClearBtn, "click", () => {
+      this.symbols = new SymbolTable();
+      this.symFileName = "";
+      this.symError = "";
+      this.updateSymbolStatus();
+      this.updateSymbolDatalist("");
+      this.refresh(false);
+    });
+
+    // Symbol autocomplete on address inputs
+    for (const inputEl of [
+      this.disasmAddrInput,
+      this.memAddrInput,
+      this.bpAddrInput,
+      this.wpAddrInput,
+    ]) {
+      on(inputEl, "input", () => {
+        if (!this.symbols.isEmpty) {
+          this.updateSymbolDatalist(inputEl.value);
+        }
+      });
+    }
+
+    // Backtrace / PC+PR quick jump bar
+    on(this.btBarEl, "click", (e) => {
+      const jump = (e.target as HTMLElement).closest<HTMLElement>("[data-disasm-jump]");
+      if (jump) this.jumpToDisasm(Number(jump.dataset.disasmJump) >>> 0);
     });
 
     // Keyboard shortcuts when debugger is visible (and no input focused)
@@ -620,9 +754,10 @@ export class DebuggerPanel {
       this.refresh(false);
     });
     on(this.disasmAddrInput, "change", () => {
-      const parsed = parseHexAddr(this.disasmAddrInput.value);
+      const parsed = this.resolveAddrInput(this.disasmAddrInput.value);
       if (parsed === null) return;
       this.disasmAddr = parsed & ~1;
+      this.disasmAddrInput.value = hex(this.disasmAddr);
       this.disasmFollowPc = false;
       this.disasmFollowEl.checked = false;
       this.refresh(false);
@@ -645,7 +780,7 @@ export class DebuggerPanel {
 
     // Memory controls
     on(this.memAddrInput, "change", () => {
-      const parsed = parseHexAddr(this.memAddrInput.value);
+      const parsed = this.resolveAddrInput(this.memAddrInput.value);
       if (parsed !== null) {
         this.memAddr = parsed;
         this.memAddrInput.value = hex(this.memAddr);
@@ -714,7 +849,7 @@ export class DebuggerPanel {
     // Breakpoint add/clear/list
     on(this.root.querySelector("#dbg-bp-form")!, "submit", (e) => {
       e.preventDefault();
-      const addr = parseHexAddr(this.bpAddrInput.value);
+      const addr = this.resolveAddrInput(this.bpAddrInput.value);
       if (addr === null) return;
       this.emu.add_breakpoint(addr);
       this.bpAddrInput.value = "";
@@ -741,7 +876,7 @@ export class DebuggerPanel {
     // Watchpoint add/clear/list
     on(this.root.querySelector("#dbg-wp-form")!, "submit", (e) => {
       e.preventDefault();
-      const addr = parseHexAddr(this.wpAddrInput.value);
+      const addr = this.resolveAddrInput(this.wpAddrInput.value);
       if (addr === null) return;
       const len = Number.parseInt(this.wpLenSelect.value, 10) || 4;
       this.emu.add_watchpoint(addr, len, this.wpReadChk.checked, this.wpWriteChk.checked);
@@ -780,6 +915,23 @@ export class DebuggerPanel {
       if (jump) this.jumpToDisasm(Number(jump.dataset.disasmJump) >>> 0);
     });
 
+    // Profiler controls
+    on(this.profToggleBtn, "click", () => {
+      if (!this.emu.set_profiler_enabled || !this.emu.is_profiler_enabled) return;
+      const next = !this.emu.is_profiler_enabled();
+      this.emu.set_profiler_enabled(next);
+      this.refresh(false);
+    });
+    on(this.profResetBtn, "click", () => {
+      if (!this.emu.reset_profiler) return;
+      this.emu.reset_profiler();
+      this.refresh(false);
+    });
+    on(this.profHotspotsEl, "click", (e) => {
+      const row = (e.target as HTMLElement).closest<HTMLElement>("[data-disasm-jump]");
+      if (row) this.jumpToDisasm(Number(row.dataset.disasmJump) >>> 0);
+    });
+
     // MMIO filter & clear
     on(this.root.querySelector("#dbg-mmio-filters")!, "click", (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-mmio-filter]");
@@ -798,6 +950,93 @@ export class DebuggerPanel {
       const jump = (e.target as HTMLElement).closest<HTMLElement>("[data-disasm-jump]");
       if (jump) this.jumpToDisasm(Number(jump.dataset.disasmJump) >>> 0);
     });
+  }
+
+  private async loadSymbolsFile(file: File) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const { table } = parseSymbols(bytes);
+      this.symbols = table;
+      this.symFileName = file.name;
+      this.symError = table.isEmpty ? "No symbols found" : "";
+    } catch (err) {
+      this.symbols = new SymbolTable();
+      this.symFileName = "";
+      this.symError = err instanceof Error ? err.message : String(err);
+    }
+    this.updateSymbolStatus();
+    this.updateSymbolDatalist("");
+    this.refresh(false);
+  }
+
+  private updateSymbolStatus() {
+    if (this.symError) {
+      this.symStatusEl.textContent = this.symError;
+      this.symStatusEl.className = "dbg-sym-status error";
+      this.symClearBtn.classList.add("hidden");
+    } else if (!this.symbols.isEmpty) {
+      this.symStatusEl.textContent = `${this.symbols.size.toLocaleString()} syms · ${this.symFileName}`;
+      this.symStatusEl.className = "dbg-sym-status loaded";
+      this.symClearBtn.classList.remove("hidden");
+    } else {
+      this.symStatusEl.textContent = "No symbols";
+      this.symStatusEl.className = "dbg-sym-status";
+      this.symClearBtn.classList.add("hidden");
+    }
+  }
+
+  private updateSymbolDatalist(query: string) {
+    if (this.symbols.isEmpty) {
+      this.symDatalistEl.innerHTML = "";
+      return;
+    }
+    const matches = this.symbols.search(query, 25);
+    this.symDatalistEl.innerHTML = matches
+      .map((s) => `<option value="${escapeHtml(s.name)}">0x${hex(s.addr)}</option>`)
+      .join("");
+  }
+
+  private resolveAddrInput(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const plusIdx = trimmed.indexOf("+");
+    if (plusIdx > 0) {
+      const base = this.resolveAddrInput(trimmed.slice(0, plusIdx));
+      if (base === null) return null;
+      const offStr = trimmed.slice(plusIdx + 1).trim();
+      const off = /^0x/i.test(offStr)
+        ? parseHexAddr(offStr)
+        : /^\d+$/.test(offStr)
+          ? Number.parseInt(offStr, 10) >>> 0
+          : parseHexAddr(offStr);
+      if (off === null) return null;
+      return (base + off) >>> 0;
+    }
+    if (/^0x/i.test(trimmed)) {
+      return parseHexAddr(trimmed);
+    }
+    if (!this.symbols.isEmpty) {
+      const symAddr = this.symbols.lookupByName(trimmed);
+      if (symAddr !== null) return symAddr;
+    }
+    return parseHexAddr(trimmed);
+  }
+
+  private resolveTargetSymbol(text: string, comment: string): string | null {
+    if (this.symbols.isEmpty) return null;
+    const branchMatch = /^(?:bra|bsr|bt|bf|bt\/s|bf\/s|ldrs|ldre)\s+0x([0-9a-fA-F]{8})$/.exec(
+      text.trim(),
+    );
+    if (branchMatch) {
+      const target = Number.parseInt(branchMatch[1], 16) >>> 0;
+      return this.symbols.formatAddr(target);
+    }
+    const litMatch = /^(?:=|-> )0x([0-9a-fA-F]{8})/.exec(comment.trim());
+    if (litMatch) {
+      const target = Number.parseInt(litMatch[1], 16) >>> 0;
+      return this.symbols.formatAddr(target);
+    }
+    return null;
   }
 
   private selectTab(tab: DbgTab) {
@@ -884,6 +1123,9 @@ export class DebuggerPanel {
     const mmio = JSON.parse(this.emu.debug_mmio_json()) as MmioRow[];
     this.badgeMmio.textContent = String(mmio.length);
     this.badgeMmio.classList.toggle("hidden", mmio.length === 0);
+
+    const profOn = Boolean(this.emu.is_profiler_enabled?.());
+    this.badgeProf.classList.toggle("hidden", !profOn);
   }
 
   public refresh(trackDiff = false) {
@@ -962,6 +1204,9 @@ export class DebuggerPanel {
       case "breaks":
         this.renderBreaksTab();
         break;
+      case "prof":
+        this.renderProfilerTab();
+        break;
       case "hw":
         this.renderHardwareTab();
         break;
@@ -1010,6 +1255,26 @@ export class DebuggerPanel {
         .join("") +
       `<span class="dbg-flag info">IMASK=${imask.toString(16).toUpperCase()}</span>` +
       (rc > 0 ? `<span class="dbg-flag on">RC=${rc}</span>` : "");
+
+    // Backtrace / current location bar when symbols are loaded
+    if (!this.symbols.isEmpty) {
+      const pcSym = this.symbols.formatAddr(cpu.pc);
+      const prSym = this.symbols.formatAddr(cpu.pr);
+      const spcSym = cpu.spc ? this.symbols.formatAddr(cpu.spc) : null;
+      const parts: string[] = [
+        `<span>PC <button class="dbg-link-addr" data-disasm-jump="${cpu.pc >>> 0}" type="button">${escapeHtml(pcSym ?? `0x${hex(cpu.pc)}`)}</button></span>`,
+        `<span>PR <button class="dbg-link-addr" data-disasm-jump="${cpu.pr >>> 0}" type="button">${escapeHtml(prSym ?? `0x${hex(cpu.pr)}`)}</button></span>`,
+      ];
+      if (spcSym) {
+        parts.push(
+          `<span>SPC <button class="dbg-link-addr" data-disasm-jump="${cpu.spc >>> 0}" type="button">${escapeHtml(spcSym)}</button></span>`,
+        );
+      }
+      this.btBarEl.innerHTML = parts.join("");
+      this.btBarEl.classList.remove("hidden");
+    } else {
+      this.btBarEl.classList.add("hidden");
+    }
 
     // Core registers
     this.coreRegsEl.innerHTML = [
@@ -1085,7 +1350,7 @@ export class DebuggerPanel {
 
     let prevHadDelaySlot = false;
     this.disasmBodyEl.innerHTML = lines
-      .map((line) => {
+      .map((line, idx) => {
         const isPc = line.addr === cpu.pc >>> 0;
         const isDelaySlot = prevHadDelaySlot || (isPc && cpu.in_delay_slot);
         prevHadDelaySlot = line.has_delay_slot;
@@ -1103,12 +1368,30 @@ export class DebuggerPanel {
         const commentHtml = line.comment
           ? `<span class="dbg-dcomment">; ${escapeHtml(line.comment)}</span>`
           : "";
-        return `
+        const targetSym = this.resolveTargetSymbol(line.text, line.comment);
+        const targetSymHtml = targetSym
+          ? `<span class="dbg-sym-target">&lt;${escapeHtml(targetSym)}&gt;</span>`
+          : "";
+
+        let labelHtml = "";
+        if (!this.symbols.isEmpty) {
+          const exact = this.symbols.resolveExact(line.addr);
+          if (exact) {
+            labelHtml = `<div class="dbg-sym-header"><span class="dbg-sym-label">${escapeHtml(exact.name)}:</span><span class="dbg-sym-addr">0x${hex(line.addr)}</span></div>`;
+          } else if (idx === 0) {
+            const near = this.symbols.resolveNearest(line.addr);
+            if (near && near.offset > 0) {
+              labelHtml = `<div class="dbg-sym-context">&lt;${escapeHtml(near.name)}+0x${near.offset.toString(16).toUpperCase()}&gt;</div>`;
+            }
+          }
+        }
+
+        return `${labelHtml}
           <div class="${rowClass}">
             <button class="dbg-bp-dot${line.is_bp ? " active" : ""}" data-bp-toggle="${line.addr}" title="Toggle breakpoint at 0x${hex(line.addr)}" type="button">${line.is_bp ? "●" : isPc ? "▶" : "·"}</button>
             <span class="dbg-daddr">${hex(line.addr)}</span>
             <span class="dbg-dhex">${rawHex}</span>
-            <span class="dbg-dtext">${slotTag}${escapeHtml(line.text)} ${commentHtml}</span>
+            <span class="dbg-dtext">${slotTag}${escapeHtml(line.text)} ${commentHtml}${targetSymHtml}</span>
             <button class="dbg-runto" data-run-to="${line.addr}" title="Run to 0x${hex(line.addr)}" type="button">⇥</button>
           </div>
         `;
@@ -1160,14 +1443,16 @@ export class DebuggerPanel {
       brk.breakpoints.length === 0
         ? `<div class="dbg-empty">No breakpoints (click any disassembly line gutter to add)</div>`
         : brk.breakpoints
-            .map(
-              (addr) => `
+            .map((addr) => {
+              const sym = !this.symbols.isEmpty ? this.symbols.formatAddr(addr) : null;
+              const symHtml = sym ? `<span class="dbg-sym-inline">${escapeHtml(sym)}</span>` : "";
+              return `
             <div class="dbg-list-item mono-inline">
-              <button class="dbg-link-addr" data-disasm-jump="${addr}" type="button">0x${hex(addr)}</button>
+              <button class="dbg-link-addr" data-disasm-jump="${addr}" type="button">0x${hex(addr)}${symHtml}</button>
               <button class="icon-btn" data-bp-del="${addr}" title="Remove breakpoint" type="button">×</button>
             </div>
-          `,
-            )
+          `;
+            })
             .join("");
 
     this.wpListEl.innerHTML =
@@ -1176,9 +1461,11 @@ export class DebuggerPanel {
         : brk.watchpoints
             .map((wp, idx) => {
               const rw = `${wp.on_read ? "R" : ""}${wp.on_write ? "W" : ""}`;
+              const sym = !this.symbols.isEmpty ? this.symbols.formatAddr(wp.addr) : null;
+              const symHtml = sym ? `<span class="dbg-sym-inline">${escapeHtml(sym)}</span>` : "";
               return `
                 <div class="dbg-list-item mono-inline">
-                  <button class="dbg-link-addr" data-mem-jump="${wp.addr}" type="button">0x${hex(wp.addr)} (${wp.len}B · ${rw})</button>
+                  <button class="dbg-link-addr" data-mem-jump="${wp.addr}" type="button">0x${hex(wp.addr)} (${wp.len}B · ${rw})${symHtml}</button>
                   <button class="icon-btn" data-wp-del="${idx}" title="Remove watchpoint" type="button">×</button>
                 </div>
               `;
@@ -1195,21 +1482,134 @@ export class DebuggerPanel {
         .slice()
         .reverse()
         .map((t) => {
+          const pcSym = !this.symbols.isEmpty ? this.symbols.formatAddr(t.pc) : null;
+          const pcSymHtml = pcSym
+            ? `<span class="dbg-sym-inline" title="0x${hex(t.pc)}">${escapeHtml(pcSym)}</span>`
+            : "";
+          let badgeDetail = "";
+          if (t.kind === "call" && t.code) {
+            const targetSym = !this.symbols.isEmpty ? this.symbols.formatAddr(t.code) : null;
+            badgeDetail = targetSym ? ` ${escapeHtml(targetSym)}` : ` 0x${hex(t.code)}`;
+          } else if (t.code) {
+            badgeDetail = ` 0x${hex(t.code, t.kind === "syscall" ? 4 : 3)}`;
+          }
           const badge =
             t.kind !== "step"
-              ? `<span class="dbg-tag ${t.kind === "exception" ? "danger" : "accent"}">${t.kind}${
-                  t.code ? ` 0x${hex(t.code, t.kind === "syscall" ? 4 : 3)}` : ""
-                }</span>`
+              ? `<span class="dbg-tag ${t.kind === "exception" ? "danger" : "accent"}">${t.kind}${badgeDetail}</span>`
               : "";
           return `
             <div class="dbg-tline mono-inline">
               <button class="dbg-link-addr" data-disasm-jump="${t.pc}" type="button">${hex(t.pc)}</button>
-              <span class="dbg-dtext">${escapeHtml(t.text)} ${badge}</span>
+              <span class="dbg-dtext">${pcSymHtml}${pcSymHtml ? " " : ""}${escapeHtml(t.text)} ${badge}</span>
             </div>
           `;
         })
         .join("");
     }
+  }
+
+  private renderProfilerTab() {
+    if (!this.emu.profiler_snapshot_json || !this.emu.is_profiler_enabled) {
+      this.profToggleBtn.disabled = true;
+      this.profResetBtn.disabled = true;
+      this.profStatusPill.textContent = "UNAVAILABLE";
+      this.profStatusPill.className = "dbg-pill warn";
+      this.profMetricsEl.innerHTML = "";
+      this.profHotspotsEl.innerHTML = `<div class="dbg-empty">Rebuild WASM (npm run build:wasm) to enable the Cycle &amp; Cache Profiler.</div>`;
+      return;
+    }
+
+    this.profToggleBtn.disabled = false;
+    this.profResetBtn.disabled = false;
+
+    const snap = JSON.parse(this.emu.profiler_snapshot_json(30)) as ProfilerSnapshot;
+    this.profToggleBtn.textContent = snap.enabled ? "Stop" : "Start";
+    this.profToggleBtn.classList.toggle("primary", !snap.enabled);
+    this.profToggleBtn.classList.toggle("danger", snap.enabled);
+    this.profStatusPill.textContent = snap.enabled ? "RECORDING" : "IDLE";
+    this.profStatusPill.className = snap.enabled ? "dbg-pill running" : "dbg-pill paused";
+
+    const activeCycles = Math.max(0, snap.total_cycles - snap.sleep_cycles);
+    const cpi = snap.total_instructions > 0 ? (activeCycles / snap.total_instructions).toFixed(2) : "—";
+    const sleepPct =
+      snap.total_cycles > 0 ? `${((snap.sleep_cycles / snap.total_cycles) * 100).toFixed(1)}%` : "—";
+    const icTotal = snap.icache_hits + snap.icache_misses;
+    const icPct = icTotal > 0 ? `${((snap.icache_hits / icTotal) * 100).toFixed(1)}%` : "—";
+    const ocTotal = snap.ocache_hits + snap.ocache_misses;
+    const ocPct = ocTotal > 0 ? `${((snap.ocache_hits / ocTotal) * 100).toFixed(1)}%` : "—";
+
+    this.profMetricsEl.innerHTML = `
+      <div class="dbg-prof-card" title="${Math.floor(snap.total_cycles).toLocaleString()} total cycles (${Math.floor(activeCycles).toLocaleString()} active)">
+        <span class="dbg-prof-label">Total Cycles</span>
+        <span class="dbg-prof-val">${formatCompactCount(snap.total_cycles)}</span>
+        <span class="dbg-prof-sub">${formatCompactCount(activeCycles)} active</span>
+      </div>
+      <div class="dbg-prof-card" title="${Math.floor(snap.total_instructions).toLocaleString()} instructions">
+        <span class="dbg-prof-label">Instructions</span>
+        <span class="dbg-prof-val">${formatCompactCount(snap.total_instructions)}</span>
+        <span class="dbg-prof-sub">${snap.hotspots.length} top PCs</span>
+      </div>
+      <div class="dbg-prof-card" title="Active cycles per instruction (excluding SLEEP)">
+        <span class="dbg-prof-label">CPI</span>
+        <span class="dbg-prof-val">${cpi}</span>
+        <span class="dbg-prof-sub">active / inst</span>
+      </div>
+      <div class="dbg-prof-card" title="${Math.floor(snap.sleep_cycles).toLocaleString()} cycles spent in SLEEP">
+        <span class="dbg-prof-label">Sleep %</span>
+        <span class="dbg-prof-val">${sleepPct}</span>
+        <span class="dbg-prof-sub">${formatCompactCount(snap.sleep_cycles)} cyc</span>
+      </div>
+      <div class="dbg-prof-card" title="I-Cache: ${snap.icache_hits.toLocaleString()} hits / ${snap.icache_misses.toLocaleString()} misses">
+        <span class="dbg-prof-label">I-Cache Hit %</span>
+        <span class="dbg-prof-val">${icPct}</span>
+        <span class="dbg-prof-sub">${formatCompactCount(snap.icache_hits)} / ${formatCompactCount(icTotal)}</span>
+      </div>
+      <div class="dbg-prof-card" title="O-Cache: ${snap.ocache_hits.toLocaleString()} hits / ${snap.ocache_misses.toLocaleString()} misses">
+        <span class="dbg-prof-label">O-Cache Hit %</span>
+        <span class="dbg-prof-val">${ocPct}</span>
+        <span class="dbg-prof-sub">${formatCompactCount(snap.ocache_hits)} / ${formatCompactCount(ocTotal)}</span>
+      </div>
+    `;
+
+    if (snap.hotspots.length === 0) {
+      this.profHotspotsEl.innerHTML = `<div class="dbg-empty">${
+        snap.enabled
+          ? "Recording — run or step to collect PC cycle hotspots"
+          : "Click Start to profile CPU cycles, hotspots, and cache hit rates"
+      }</div>`;
+      return;
+    }
+
+    const denom = activeCycles > 0 ? activeCycles : Math.max(1, snap.total_cycles);
+    const rowsHtml = snap.hotspots
+      .map((h) => {
+        const pct = Math.min(100, (h.cycles / denom) * 100);
+        const sym = !this.symbols.isEmpty ? this.symbols.formatAddr(h.pc) : null;
+        return `
+          <button class="dbg-prof-row" data-disasm-jump="${h.pc >>> 0}" title="Jump disassembly to 0x${hex(h.pc)}${sym ? ` (${escapeHtml(sym)})` : ""}" type="button">
+            <span class="dbg-prof-pc">${hex(h.pc)}</span>
+            <span class="dbg-prof-sym${sym ? "" : " none"}">${sym ? escapeHtml(sym) : "—"}</span>
+            <span class="dbg-prof-num">${formatCompactCount(h.hits)}</span>
+            <span class="dbg-prof-num">${formatCompactCount(h.cycles)}</span>
+            <span class="dbg-prof-pct">
+              <span class="dbg-prof-pct-txt">${pct.toFixed(1)}%</span>
+              <span class="dbg-prof-bar-wrap"><span class="dbg-prof-bar-fill" style="width:${pct.toFixed(1)}%"></span></span>
+            </span>
+          </button>
+        `;
+      })
+      .join("");
+
+    this.profHotspotsEl.innerHTML = `
+      <div class="dbg-prof-head">
+        <span>Address</span>
+        <span>Symbol</span>
+        <span class="dbg-prof-num">Hits</span>
+        <span class="dbg-prof-num">Cycles</span>
+        <span class="dbg-prof-num">Share</span>
+      </div>
+      <div class="dbg-prof-rows">${rowsHtml}</div>
+    `;
   }
 
   private renderHardwareTab() {
@@ -1365,12 +1765,13 @@ export class DebuggerPanel {
         const rw = r.is_write ? "W" : "R";
         const val = hex(r.value, r.size * 2);
         const cnt = r.count > 1 ? `<span class="dbg-tag">×${r.count}</span>` : "";
+        const pcSym = !this.symbols.isEmpty ? this.symbols.formatAddr(r.pc) : null;
         return `
           <div class="dbg-mmio-row mono-inline">
             <span class="dbg-tag ${r.is_write ? "warn" : "accent"}">${rw}${r.size * 8}</span>
             <span class="dbg-maddr">0x${hex(r.addr)}</span>
             <span class="dbg-mmio-val">= 0x${val}</span>
-            <button class="dbg-link-addr" data-disasm-jump="${r.pc}" title="View PC in Disassembly" type="button">@${hex(r.pc)}</button>
+            <button class="dbg-link-addr" data-disasm-jump="${r.pc}" title="View PC in Disassembly${pcSym ? ` (${escapeHtml(pcSym)})` : ""}" type="button">@${hex(r.pc)}${pcSym ? ` ${escapeHtml(pcSym)}` : ""}</button>
             ${cnt}
           </div>
         `;

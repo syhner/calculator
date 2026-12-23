@@ -2,6 +2,7 @@ import { defineConfig } from "vite";
 import { renderKeypadHtml } from "./src/keypad";
 
 export default defineConfig({
+  base: process.env.VITE_BASE ?? "./",
   plugins: [
     {
       name: "prerender-keypad",

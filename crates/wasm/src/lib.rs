@@ -23,6 +23,30 @@ pub fn rom_dumper_flash_size() -> u32 {
     DUMPER_FLASH_SIZE
 }
 
+/// Lists all Casio BASIC `PROGRAM` objects inside a `.g1m`/`.g2m` container as JSON.
+#[wasm_bindgen]
+pub fn g1m_list_programs_json(g1m: &[u8]) -> String {
+    sh7305::basic::g1m_list_programs_json(g1m)
+}
+
+/// Extracts and detokenizes a named Casio BASIC `PROGRAM` from a `.g1m`/`.g2m` container.
+#[wasm_bindgen]
+pub fn g1m_extract_program(g1m: &[u8], prog_name: &str) -> Result<String, JsValue> {
+    sh7305::basic::g1m_extract_program(g1m, prog_name).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Builds a standalone `.g1m` file containing a single tokenized Casio BASIC `PROGRAM`.
+#[wasm_bindgen]
+pub fn g1m_build_program(prog_name: &str, source: &str) -> Result<Vec<u8>, JsValue> {
+    sh7305::basic::g1m_build_program(prog_name, source).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Replaces a named `PROGRAM` inside an existing `.g1m`/`.g2m` container, preserving all other items.
+#[wasm_bindgen]
+pub fn g1m_replace_program(g1m: &[u8], prog_name: &str, source: &str) -> Result<Vec<u8>, JsValue> {
+    sh7305::basic::g1m_replace_program(g1m, prog_name, source).map_err(|e| JsValue::from_str(&e))
+}
+
 #[wasm_bindgen]
 pub struct Emulator {
     machine: Machine,
@@ -152,6 +176,22 @@ impl Emulator {
 
     pub fn clear_mmio_log(&mut self) {
         self.machine.bus.clear_mmio_log();
+    }
+
+    pub fn set_profiler_enabled(&mut self, enabled: bool) {
+        self.machine.set_profiler_enabled(enabled);
+    }
+
+    pub fn is_profiler_enabled(&self) -> bool {
+        self.machine.is_profiler_enabled()
+    }
+
+    pub fn reset_profiler(&mut self) {
+        self.machine.reset_profiler();
+    }
+
+    pub fn profiler_snapshot_json(&self, top_n: usize) -> String {
+        self.machine.profiler_snapshot_json(top_n)
     }
 
     pub fn debug_cpu_json(&self) -> String {
@@ -342,6 +382,14 @@ impl Emulator {
 
     pub fn import_state(&mut self, data: &[u8]) -> bool {
         self.machine.import_state(data).is_ok()
+    }
+
+    pub fn scif_drain_tx(&mut self) -> Vec<u8> {
+        self.machine.scif_drain_tx()
+    }
+
+    pub fn scif_inject_rx(&mut self, bytes: &[u8]) {
+        self.machine.scif_inject_rx(bytes);
     }
 
     #[allow(clippy::too_many_arguments)]

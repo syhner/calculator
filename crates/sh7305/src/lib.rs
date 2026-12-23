@@ -1,6 +1,7 @@
 //! SH7305 (fx-9860GII SH-4A) hardware emulator core.
 
 pub mod asm;
+pub mod basic;
 pub mod bcd;
 pub mod bus;
 pub mod cache;
@@ -12,6 +13,7 @@ pub mod disasm;
 pub mod dsp;
 pub mod etmu;
 pub mod fls0;
+pub mod gdb;
 pub mod gpio;
 pub mod intc;
 pub mod keysc;
@@ -83,6 +85,7 @@ impl Machine {
         self.debug.temp_breakpoint = None;
         self.debug.last_stop = debug::StopReason::None;
         self.debug.clear_trace();
+        self.reset_profiler();
     }
 
     /// Executes one CPU instruction and ticks peripherals.
@@ -211,6 +214,19 @@ impl Machine {
         } else {
             self.bus.intc.clear(0xA20);
         }
+    }
+
+    /// Drains bytes transmitted out of SCIF0 (3-pin serial link TX) since the last call.
+    pub fn scif_drain_tx(&mut self) -> Vec<u8> {
+        self.bus.scif.drain_host_tx()
+    }
+
+    /// Injects externally received bytes into SCIF0 (3-pin serial link RX) and syncs INTC `0xC00`.
+    pub fn scif_inject_rx(&mut self, bytes: &[u8]) {
+        if (self.bus.cpg.mstpcr0 & (1 << 7)) == 0 {
+            self.bus.scif.inject_host_rx(bytes);
+        }
+        self.bus.sync_scif_irq();
     }
 
     pub fn copy_framebuffer(&self, out: &mut [u8; LCD_HEIGHT * LCD_VISIBLE_COLS]) {

@@ -1,0 +1,18 @@
+{
+  "name": "SH7305 Calculator",
+  "short_name": "SH7305",
+  "description": "Clean-room SH-4A (SH7305) graphing calculator emulator",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#111317",
+  "theme_color": "#111317",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

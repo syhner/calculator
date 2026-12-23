@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 
 const FIFO_CAP: usize = 16;
+const HOST_TX_CAP: usize = 4096;
 
 const SCSCR_TIE: u16 = 1 << 7;
 const SCSCR_RIE: u16 = 1 << 6;
@@ -41,6 +42,7 @@ pub struct Scif {
     pub(crate) sclsr: u16,
     pub(crate) tx_fifo: VecDeque<u8>,
     pub(crate) rx_fifo: VecDeque<u8>,
+    host_tx: VecDeque<u8>,
 }
 
 impl Default for Scif {
@@ -61,6 +63,7 @@ impl Scif {
             sclsr: 0,
             tx_fifo: VecDeque::with_capacity(FIFO_CAP),
             rx_fifo: VecDeque::with_capacity(FIFO_CAP),
+            host_tx: VecDeque::new(),
         };
         s.refresh_flags();
         s
@@ -125,9 +128,33 @@ impl Scif {
         let loopback = (self.scfcr & SCFCR_LOOP) != 0;
         let rx_on = (self.scscr & SCSCR_RE) != 0;
         while let Some(b) = self.tx_fifo.pop_front() {
-            if loopback && rx_on {
-                self.push_rx(b);
+            if loopback {
+                if rx_on {
+                    self.push_rx(b);
+                }
+            } else {
+                if self.host_tx.len() >= HOST_TX_CAP {
+                    self.host_tx.pop_front();
+                }
+                self.host_tx.push_back(b);
             }
+        }
+        self.refresh_flags();
+    }
+
+    /// Drains all bytes transmitted out of SCIF0 since the last call.
+    pub fn drain_host_tx(&mut self) -> Vec<u8> {
+        self.host_tx.drain(..).collect()
+    }
+
+    /// Injects externally received bytes into the SCIF0 RX FIFO (respecting `RE=1` and `RFRST=0`)
+    /// and updates `SCFSR` (`RDF`/`DR`) and `SCLSR` (`ORER`).
+    pub fn inject_host_rx(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || (self.scscr & SCSCR_RE) == 0 {
+            return;
+        }
+        for &byte in bytes {
+            self.push_rx(byte);
         }
         self.refresh_flags();
     }
@@ -256,5 +283,119 @@ mod tests {
         assert_ne!(s.read16(0x10) & (SCFSR_RDF | SCFSR_DR), 0);
         s.write16(0x10, 0x0000);
         assert_eq!(s.read16(0x10) & (SCFSR_RDF | SCFSR_DR), 0);
+        // Loopback traffic stays internal and is not captured on the external TX line
+        assert!(s.drain_host_tx().is_empty());
+    }
+
+    #[test]
+    fn scif_host_tx_capture_respects_te_loopback_and_cap() {
+        let mut s = Scif::new();
+
+        // Writes while TE=0 stay in TX FIFO and are not emitted yet
+        s.write8(0x0C, b'H');
+        s.write8(0x0C, b'i');
+        assert_eq!(s.read16(0x1C), 0x0200);
+        assert!(s.drain_host_tx().is_empty());
+
+        // Enabling TE flushes queued TX FIFO bytes out to host_tx
+        s.write16(0x08, SCSCR_TE);
+        assert_eq!(s.read16(0x1C), 0x0000);
+        assert_eq!(s.drain_host_tx(), b"Hi");
+        assert!(s.drain_host_tx().is_empty());
+
+        // Subsequent writes while TE=1 and LOOP=0 are captured immediately
+        for &b in b"CASIO" {
+            s.write8(0x0C, b);
+        }
+        assert_eq!(s.drain_host_tx(), b"CASIO");
+
+        // Cap prevents unbounded growth and keeps the most recent HOST_TX_CAP bytes
+        for i in 0..(HOST_TX_CAP + 32) {
+            s.write8(0x0C, (i & 0xFF) as u8);
+        }
+        let drained = s.drain_host_tx();
+        assert_eq!(drained.len(), HOST_TX_CAP);
+        assert_eq!(drained[0], 32);
+        assert_eq!(drained[HOST_TX_CAP - 1], ((HOST_TX_CAP + 31) & 0xFF) as u8);
+    }
+
+    #[test]
+    fn scif_inject_host_rx_delivers_bytes_sets_irq_and_handles_overflow() {
+        let mut s = Scif::new();
+
+        // Ignored while RE=0
+        s.inject_host_rx(b"NOPE");
+        assert_eq!(s.read16(0x1C) & 0x1F, 0);
+        assert!(!s.is_irq_pending());
+
+        // Enable RX + RIE -> injected bytes populate SCFRDR and raise IRQ
+        s.write16(0x08, SCSCR_RE | SCSCR_RIE);
+        s.inject_host_rx(b"OK!");
+        assert_eq!(s.read16(0x1C) & 0x1F, 3);
+        assert_ne!(s.read16(0x10) & SCFSR_RDF, 0);
+        assert_ne!(s.read16(0x10) & SCFSR_DR, 0);
+        assert!(s.is_irq_pending());
+
+        assert_eq!(s.read8(0x14), b'O');
+        assert_eq!(s.read8(0x14), b'K');
+        assert_eq!(s.read8(0x14), b'!');
+        assert_eq!(s.read16(0x1C) & 0x1F, 0);
+
+        // Overflow past 16-byte RX FIFO sets SCLSR.ORER
+        s.inject_host_rx(&[0xAA; 20]);
+        assert_eq!(s.read16(0x1C) & 0x1F, FIFO_CAP as u16);
+        assert_eq!(s.read16(0x24) & 1, 1);
+
+        // RFRST=1 drops incoming bytes
+        s.write16(0x18, SCFCR_RFRST);
+        s.inject_host_rx(b"X");
+        assert_eq!(s.read16(0x1C) & 0x1F, 0);
+    }
+
+    #[test]
+    fn two_machines_exchange_bytes_over_virtual_scif0_link() {
+        let mut a = crate::Machine::new();
+        let mut b = crate::Machine::new();
+
+        // Enable SCIF0 TX+RX+RIE on both machines
+        a.bus
+            .write16(0xA441_0008, SCSCR_TE | SCSCR_RE | SCSCR_RIE)
+            .unwrap();
+        b.bus
+            .write16(0xA441_0008, SCSCR_TE | SCSCR_RE | SCSCR_RIE)
+            .unwrap();
+
+        // A sends a packet -> virtual cable delivers to B
+        let msg_a = b"PING\r\n";
+        for &byte in msg_a {
+            a.bus.write8(0xA441_000C, byte).unwrap();
+        }
+        let wire_a_to_b = a.scif_drain_tx();
+        assert_eq!(wire_a_to_b, msg_a);
+        b.scif_inject_rx(&wire_a_to_b);
+
+        // B sees SCIF0 INTC 0xC00 pending and reads exact bytes from SCFRDR
+        assert!(b.bus.intc.pending.contains_key(&0xC00));
+        let mut recv_b = Vec::new();
+        for _ in 0..msg_a.len() {
+            recv_b.push(b.bus.read8(0xA441_0014).unwrap());
+        }
+        assert_eq!(recv_b, msg_a);
+
+        // B replies -> virtual cable delivers to A
+        let msg_b = b"PONG\r\n";
+        for &byte in msg_b {
+            b.bus.write8(0xA441_000C, byte).unwrap();
+        }
+        let wire_b_to_a = b.scif_drain_tx();
+        assert_eq!(wire_b_to_a, msg_b);
+        a.scif_inject_rx(&wire_b_to_a);
+
+        assert!(a.bus.intc.pending.contains_key(&0xC00));
+        let mut recv_a = Vec::new();
+        for _ in 0..msg_b.len() {
+            recv_a.push(a.bus.read8(0xA441_0014).unwrap());
+        }
+        assert_eq!(recv_a, msg_b);
     }
 }

@@ -2,7 +2,71 @@
  * Storage Memory (`fls0`) file manager modal and `.g1a`/`.g1m` drop helpers.
  */
 
+import * as wasmMod from "./wasm/calculator_wasm";
 import type { Emulator } from "./wasm/calculator_wasm";
+import "./basic-editor.css";
+
+export interface G1mProgramInfo {
+  name: string;
+  size: number;
+  password_protected: boolean;
+  base_mode: boolean;
+  source: string;
+}
+
+interface BasicWasmApi {
+  g1m_list_programs_json?: (g1m: Uint8Array) => string;
+  g1m_extract_program?: (g1m: Uint8Array, progName: string) => string;
+  g1m_build_program?: (progName: string, source: string) => Uint8Array;
+  g1m_replace_program?: (g1m: Uint8Array, progName: string, source: string) => Uint8Array;
+}
+
+const basicWasm = wasmMod as unknown as BasicWasmApi;
+
+function requireBasicWasm(): Required<BasicWasmApi> {
+  const { g1m_list_programs_json, g1m_extract_program, g1m_build_program, g1m_replace_program } =
+    basicWasm;
+  if (
+    !g1m_list_programs_json ||
+    !g1m_extract_program ||
+    !g1m_build_program ||
+    !g1m_replace_program
+  ) {
+    throw new Error("Casio BASIC WASM bindings are not available yet (rebuild WASM first).");
+  }
+  return {
+    g1m_list_programs_json,
+    g1m_extract_program,
+    g1m_build_program,
+    g1m_replace_program,
+  };
+}
+
+const DEFAULT_BASIC_TEMPLATE = `ClrText
+Locate 1,1,"HELLO CASIO"
+For 1->I To 5
+Locate 1,I+1,I*I
+Next
+"DONE"◢
+`;
+
+const BASIC_SNIPPETS: Array<{ label: string; insert: string; title: string }> = [
+  { label: "->", insert: "->", title: "Assign (→)" },
+  { label: "=>", insert: "=>", title: "Conditional jump (⇒)" },
+  { label: "◢", insert: "◢", title: "Disp pause (0x0C)" },
+  { label: "<=", insert: "<=", title: "Less than or equal (≤)" },
+  { label: ">=", insert: ">=", title: "Greater than or equal (≥)" },
+  { label: "<>", insert: "<>", title: "Not equal (≠)" },
+  { label: "(-)", insert: "(-)", title: "Unary negative sign" },
+  { label: "√", insert: "√", title: "Square root" },
+  { label: "²", insert: "²", title: "Squared (x²)" },
+  { label: "π", insert: "π", title: "Pi" },
+  { label: "θ", insert: "θ", title: "Theta" },
+  { label: "If..IfEnd", insert: "If \nThen \nElse \nIfEnd\n", title: "Insert If/Then/Else/IfEnd block" },
+  { label: "For..Next", insert: "For 1->I To 10\n\nNext\n", title: "Insert For/To/Next loop" },
+  { label: "Locate", insert: 'Locate 1,1,""', title: "Insert Locate statement" },
+  { label: "Getkey", insert: "Getkey", title: "Insert Getkey poll" },
+];
 
 export interface AddInMeta {
   internal_name: string;
@@ -155,6 +219,29 @@ export class FilesModal {
   private listEl: HTMLElement;
   private statusBanner: HTMLElement;
   private btnInstall: HTMLButtonElement;
+  private btnNewBasic: HTMLButtonElement;
+
+  // Casio BASIC editor dialog state
+  private basicDialog: HTMLDialogElement;
+  private basicTitleEl: HTMLElement;
+  private basicFilePill: HTMLElement;
+  private basicProgSelect: HTMLSelectElement;
+  private basicLockPill: HTMLElement;
+  private basicNewRow: HTMLElement;
+  private basicNameInput: HTMLInputElement;
+  private basicFilePreview: HTMLElement;
+  private basicBanner: HTMLElement;
+  private basicTextarea: HTMLTextAreaElement;
+  private basicStatsEl: HTMLElement;
+  private basicBtnSave: HTMLButtonElement;
+  private basicBtnSaveImport: HTMLButtonElement;
+
+  private basicMode: "new" | "edit" = "new";
+  private basicSourceFilename = "";
+  private basicContainerBytes: Uint8Array | null = null;
+  private basicPrograms: G1mProgramInfo[] = [];
+  private basicActiveProgName = "";
+  private basicCleanSource = "";
 
   constructor(
     dialog: HTMLDialogElement,
@@ -176,6 +263,35 @@ export class FilesModal {
     this.listEl = dialog.querySelector("#fls-file-list")!;
     this.statusBanner = dialog.querySelector("#fls-status")!;
     this.btnInstall = dialog.querySelector("#fls-install-btn")!;
+
+    // Inject "+ New BASIC" button into Files modal toolbar without editing index.html
+    this.btnNewBasic = document.createElement("button");
+    this.btnNewBasic.type = "button";
+    this.btnNewBasic.className = "btn basic-new-btn";
+    this.btnNewBasic.textContent = "+ New BASIC";
+    this.btnNewBasic.title = "Create a new Casio BASIC (.g1m) program";
+    const footerActions = this.btnInstall.parentElement;
+    if (footerActions) {
+      footerActions.insertBefore(this.btnNewBasic, this.btnInstall);
+    }
+
+    // Build Casio BASIC editor dialog dynamically
+    const built = this.buildBasicEditorDialog(signal);
+    this.basicDialog = built.dialog;
+    this.basicTitleEl = built.titleEl;
+    this.basicFilePill = built.filePill;
+    this.basicProgSelect = built.progSelect;
+    this.basicLockPill = built.lockPill;
+    this.basicNewRow = built.newRow;
+    this.basicNameInput = built.nameInput;
+    this.basicFilePreview = built.filePreview;
+    this.basicBanner = built.banner;
+    this.basicTextarea = built.textarea;
+    this.basicStatsEl = built.statsEl;
+    this.basicBtnSave = built.btnSave;
+    this.basicBtnSaveImport = built.btnSaveImport;
+
+    this.btnNewBasic.addEventListener("click", () => this.openNewBasicEditor(), { signal });
 
     const close = () => this.dialog.close();
     dialog.querySelector("#fls-close")!.addEventListener("click", close, { signal });
@@ -489,6 +605,17 @@ export class FilesModal {
         });
         actions.appendChild(btnRun);
       } else if (f.kind === "g1m" && f.folder === null) {
+        const hasProgram = f.items.some((it) => it.type.toUpperCase() === "PROGRAM");
+        if (hasProgram) {
+          const btnEdit = document.createElement("button");
+          btnEdit.type = "button";
+          btnEdit.className = "btn sm";
+          btnEdit.textContent = "Edit BASIC";
+          btnEdit.title = `Edit Casio BASIC program inside ${f.name}`;
+          btnEdit.addEventListener("click", () => this.openEditBasicEditor(f.name));
+          actions.appendChild(btnEdit);
+        }
+
         const btnImport = document.createElement("button");
         btnImport.type = "button";
         btnImport.className = "btn sm primary";
@@ -505,6 +632,17 @@ export class FilesModal {
           }
         });
         actions.appendChild(btnImport);
+      } else if (
+        f.kind === "g1m" &&
+        f.items.some((it) => it.type.toUpperCase() === "PROGRAM")
+      ) {
+        const btnEdit = document.createElement("button");
+        btnEdit.type = "button";
+        btnEdit.className = "btn sm";
+        btnEdit.textContent = "Edit BASIC";
+        btnEdit.title = `Edit Casio BASIC program inside ${f.name}`;
+        btnEdit.addEventListener("click", () => this.openEditBasicEditor(f.name));
+        actions.appendChild(btnEdit);
       }
 
       const btnDl = document.createElement("button");
@@ -544,6 +682,404 @@ export class FilesModal {
       row.appendChild(info);
       row.appendChild(actions);
       this.listEl.appendChild(row);
+    }
+  }
+
+  private buildBasicEditorDialog(signal: AbortSignal) {
+    const dialog = document.createElement("dialog");
+    dialog.id = "basic-editor-modal";
+    dialog.className = "basic-modal";
+    dialog.setAttribute("aria-label", "Casio BASIC Editor");
+
+    const header = document.createElement("div");
+    header.className = "modal-header";
+
+    const headerLeft = document.createElement("div");
+    headerLeft.className = "basic-header-left";
+
+    const titleEl = document.createElement("h2");
+    titleEl.textContent = "Casio BASIC Editor";
+
+    const filePill = document.createElement("span");
+    filePill.className = "basic-file-pill hidden";
+
+    const progSelect = document.createElement("select");
+    progSelect.className = "basic-prog-select hidden";
+    progSelect.setAttribute("aria-label", "Select BASIC program");
+
+    const lockPill = document.createElement("span");
+    lockPill.className = "basic-lock-pill hidden";
+    lockPill.textContent = "Password Protected";
+
+    headerLeft.append(titleEl, filePill, progSelect, lockPill);
+
+    const btnClose = document.createElement("button");
+    btnClose.type = "button";
+    btnClose.className = "icon-btn";
+    btnClose.setAttribute("aria-label", "Close");
+    btnClose.textContent = "×";
+    header.append(headerLeft, btnClose);
+
+    const body = document.createElement("div");
+    body.className = "basic-body";
+
+    const newRow = document.createElement("div");
+    newRow.className = "basic-meta-row";
+
+    const nameField = document.createElement("label");
+    nameField.className = "basic-field";
+    nameField.textContent = "Program name (1–8 chars):";
+
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.className = "basic-input";
+    nameInput.maxLength = 8;
+    nameInput.placeholder = "HELLO";
+    nameInput.spellcheck = false;
+    nameInput.autocomplete = "off";
+    nameField.appendChild(nameInput);
+
+    const filePreview = document.createElement("span");
+    filePreview.className = "basic-filename-preview";
+    newRow.append(nameField, filePreview);
+
+    const tokenBar = document.createElement("div");
+    tokenBar.className = "basic-token-bar";
+    const tokLabel = document.createElement("span");
+    tokLabel.className = "basic-token-label";
+    tokLabel.textContent = "Insert";
+    tokenBar.appendChild(tokLabel);
+
+    for (const snip of BASIC_SNIPPETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "basic-tok-btn";
+      btn.textContent = snip.label;
+      btn.title = snip.title;
+      btn.addEventListener("click", () => this.insertBasicSnippet(snip.insert), { signal });
+      tokenBar.appendChild(btn);
+    }
+
+    const banner = document.createElement("div");
+    banner.className = "usb-banner hidden";
+
+    const editorWrap = document.createElement("div");
+    editorWrap.className = "basic-editor-wrap";
+
+    const textarea = document.createElement("textarea");
+    textarea.className = "basic-textarea";
+    textarea.spellcheck = false;
+    textarea.autocapitalize = "off";
+    textarea.setAttribute("aria-label", "Casio BASIC source code");
+
+    const statsEl = document.createElement("div");
+    statsEl.className = "basic-statusbar";
+
+    editorWrap.append(textarea, statsEl);
+    body.append(newRow, tokenBar, banner, editorWrap);
+
+    const footer = document.createElement("div");
+    footer.className = "basic-footer";
+
+    const footerLeft = document.createElement("div");
+    footerLeft.className = "basic-footer-left";
+    const btnDownload = document.createElement("button");
+    btnDownload.type = "button";
+    btnDownload.className = "btn";
+    btnDownload.textContent = "Download .g1m";
+    footerLeft.appendChild(btnDownload);
+
+    const footerActions = document.createElement("div");
+    footerActions.className = "basic-footer-actions";
+    const btnCancel = document.createElement("button");
+    btnCancel.type = "button";
+    btnCancel.className = "btn";
+    btnCancel.textContent = "Cancel";
+
+    const btnSave = document.createElement("button");
+    btnSave.type = "button";
+    btnSave.className = "btn primary";
+    btnSave.textContent = "Save to fls0";
+
+    const btnSaveImport = document.createElement("button");
+    btnSaveImport.type = "button";
+    btnSaveImport.className = "btn";
+    btnSaveImport.textContent = "Save & Import";
+    btnSaveImport.title = "Save to fls0 and copy into calculator Main Memory (PRGM)";
+
+    footerActions.append(btnCancel, btnSaveImport, btnSave);
+    footer.append(footerLeft, footerActions);
+
+    dialog.append(header, body, footer);
+    document.body.appendChild(dialog);
+    signal.addEventListener("abort", () => dialog.remove(), { once: true });
+
+    const closeEditor = () => {
+      if (this.isBasicDirty() && !window.confirm("Discard unsaved BASIC edits?")) {
+        return;
+      }
+      dialog.close();
+    };
+    btnClose.addEventListener("click", closeEditor, { signal });
+    btnCancel.addEventListener("click", closeEditor, { signal });
+
+    nameInput.addEventListener(
+      "input",
+      () => {
+        const cleaned = nameInput.value.toUpperCase().replace(/[^A-Z0-9_\-@$.~]/g, "").slice(0, 8);
+        if (nameInput.value !== cleaned) nameInput.value = cleaned;
+        this.updateBasicMetaUI();
+      },
+      { signal },
+    );
+
+    progSelect.addEventListener(
+      "change",
+      () => {
+        const nextName = progSelect.value;
+        if (nextName === this.basicActiveProgName) return;
+        if (this.isBasicDirty() && !window.confirm("Discard unsaved changes to this program?")) {
+          progSelect.value = this.basicActiveProgName;
+          return;
+        }
+        this.selectBasicProgram(nextName);
+      },
+      { signal },
+    );
+
+    textarea.addEventListener("input", () => this.updateBasicStats(), { signal });
+    textarea.addEventListener(
+      "keydown",
+      (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          if (!this.basicBtnSave.disabled) {
+            void this.saveBasicToFls0(false);
+          }
+        }
+      },
+      { signal },
+    );
+
+    btnDownload.addEventListener("click", () => this.downloadBasicG1m(), { signal });
+    btnSave.addEventListener("click", () => void this.saveBasicToFls0(false), { signal });
+    btnSaveImport.addEventListener("click", () => void this.saveBasicToFls0(true), { signal });
+
+    return {
+      dialog,
+      titleEl,
+      filePill,
+      progSelect,
+      lockPill,
+      newRow,
+      nameInput,
+      filePreview,
+      banner,
+      textarea,
+      statsEl,
+      btnSave,
+      btnSaveImport,
+    };
+  }
+
+  private isBasicDirty(): boolean {
+    return this.basicTextarea.value !== this.basicCleanSource;
+  }
+
+  private clearBasicBanner(): void {
+    this.basicBanner.classList.add("hidden");
+    this.basicBanner.classList.remove("ok", "error", "warn");
+    this.basicBanner.textContent = "";
+  }
+
+  private setBasicBanner(msg: string, variant: "ok" | "error" | "warn"): void {
+    this.basicBanner.textContent = msg;
+    this.basicBanner.classList.remove("hidden", "ok", "error", "warn");
+    this.basicBanner.classList.add(variant);
+  }
+
+  private insertBasicSnippet(text: string): void {
+    const ta = this.basicTextarea;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    ta.setRangeText(text, start, end, "end");
+    ta.focus();
+    this.updateBasicStats();
+  }
+
+  private updateBasicMetaUI(): void {
+    const isTestRom = this.emu.is_using_test_rom();
+    this.basicBtnSave.disabled = isTestRom;
+    this.basicBtnSaveImport.disabled = isTestRom;
+    this.basicBtnSave.title = isTestRom
+      ? "Load a calculator ROM to save into Storage Memory (fls0)"
+      : "Save .g1m program to Storage Memory (fls0)";
+
+    if (this.basicMode === "new") {
+      const name = this.basicNameInput.value.trim().toUpperCase() || "UNTITLED";
+      this.basicFilePreview.textContent = `Saves as ${name}.g1m`;
+    }
+  }
+
+  private updateBasicStats(): void {
+    const src = this.basicTextarea.value;
+    const lines = src.length === 0 ? 0 : src.split(/\r?\n/).length;
+    const dirtyTag = this.isBasicDirty() ? " · Modified" : "";
+    this.basicStatsEl.textContent = `${lines} ${lines === 1 ? "line" : "lines"} · ${src.length} chars${dirtyTag}  (Ctrl/Cmd+S to save)`;
+  }
+
+  private openNewBasicEditor(): void {
+    this.basicMode = "new";
+    this.basicSourceFilename = "";
+    this.basicContainerBytes = null;
+    this.basicPrograms = [];
+    this.basicActiveProgName = "";
+
+    this.basicTitleEl.textContent = "New Casio BASIC Program";
+    this.basicFilePill.classList.add("hidden");
+    this.basicProgSelect.classList.add("hidden");
+    this.basicLockPill.classList.add("hidden");
+    this.basicNewRow.classList.remove("hidden");
+    this.basicNameInput.value = "HELLO";
+
+    this.basicTextarea.value = DEFAULT_BASIC_TEMPLATE;
+    this.basicCleanSource = DEFAULT_BASIC_TEMPLATE;
+    this.clearBasicBanner();
+    this.updateBasicMetaUI();
+    this.updateBasicStats();
+
+    this.basicDialog.showModal();
+    this.basicNameInput.focus();
+    this.basicNameInput.select();
+  }
+
+  private openEditBasicEditor(filename: string): void {
+    try {
+      const api = requireBasicWasm();
+      const bytes = this.emu.fls0_read_file(filename);
+      const programs = JSON.parse(api.g1m_list_programs_json(bytes)) as G1mProgramInfo[];
+      if (programs.length === 0) {
+        this.setBanner(`No Casio BASIC PROGRAM objects found in ${filename}.`, "error");
+        return;
+      }
+
+      this.basicMode = "edit";
+      this.basicSourceFilename = filename;
+      this.basicContainerBytes = bytes;
+      this.basicPrograms = programs;
+
+      this.basicTitleEl.textContent = "Edit BASIC";
+      this.basicFilePill.textContent = filename;
+      this.basicFilePill.classList.remove("hidden");
+      this.basicNewRow.classList.add("hidden");
+
+      this.basicProgSelect.innerHTML = "";
+      for (const prog of programs) {
+        const opt = document.createElement("option");
+        opt.value = prog.name;
+        opt.textContent = `${prog.name} (${prog.size} B)`;
+        this.basicProgSelect.appendChild(opt);
+      }
+      this.basicProgSelect.classList.toggle("hidden", programs.length <= 1);
+      if (programs.length === 1) {
+        this.basicFilePill.textContent = `${filename} · ${programs[0].name}`;
+      }
+
+      this.clearBasicBanner();
+      this.selectBasicProgram(programs[0].name);
+      this.updateBasicMetaUI();
+      this.basicDialog.showModal();
+      this.basicTextarea.focus();
+    } catch (err) {
+      this.setBanner(errorMessage(err), "error");
+    }
+  }
+
+  private selectBasicProgram(progName: string): void {
+    const api = requireBasicWasm();
+    const info = this.basicPrograms.find((p) => p.name === progName);
+    this.basicActiveProgName = progName;
+    this.basicProgSelect.value = progName;
+    this.basicLockPill.classList.toggle("hidden", !(info?.password_protected ?? false));
+
+    const source = this.basicContainerBytes
+      ? api.g1m_extract_program(this.basicContainerBytes, progName)
+      : (info?.source ?? "");
+    this.basicTextarea.value = source;
+    this.basicCleanSource = source;
+    this.clearBasicBanner();
+    this.updateBasicStats();
+  }
+
+  private buildCurrentG1m(): { filename: string; progName: string; bytes: Uint8Array } {
+    const api = requireBasicWasm();
+    const source = this.basicTextarea.value;
+    if (this.basicMode === "new") {
+      const progName = this.basicNameInput.value.trim().toUpperCase();
+      if (!progName) {
+        throw new Error("Enter a program name (1–8 characters).");
+      }
+      const bytes = api.g1m_build_program(progName, source);
+      return { filename: `${progName}.g1m`, progName, bytes };
+    }
+
+    if (!this.basicContainerBytes) {
+      throw new Error("Original .g1m container bytes are missing.");
+    }
+    const bytes = api.g1m_replace_program(
+      this.basicContainerBytes,
+      this.basicActiveProgName,
+      source,
+    );
+    return {
+      filename: this.basicSourceFilename,
+      progName: this.basicActiveProgName,
+      bytes,
+    };
+  }
+
+  private downloadBasicG1m(): void {
+    try {
+      const { filename, bytes } = this.buildCurrentG1m();
+      triggerDownload(filename, bytes);
+      this.setBasicBanner(`Downloaded ${filename} (${formatSize(bytes.length)}).`, "ok");
+    } catch (err) {
+      this.setBasicBanner(errorMessage(err), "error");
+    }
+  }
+
+  private async saveBasicToFls0(andImport: boolean): Promise<void> {
+    if (this.emu.is_using_test_rom()) {
+      this.setBasicBanner("Load a calculator ROM first to save into fls0.", "error");
+      return;
+    }
+    try {
+      const { filename, progName, bytes } = this.buildCurrentG1m();
+      const res = JSON.parse(this.emu.fls0_write_file(filename, bytes)) as InstallResult;
+      this.basicCleanSource = this.basicTextarea.value;
+
+      if (this.basicMode === "edit") {
+        this.basicContainerBytes = bytes;
+        const api = requireBasicWasm();
+        this.basicPrograms = JSON.parse(api.g1m_list_programs_json(bytes)) as G1mProgramInfo[];
+      }
+
+      this.refresh();
+      await this.cb.persistFlash();
+
+      if (andImport) {
+        this.importG1m(res.filename);
+        this.basicDialog.close();
+        this.dialog.close();
+        this.cb.showToast(`Saved ${progName} to ${res.filename} & imported to PRGM`, "ok");
+      } else {
+        const msg = `Saved ${progName} to ${res.filename} (${formatSize(res.size)})`;
+        this.basicDialog.close();
+        this.setBanner(msg, "ok");
+        this.cb.showToast(msg, "ok");
+      }
+    } catch (err) {
+      this.setBasicBanner(errorMessage(err), "error");
     }
   }
 }

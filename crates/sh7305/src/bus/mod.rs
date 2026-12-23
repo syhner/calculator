@@ -340,8 +340,8 @@ impl Bus {
         self.irmcr = 0;
         self.utlb = [TlbEntry::default(); 64];
         self.itlb = [TlbEntry::default(); 4];
-        self.ocache.invalidate_all();
-        self.icache.invalidate_all();
+        self.ocache.reset();
+        self.icache.reset();
         self.privileged = true;
         self.wait_cycles = 0;
         self.flash_state = FlashState::ReadArray;
@@ -365,7 +365,10 @@ impl Bus {
     }
 
     pub fn mmio_log_lines(&self) -> Vec<String> {
-        self.mmio_log.iter().map(MmioLogEntry::format_line).collect()
+        self.mmio_log
+            .iter()
+            .map(MmioLogEntry::format_line)
+            .collect()
     }
 
     pub fn mmio_log_entries(&self) -> &VecDeque<MmioLogEntry> {
@@ -842,7 +845,7 @@ impl Bus {
         };
         let norm = Self::normalize_area7(paddr);
         if (0x0800_0000..0x0810_0000).contains(&norm) {
-            self.ocache.write_through_update(paddr, &[value]);
+            self.ocache.poke_update(paddr, &[value]);
             let idx = ((norm - 0x0800_0000) as usize) % self.ram.len();
             self.ram[idx] = value;
             return true;

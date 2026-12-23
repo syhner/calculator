@@ -1,11 +1,12 @@
 /**
- * IndexedDB persistence for locally loaded ROMs and RAM snapshots.
+ * IndexedDB persistence for locally loaded ROMs, auto-saved state, and named save slots.
  * All data remains strictly on the user's device.
  */
 
 const DB_NAME = "sh7305-calculator";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE = "state";
+const SLOTS_STORE = "slots";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -17,6 +18,9 @@ function openDb(): Promise<IDBDatabase> {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE)) {
         db.createObjectStore(STORE);
+      }
+      if (!db.objectStoreNames.contains(SLOTS_STORE)) {
+        db.createObjectStore(SLOTS_STORE, { keyPath: "id" });
       }
     };
     req.onsuccess = () => {
@@ -64,6 +68,15 @@ export interface StoredRom {
   bytes: Uint8Array;
 }
 
+export interface SaveSlot {
+  id: string;
+  name: string;
+  savedAt: number;
+  romName: string;
+  state: Uint8Array;
+  thumbnail?: string;
+}
+
 /** Atomically replaces the stored ROM and clears any stale savestate/RAM snapshot. */
 export async function replaceRom(name: string, bytes: Uint8Array): Promise<void> {
   await runWriteTx((store) => {
@@ -103,7 +116,49 @@ export async function clearSavedState(): Promise<void> {
 }
 
 export async function clearAllSaved(): Promise<void> {
-  await runWriteTx((store) => {
-    store.clear();
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE, SLOTS_STORE], "readwrite");
+    tx.objectStore(STORE).clear();
+    tx.objectStore(SLOTS_STORE).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+  });
+}
+
+export async function listSaveSlots(): Promise<SaveSlot[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SLOTS_STORE, "readonly");
+    const req = tx.objectStore(SLOTS_STORE).getAll();
+    req.onsuccess = () => {
+      const slots = (req.result as SaveSlot[] | undefined) ?? [];
+      slots.sort((a, b) => b.savedAt - a.savedAt);
+      resolve(slots);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function putSaveSlot(slot: SaveSlot): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SLOTS_STORE, "readwrite");
+    tx.objectStore(SLOTS_STORE).put(slot);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+  });
+}
+
+export async function deleteSaveSlot(id: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SLOTS_STORE, "readwrite");
+    tx.objectStore(SLOTS_STORE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
   });
 }

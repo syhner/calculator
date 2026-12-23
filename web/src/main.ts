@@ -8,6 +8,10 @@ import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
 import { DebuggerPanel } from "./debugger";
 import { FilesModal, isRomFile } from "./files";
 import { LcdRenderer } from "./lcd";
+import { SerialLinkModal } from "./link";
+import { registerPwa } from "./pwa";
+import { ShortcutsModal } from "./shortcuts";
+import { SlotsModal } from "./slots";
 import {
   clearAllSaved,
   clearSavedState,
@@ -31,37 +35,29 @@ import {
 
 // Cap per-frame delta so backgrounded tabs don't cause giant catch-up bursts
 const MAX_FRAME_DT_MS = 50;
+// Wall-clock budget per animation frame in Max speed mode so the UI stays responsive
+const MAX_SPEED_BUDGET_MS = 12;
+
+type SpeedMode = 1 | 2 | 4 | "max";
+
+function formatFileTimestamp(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+declare global {
+  interface Window {
+    __fitCalculator?: () => void;
+  }
+}
 
 /** Scales the calculator shell proportionally to fill the available vertical workspace. */
 function fitCalculator() {
-  const workspace = document.querySelector<HTMLElement>(".workspace");
-  const stage = document.querySelector<HTMLElement>(".calc-stage");
-  const shell = document.getElementById("calc-shell");
-  if (!workspace || !stage || !shell) return;
-
-  const naturalW = shell.offsetWidth;
-  const naturalH = shell.offsetHeight;
-  if (naturalW === 0 || naturalH === 0) return;
-
-  const wsStyle = getComputedStyle(workspace);
-  const padX = Number.parseFloat(wsStyle.paddingLeft) + Number.parseFloat(wsStyle.paddingRight);
-  const padY = Number.parseFloat(wsStyle.paddingTop) + Number.parseFloat(wsStyle.paddingBottom);
-  const gap = Number.parseFloat(wsStyle.columnGap || wsStyle.gap) || 0;
-
-  const dbg = document.getElementById("debugger-panel");
-  const dbgOpen = dbg !== null && !dbg.classList.contains("hidden");
-  const dbgW = dbgOpen && workspace.clientWidth > 720 ? dbg.offsetWidth + gap : 0;
-
-  const availW = Math.max(120, workspace.clientWidth - padX - dbgW);
-  const availH = Math.max(120, workspace.clientHeight - padY);
-
-  const scale = Math.min(availH / naturalH, availW / naturalW);
-  shell.style.transform = `scale(${scale})`;
-  stage.style.width = `${Math.round(naturalW * scale)}px`;
-  stage.style.height = `${Math.round(naturalH * scale)}px`;
+  window.__fitCalculator?.();
 }
 
 fitCalculator();
+registerPwa();
 
 async function main() {
   await initWasm();
@@ -75,6 +71,9 @@ async function main() {
   const dbgPanelEl = document.getElementById("debugger-panel") as HTMLElement;
   const usbModal = document.getElementById("usb-modal") as HTMLDialogElement;
   const filesModalEl = document.getElementById("files-modal") as HTMLDialogElement;
+  const slotsModalEl = document.getElementById("slots-modal") as HTMLDialogElement;
+  const shortcutsModalEl = document.getElementById("shortcuts-modal") as HTMLDialogElement;
+  const linkModalEl = document.getElementById("link-modal") as HTMLDialogElement;
   const toastEl = document.getElementById("toast") as HTMLElement;
 
   let toastTimer = 0;
@@ -90,6 +89,7 @@ async function main() {
 
   const lcd = new LcdRenderer(canvas);
   let paused = false;
+  let speedMode: SpeedMode = 1;
   let lastEffectiveBacklight = false;
   let currentRomName = "rom.bin";
 
@@ -162,7 +162,26 @@ async function main() {
     },
     ac.signal,
   );
+  const slotsModal = new SlotsModal(
+    slotsModalEl,
+    emu,
+    {
+      getRomName: () => (emu.is_using_test_rom() ? "Test ROM" : currentRomName),
+      captureThumbnail: () => lcd.captureThumbnailDataUrl(),
+      syncRtc: syncRtcFromHost,
+      resetLcdHistory: () => lcd.resetHistory(),
+      refreshLcd: (force) => refreshLcd(force, false),
+      syncBacklight: (force) => syncBacklight(force),
+      onMachineReset: () => dbgPanel.onMachineReset(),
+      persistAutoSave: () => persistMachineIfUserRom(false),
+      showToast,
+    },
+    ac.signal,
+  );
+  const shortcutsModal = new ShortcutsModal(shortcutsModalEl, ac.signal);
+  const serialLinkModal = new SerialLinkModal(linkModalEl, emu, ac.signal);
   const keyButtons = new Map<string, HTMLButtonElement>();
+  const activePointerKeys = new Set<string>();
   for (const k of ALL_KEYS) {
     const btn = document.querySelector<HTMLButtonElement>(`[data-key-id="${k.id}"]`);
     if (!btn) continue;
@@ -171,10 +190,12 @@ async function main() {
       e.preventDefault();
       btn.setPointerCapture(e.pointerId);
       btn.classList.add("pressed");
+      activePointerKeys.add(k.id);
       emu.set_key(k.row, k.col, true);
     };
     const release = () => {
       btn.classList.remove("pressed");
+      activePointerKeys.delete(k.id);
       emu.set_key(k.row, k.col, false);
     };
 
@@ -188,37 +209,76 @@ async function main() {
   const pcKeyMap = buildPcKeyMap();
   const activePcKeys = new Map<string, CalcKey>();
 
-  window.addEventListener("keydown", (e) => {
-    if (
-      usbModal.open ||
-      filesModalEl.open ||
-      document.activeElement instanceof HTMLInputElement ||
-      document.activeElement instanceof HTMLSelectElement
-    ) {
-      return;
-    }
-    const mapped = pcKeyMap.get(e.key);
-    if (!mapped) return;
-    e.preventDefault();
-    if (e.repeat) return;
-    activePcKeys.set(e.key, mapped);
-    emu.set_key(mapped.row, mapped.col, true);
-    keyButtons.get(mapped.id)?.classList.add("pressed");
-  });
+  const isTypingInField = (): boolean => {
+    const el = document.activeElement;
+    return (
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      el instanceof HTMLSelectElement ||
+      (el instanceof HTMLElement && el.isContentEditable)
+    );
+  };
 
-  window.addEventListener("keyup", (e) => {
-    const mapped = activePcKeys.get(e.key);
-    if (!mapped) return;
-    activePcKeys.delete(e.key);
-    emu.set_key(mapped.row, mapped.col, false);
-    keyButtons.get(mapped.id)?.classList.remove("pressed");
-  });
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingInField()) {
+        if (shortcutsModalEl.open) {
+          e.preventDefault();
+          shortcutsModalEl.close();
+          return;
+        }
+        if (!usbModal.open && !filesModalEl.open && !slotsModalEl.open && !linkModalEl.open) {
+          e.preventDefault();
+          setLoadRomMenuOpen(false);
+          shortcutsModal.open();
+          return;
+        }
+      }
 
-  window.addEventListener("blur", () => {
-    emu.clear_keys();
-    for (const btn of keyButtons.values()) btn.classList.remove("pressed");
-    activePcKeys.clear();
-  });
+      if (
+        usbModal.open ||
+        filesModalEl.open ||
+        slotsModalEl.open ||
+        shortcutsModalEl.open ||
+        linkModalEl.open ||
+        isTypingInField()
+      ) {
+        return;
+      }
+      const mapped = pcKeyMap.get(e.key);
+      if (!mapped) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      activePcKeys.set(e.key, mapped);
+      emu.set_key(mapped.row, mapped.col, true);
+      keyButtons.get(mapped.id)?.classList.add("pressed");
+    },
+    { signal: ac.signal },
+  );
+
+  window.addEventListener(
+    "keyup",
+    (e) => {
+      const mapped = activePcKeys.get(e.key);
+      if (!mapped) return;
+      activePcKeys.delete(e.key);
+      emu.set_key(mapped.row, mapped.col, false);
+      keyButtons.get(mapped.id)?.classList.remove("pressed");
+    },
+    { signal: ac.signal },
+  );
+
+  window.addEventListener(
+    "blur",
+    () => {
+      emu.clear_keys();
+      for (const btn of keyButtons.values()) btn.classList.remove("pressed");
+      activePcKeys.clear();
+      activePointerKeys.clear();
+    },
+    { signal: ac.signal },
+  );
 
   // ROM loading (file picker, drag-and-drop, and USB extraction)
   async function loadRomBytes(name: string, bytes: Uint8Array) {
@@ -230,7 +290,8 @@ async function main() {
     await runExclusiveStorageOp(() => replaceRom(name, bytes)).catch((err) =>
       console.warn(err),
     );
-    refreshLcd(true);
+    lcd.resetHistory();
+    refreshLcd(true, false);
     dbgPanel.onMachineReset();
   }
 
@@ -257,7 +318,9 @@ async function main() {
     calcShell.classList.remove("drop-target");
     const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
     if (files.length === 0) return;
-    if (files.length === 1 && isRomFile(files[0])) {
+    if (files.length === 1 && /\.shstate$/i.test(files[0].name)) {
+      void slotsModal.importStateFile(files[0]);
+    } else if (files.length === 1 && isRomFile(files[0])) {
       void loadRomFile(files[0]);
     } else {
       void filesModal.installFiles(files, true);
@@ -313,23 +376,33 @@ async function main() {
     syncRtcFromHost();
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
-    refreshLcd(true);
+    lcd.resetHistory();
+    refreshLcd(true, false);
     dbgPanel.onMachineReset();
   });
 
   document.getElementById("btn-save-state")!.addEventListener("click", async () => {
     setLoadRomMenuOpen(false);
     await persistMachineIfUserRom(true);
+    showToast("Saved current state", "ok");
+  });
+
+  document.getElementById("btn-save-slots")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    slotsModal.open();
   });
 
   document.getElementById("btn-clear-storage")!.addEventListener("click", async () => {
     setLoadRomMenuOpen(false);
-    if (!window.confirm("Clear saved ROM, flash, and savestate from this browser?")) return;
+    if (!window.confirm("Clear saved ROM, flash, savestate, and all save slots from this browser?")) {
+      return;
+    }
     emu.load_test_rom();
     syncRtcFromHost();
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
-    refreshLcd(true);
+    lcd.resetHistory();
+    refreshLcd(true, false);
     dbgPanel.onMachineReset();
     await runExclusiveStorageOp(() => clearAllSaved()).catch((err) => console.warn(err));
   });
@@ -608,8 +681,83 @@ async function main() {
     emu.reset();
     syncRtcFromHost();
     void runExclusiveStorageOp(() => clearSavedState()).catch(() => {});
-    refreshLcd(true);
+    lcd.resetHistory();
+    refreshLcd(true, false);
     dbgPanel.onMachineReset();
+  });
+
+  // Speed selector (1×, 2×, 4×, Max)
+  const speedButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("#speed-control .seg-btn"),
+  );
+  for (const btn of speedButtons) {
+    btn.addEventListener("click", () => {
+      const raw = btn.dataset.speed;
+      speedMode = raw === "max" ? "max" : ((Number(raw) || 1) as 1 | 2 | 4);
+      for (const other of speedButtons) {
+        other.classList.toggle("active", other === btn);
+      }
+    });
+  }
+
+  // Grayscale LCD frame-blending toggle
+  const btnGrayscale = document.getElementById("btn-grayscale") as HTMLButtonElement;
+  const syncGrayscaleUi = () => {
+    const enabled = lcd.getMode() === "grayscale";
+    btnGrayscale.classList.toggle("active", enabled);
+    btnGrayscale.setAttribute("aria-pressed", String(enabled));
+  };
+  syncGrayscaleUi();
+  btnGrayscale.addEventListener("click", () => {
+    const next = lcd.getMode() === "grayscale" ? "crisp" : "grayscale";
+    lcd.setMode(next);
+    syncGrayscaleUi();
+    refreshLcd(true, false);
+    showToast(
+      next === "grayscale" ? "Grayscale LCD blending enabled" : "Crisp monochrome LCD enabled",
+      "ok",
+    );
+  });
+
+  // One-click LCD screenshot (Shift+click copies PNG to clipboard)
+  document.getElementById("btn-screenshot")!.addEventListener("click", async (e) => {
+    try {
+      const blob = await lcd.capturePngBlob();
+      if (e.shiftKey) {
+        if (typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function") {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          showToast("Copied LCD screenshot to clipboard", "ok");
+        } else {
+          showToast("Clipboard image copy is unavailable in this browser", "error");
+        }
+        return;
+      }
+      const filename = `sh7305-lcd-${formatFileTimestamp()}.png`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`Saved ${filename} (Shift+click to copy)`, "ok");
+    } catch (err) {
+      showToast(`Screenshot failed: ${String(err)}`, "error");
+    }
+  });
+
+  // Virtual 3-pin serial link (SCIF0) modal
+  const btnLink = document.getElementById("btn-link") as HTMLButtonElement;
+  btnLink.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    serialLinkModal.open();
+  });
+
+  // Keyboard shortcuts cheat sheet
+  document.getElementById("btn-shortcuts")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    shortcutsModal.open();
   });
 
   document.getElementById("btn-debug-toggle")!.addEventListener("click", (e) => {
@@ -617,6 +765,7 @@ async function main() {
     dbgPanel.setVisible(nextVisible);
     (e.currentTarget as HTMLButtonElement).classList.toggle("active", nextVisible);
     fitCalculator();
+registerPwa();
   });
 
   // Serialize IndexedDB writes and pair savestate + dirty NOR flash (`fls0`) in one transaction.
@@ -692,14 +841,15 @@ async function main() {
       lastEffectiveBacklight = effective;
       lcd.setBacklight(effective);
       lcdBezel.classList.toggle("backlit", effective);
-      refreshLcd(true);
+      refreshLcd(true, false);
     }
   }
 
-  function refreshLcd(force = false) {
-    if (!force && !emu.take_lcd_dirty()) return;
+  function refreshLcd(force = false, sample = true) {
+    const dirty = emu.take_lcd_dirty();
+    if (!force && !dirty) return;
     const fb = emu.framebuffer();
-    const bgCss = lcd.render(fb, emu.is_lcd_on(), emu.lcd_contrast());
+    const bgCss = lcd.render(fb, emu.is_lcd_on(), emu.lcd_contrast(), sample);
     lcdBezel.style.setProperty("--lcd-bg", bgCss);
   }
 
@@ -714,18 +864,40 @@ async function main() {
     lastFrameTime = now;
 
     if (!paused) {
-      const cycles = Math.round((dtMs / 1000) * emu.cpu_hz());
-      if (cycles > 0) {
-        const stopReason = emu.step_cycles_debug(cycles);
-        if (stopReason) {
-          dbgPanel.notifyStop(stopReason);
+      // Pace down while a key is physically held in high-speed modes so a normal
+      // tap does not trigger Casio OS key auto-repeat across menus.
+      const keyHeld = activePcKeys.size > 0 || activePointerKeys.size > 0;
+      if (speedMode === "max" && !keyHeld) {
+        const deadline = performance.now() + MAX_SPEED_BUDGET_MS;
+        const chunkCycles = Math.max(10_000, Math.round((4 / 1000) * emu.cpu_hz()));
+        do {
+          const stopReason = emu.step_cycles_debug(chunkCycles);
+          if (stopReason) {
+            dbgPanel.notifyStop(stopReason);
+            break;
+          }
+        } while (!paused && performance.now() < deadline);
+      } else {
+        const effectiveSpeed =
+          speedMode === "max" ? 1 : keyHeld && speedMode > 2 ? 2 : speedMode;
+        const cycles = Math.round((dtMs / 1000) * emu.cpu_hz() * effectiveSpeed);
+        if (cycles > 0) {
+          const stopReason = emu.step_cycles_debug(cycles);
+          if (stopReason) {
+            dbgPanel.notifyStop(stopReason);
+          }
         }
       }
       syncBacklight(false);
-      refreshLcd(false);
+      refreshLcd(lcd.getMode() === "grayscale", true);
+      serialLinkModal.tick();
+      btnLink.classList.toggle("active", serialLinkModal.isLinked());
       if (dbgPanel.isVisible() && frameCount % 6 === 0) {
         dbgPanel.refresh(false);
       }
+    } else {
+      serialLinkModal.tick();
+      btnLink.classList.toggle("active", serialLinkModal.isLinked());
     }
     frameCount++;
     rafId = requestAnimationFrame(frame);
@@ -736,6 +908,7 @@ async function main() {
   if (workspace) resizeObserver.observe(workspace);
   void document.fonts?.ready.then(() => fitCalculator());
   fitCalculator();
+registerPwa();
 
   // Prevent duplicate animation loops and key listeners during Vite HMR
   const hot = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;

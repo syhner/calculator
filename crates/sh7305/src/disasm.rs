@@ -37,7 +37,8 @@ pub fn is_delayed_branch(op: u16) -> bool {
 pub fn call_return_offset(op: u16) -> Option<u32> {
     if (op >> 12) == 0xB // bsr
         || (op & 0xF0FF) == 0x0003 // bsrf
-        || (op & 0xF0FF) == 0x400B // jsr
+        || (op & 0xF0FF) == 0x400B
+    // jsr
     {
         Some(4)
     } else if (op >> 8) == 0xC3 {
