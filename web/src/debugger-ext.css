@@ -263,3 +263,28 @@
   background: rgba(34, 197, 94, 0.2);
   color: #86efac;
 }
+
+/* Step Back / Time-Travel Rewind button */
+
+.dbg-step-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dbg-rewind-count {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+  font-variant-numeric: tabular-nums;
+}
+
+.dbg-step-back:disabled .dbg-rewind-count {
+  background: rgba(139, 149, 165, 0.15);
+  color: var(--muted);
+}

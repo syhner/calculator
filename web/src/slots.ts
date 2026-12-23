@@ -2,7 +2,7 @@
  * Named savestate slots modal and `.shstate` file export/import helpers.
  */
 
-import type { Emulator } from "./wasm/calculator_wasm";
+import type { EmuClient } from "./emu-client";
 import { deleteSaveSlot, listSaveSlots, putSaveSlot, type SaveSlot } from "./storage";
 
 export interface SlotsModalCallbacks {
@@ -68,7 +68,7 @@ function downloadBytes(filename: string, bytes: Uint8Array): void {
 
 export class SlotsModal {
   private dialog: HTMLDialogElement;
-  private emu: Emulator;
+  private emu: EmuClient;
   private cb: SlotsModalCallbacks;
 
   private form: HTMLFormElement;
@@ -78,7 +78,7 @@ export class SlotsModal {
 
   constructor(
     dialog: HTMLDialogElement,
-    emu: Emulator,
+    emu: EmuClient,
     callbacks: SlotsModalCallbacks,
     signal: AbortSignal,
   ) {
@@ -113,7 +113,7 @@ export class SlotsModal {
 
     dialog.querySelector<HTMLButtonElement>("#slots-export-btn")!.addEventListener(
       "click",
-      () => this.exportCurrentState(),
+      () => void this.exportCurrentState(),
       { signal },
     );
 
@@ -140,8 +140,18 @@ export class SlotsModal {
     void this.renderList();
   }
 
-  private applyStateBytes(bytes: Uint8Array, successMessage: string, errorMessage: string): boolean {
-    if (!this.emu.import_state(bytes)) {
+  private async applyStateBytes(
+    bytes: Uint8Array,
+    successMessage: string,
+    errorMessage: string,
+  ): Promise<boolean> {
+    let ok = false;
+    try {
+      ok = await this.emu.import_state(bytes);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
       this.cb.showToast(errorMessage, "error");
       return false;
     }
@@ -166,12 +176,13 @@ export class SlotsModal {
     const name = rawName || defaultName;
 
     try {
+      const state = await this.emu.export_state();
       const slot: SaveSlot = {
         id: generateSlotId(),
         name,
         savedAt: now,
         romName: this.cb.getRomName(),
-        state: this.emu.export_state(),
+        state,
         thumbnail: this.cb.captureThumbnail(),
       };
       await putSaveSlot(slot);
@@ -183,18 +194,22 @@ export class SlotsModal {
     }
   }
 
-  private exportCurrentState(): void {
-    const bytes = this.emu.export_state();
-    const stem = sanitizeFilename(this.cb.getRomName());
-    const filename = `${stem}-${formatFileStamp()}.shstate`;
-    downloadBytes(filename, bytes);
-    this.cb.showToast(`Exported ${filename}`, "ok");
+  private async exportCurrentState(): Promise<void> {
+    try {
+      const bytes = await this.emu.export_state();
+      const stem = sanitizeFilename(this.cb.getRomName());
+      const filename = `${stem}-${formatFileStamp()}.shstate`;
+      downloadBytes(filename, bytes);
+      this.cb.showToast(`Exported ${filename}`, "ok");
+    } catch (err) {
+      this.cb.showToast(`Failed to export state: ${String(err)}`, "error");
+    }
   }
 
   async importStateFile(file: File): Promise<void> {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const ok = this.applyStateBytes(
+      const ok = await this.applyStateBytes(
         bytes,
         `Imported ${file.name}`,
         `Could not import ${file.name} (invalid or incompatible savestate)`,
@@ -279,8 +294,8 @@ export class SlotsModal {
       loadBtn.type = "button";
       loadBtn.className = "btn sm primary";
       loadBtn.textContent = "Load";
-      loadBtn.addEventListener("click", () => {
-        const ok = this.applyStateBytes(
+      loadBtn.addEventListener("click", async () => {
+        const ok = await this.applyStateBytes(
           slot.state,
           `Loaded slot "${slot.name}"`,
           `Could not load "${slot.name}" (incompatible ROM or savestate format)`,

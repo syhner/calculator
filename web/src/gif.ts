@@ -484,7 +484,14 @@ export class GifRecorder {
     return "captured";
   }
 
-  stop(now = performance.now()): GifRecordingResult | null {
+  stopRaw(now = performance.now()): {
+    frames: CapturedGifFrame[];
+    endTimeMs: number;
+    durationMs: number;
+    scale: number;
+    width: number;
+    height: number;
+  } | null {
     if (!this.recording) return null;
     const captured = this.frames;
     const startMs = this.startMs;
@@ -494,15 +501,28 @@ export class GifRecorder {
     this.lastCaptureMs = 0;
 
     if (captured.length === 0) return null;
-    const bytes = encodeGif(captured, now, this.scale);
+    return {
+      frames: captured,
+      endTimeMs: now,
+      durationMs: Math.max(MIN_DELAY_CS * 10, now - startMs),
+      scale: this.scale,
+      width: captured[0].width * this.scale,
+      height: captured[0].height * this.scale,
+    };
+  }
+
+  stop(now = performance.now()): GifRecordingResult | null {
+    const raw = this.stopRaw(now);
+    if (!raw) return null;
+    const bytes = encodeGif(raw.frames, raw.endTimeMs, raw.scale);
     const blob = new Blob([bytes as BlobPart], { type: "image/gif" });
     return {
       blob,
       bytes,
-      frameCount: captured.length,
-      durationMs: Math.max(MIN_DELAY_CS * 10, now - startMs),
-      width: captured[0].width * this.scale,
-      height: captured[0].height * this.scale,
+      frameCount: raw.frames.length,
+      durationMs: raw.durationMs,
+      width: raw.width,
+      height: raw.height,
     };
   }
 }

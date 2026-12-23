@@ -26,6 +26,9 @@ export default defineConfig({
       allow: [".."],
     },
   },
+  worker: {
+    format: "es",
+  },
   build: {
     target: "es2022",
   },

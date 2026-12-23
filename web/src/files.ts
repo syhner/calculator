@@ -1,9 +1,9 @@
 /**
- * Storage Memory (`fls0`) file manager modal and `.g1a`/`.g1m` drop helpers.
+ * Calculator Memory modal: Storage Memory (`fls0`) file manager, Casio BASIC editor,
+ * `.g1a`/`.g1m` drop helpers, and live Direct Main Memory (`MCS`) inspector & `.g1m` exporter.
  */
 
-import * as wasmMod from "./wasm/calculator_wasm";
-import type { Emulator } from "./wasm/calculator_wasm";
+import type { EmuClient } from "./emu-client";
 import "./basic-editor.css";
 
 export interface G1mProgramInfo {
@@ -12,34 +12,6 @@ export interface G1mProgramInfo {
   password_protected: boolean;
   base_mode: boolean;
   source: string;
-}
-
-interface BasicWasmApi {
-  g1m_list_programs_json?: (g1m: Uint8Array) => string;
-  g1m_extract_program?: (g1m: Uint8Array, progName: string) => string;
-  g1m_build_program?: (progName: string, source: string) => Uint8Array;
-  g1m_replace_program?: (g1m: Uint8Array, progName: string, source: string) => Uint8Array;
-}
-
-const basicWasm = wasmMod as unknown as BasicWasmApi;
-
-function requireBasicWasm(): Required<BasicWasmApi> {
-  const { g1m_list_programs_json, g1m_extract_program, g1m_build_program, g1m_replace_program } =
-    basicWasm;
-  if (
-    !g1m_list_programs_json ||
-    !g1m_extract_program ||
-    !g1m_build_program ||
-    !g1m_replace_program
-  ) {
-    throw new Error("Casio BASIC WASM bindings are not available yet (rebuild WASM first).");
-  }
-  return {
-    g1m_list_programs_json,
-    g1m_extract_program,
-    g1m_build_program,
-    g1m_replace_program,
-  };
 }
 
 const DEFAULT_BASIC_TEMPLATE = `ClrText
@@ -100,6 +72,41 @@ export interface Fls0Listing {
   files: Fls0FileInfo[];
 }
 
+export type MainMemItemKind =
+  | "program"
+  | "list"
+  | "matrix"
+  | "alpha_var"
+  | "vwin"
+  | "ydata"
+  | "picture"
+  | "capture"
+  | "stat"
+  | "equation"
+  | "other";
+
+export interface MainMemEntry {
+  dir: string;
+  name: string;
+  kind: MainMemItemKind;
+  type_tag: number;
+  size: number;
+  ram_addr: number;
+  dimensions: [number, number] | null;
+  preview: string | null;
+}
+
+export interface MainMemListing {
+  found: boolean;
+  mcs_base: number;
+  dir_table_addr: number;
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  directories: string[];
+  items: MainMemEntry[];
+}
+
 export interface InstallResult {
   filename: string;
   kind: "g1a" | "g1m" | "file";
@@ -118,6 +125,48 @@ export interface FilesModalCallbacks {
   showToast: (message: string, variant?: "ok" | "error") => void;
 }
 
+type MemoryTab = "fls0" | "mainmem";
+type MainMemCategory = "all" | "program" | "list" | "matrix" | "other";
+
+const MM_CATEGORIES: Array<{ id: MainMemCategory; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "program", label: "Programs" },
+  { id: "list", label: "Lists" },
+  { id: "matrix", label: "Matrices" },
+  { id: "other", label: "Other" },
+];
+
+const MM_KIND_LABEL: Record<MainMemItemKind, string> = {
+  program: "PROGRAM",
+  list: "LIST",
+  matrix: "MATRIX",
+  alpha_var: "ALPHA",
+  vwin: "V-WIN",
+  ydata: "Y-DATA",
+  picture: "PICT",
+  capture: "CAPTURE",
+  stat: "STAT",
+  equation: "EQUATION",
+  other: "OTHER",
+};
+
+const MM_KIND_ORDER: Record<MainMemItemKind, number> = {
+  program: 0,
+  list: 1,
+  matrix: 2,
+  alpha_var: 3,
+  vwin: 4,
+  ydata: 5,
+  picture: 6,
+  capture: 7,
+  equation: 8,
+  stat: 9,
+  other: 10,
+};
+
+const MM_UNAVAILABLE_MSG =
+  "Load a Casio ROM and boot to Main Menu to inspect live Main Memory (MCS) in RAM.";
+
 const ROM_EXT_RE = /\.(rom|fls)$/i;
 const CASIO_FILE_EXT_RE = /\.(g1a|g2a|g1m|g2m|g1r|g2r|g1e|g2e|g1s|g2s)$/i;
 
@@ -134,6 +183,58 @@ function formatSize(n: number): string {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${n} B`;
+}
+
+function formatRamAddr(addr: number): string {
+  const hex = (addr >>> 0).toString(16).toUpperCase().padStart(8, "0");
+  return `0x${hex.slice(0, 4)}_${hex.slice(4)}`;
+}
+
+function sanitizeExportFilename(name: string): string {
+  const cleaned = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+  return cleaned || "ITEM";
+}
+
+function mainMemCategoryFor(kind: MainMemItemKind): Exclude<MainMemCategory, "all"> {
+  if (kind === "program") return "program";
+  if (kind === "list") return "list";
+  if (kind === "matrix") return "matrix";
+  return "other";
+}
+
+function formatDimensions(item: MainMemEntry): string | null {
+  if (!item.dimensions) return null;
+  const [rows, cols] = item.dimensions;
+  if (item.kind === "list") {
+    return `${rows} ${rows === 1 ? "item" : "items"}`;
+  }
+  return `${rows}×${cols}`;
+}
+
+function formatMainMemPreview(item: MainMemEntry): string | null {
+  if (item.preview === null || item.preview.length === 0) return null;
+  if (item.kind === "matrix" && item.preview.startsWith("[[")) {
+    return item.preview.replace(/\], \[/g, "],\n [");
+  }
+  return item.preview;
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) {
+    throw new Error("Clipboard write is not supported in this browser.");
+  }
 }
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
@@ -206,9 +307,18 @@ function errorMessage(err: unknown): string {
 
 export class FilesModal {
   private dialog: HTMLDialogElement;
-  private emu: Emulator;
+  private emu: EmuClient;
   private cb: FilesModalCallbacks;
 
+  private titleEl: HTMLElement | null;
+  private footerHintEl: HTMLElement | null;
+  private tabFlsBtn: HTMLButtonElement;
+  private tabMmBtn: HTMLButtonElement;
+  private flsPane: HTMLElement;
+  private mmPane: HTMLElement;
+  private activeTab: MemoryTab = "fls0";
+
+  // Storage Memory (fls0) elements
   private testRomBanner: HTMLElement;
   private storageStats: HTMLElement;
   private barUsed: HTMLElement;
@@ -220,6 +330,21 @@ export class FilesModal {
   private statusBanner: HTMLElement;
   private btnInstall: HTMLButtonElement;
   private btnNewBasic: HTMLButtonElement;
+  private flsRefreshSeq = 0;
+
+  // Main Memory (MCS) elements & state
+  private mmWarnBanner: HTMLElement;
+  private mmStatsEl: HTMLElement;
+  private mmBarUsed: HTMLElement;
+  private mmBtnRefresh: HTMLButtonElement;
+  private mmBtnExportAll: HTMLButtonElement;
+  private mmFilterBar: HTMLElement;
+  private mmFilterBtns = new Map<MainMemCategory, HTMLButtonElement>();
+  private mmStatusBanner: HTMLElement;
+  private mmListEl: HTMLElement;
+  private mmFilter: MainMemCategory = "all";
+  private mmListing: MainMemListing | null = null;
+  private mmRefreshSeq = 0;
 
   // Casio BASIC editor dialog state
   private basicDialog: HTMLDialogElement;
@@ -245,13 +370,16 @@ export class FilesModal {
 
   constructor(
     dialog: HTMLDialogElement,
-    emu: Emulator,
-    cb: FilesModalCallbacks,
+    emu: EmuClient,
+    callbacks: FilesModalCallbacks,
     signal: AbortSignal,
   ) {
     this.dialog = dialog;
     this.emu = emu;
-    this.cb = cb;
+    this.cb = callbacks;
+
+    this.titleEl = dialog.querySelector("#files-modal-title");
+    this.footerHintEl = dialog.querySelector(".fls-footer-hint");
 
     this.testRomBanner = dialog.querySelector("#fls-test-rom-warn")!;
     this.storageStats = dialog.querySelector("#fls-storage-stats")!;
@@ -263,6 +391,54 @@ export class FilesModal {
     this.listEl = dialog.querySelector("#fls-file-list")!;
     this.statusBanner = dialog.querySelector("#fls-status")!;
     this.btnInstall = dialog.querySelector("#fls-install-btn")!;
+
+    // Inject segmented Memory tab switcher + Main Memory (MCS) inspector pane inside .modal-body
+    const modalBody = dialog.querySelector(".modal-body")!;
+    const existingFlsNodes = Array.from(modalBody.childNodes);
+
+    const tabs = document.createElement("div");
+    tabs.className = "mem-tabs";
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Calculator memory regions");
+
+    this.tabFlsBtn = document.createElement("button");
+    this.tabFlsBtn.type = "button";
+    this.tabFlsBtn.className = "mem-tab-btn active";
+    this.tabFlsBtn.setAttribute("role", "tab");
+    this.tabFlsBtn.setAttribute("aria-selected", "true");
+    this.tabFlsBtn.innerHTML = `Storage Memory <code>fls0</code>`;
+
+    this.tabMmBtn = document.createElement("button");
+    this.tabMmBtn.type = "button";
+    this.tabMmBtn.className = "mem-tab-btn";
+    this.tabMmBtn.setAttribute("role", "tab");
+    this.tabMmBtn.setAttribute("aria-selected", "false");
+    this.tabMmBtn.innerHTML = `Main Memory <code>MCS</code>`;
+
+    tabs.append(this.tabFlsBtn, this.tabMmBtn);
+
+    this.flsPane = document.createElement("div");
+    this.flsPane.className = "mem-pane";
+    this.flsPane.setAttribute("role", "tabpanel");
+    for (const node of existingFlsNodes) {
+      this.flsPane.appendChild(node);
+    }
+
+    const mmBuilt = this.buildMainMemPane(signal);
+    this.mmPane = mmBuilt.pane;
+    this.mmWarnBanner = mmBuilt.warnBanner;
+    this.mmStatsEl = mmBuilt.statsEl;
+    this.mmBarUsed = mmBuilt.barUsed;
+    this.mmBtnRefresh = mmBuilt.btnRefresh;
+    this.mmBtnExportAll = mmBuilt.btnExportAll;
+    this.mmFilterBar = mmBuilt.filterBar;
+    this.mmStatusBanner = mmBuilt.statusBanner;
+    this.mmListEl = mmBuilt.listEl;
+
+    modalBody.append(tabs, this.flsPane, this.mmPane);
+
+    this.tabFlsBtn.addEventListener("click", () => this.setActiveTab("fls0"), { signal });
+    this.tabMmBtn.addEventListener("click", () => this.setActiveTab("mainmem"), { signal });
 
     // Inject "+ New BASIC" button into Files modal toolbar without editing index.html
     this.btnNewBasic = document.createElement("button");
@@ -298,7 +474,7 @@ export class FilesModal {
     dialog.querySelector("#fls-done")!.addEventListener("click", close, { signal });
 
     const openPicker = () => {
-      if (this.emu.is_using_test_rom()) return;
+      if (this.emu.isUsingTestRom()) return;
       this.fileInput.click();
     };
     this.btnInstall.addEventListener("click", openPicker, { signal });
@@ -328,7 +504,7 @@ export class FilesModal {
       "dragover",
       (e) => {
         e.preventDefault();
-        if (!this.emu.is_using_test_rom()) {
+        if (!this.emu.isUsingTestRom()) {
           this.dropzone.classList.add("drag-over");
         }
       },
@@ -352,15 +528,18 @@ export class FilesModal {
 
     this.btnOptimize.addEventListener(
       "click",
-      () => {
-        if (this.emu.is_using_test_rom()) return;
+      async () => {
+        if (this.emu.isUsingTestRom()) return;
+        this.btnOptimize.disabled = true;
         try {
-          this.emu.fls0_optimize();
+          await this.emu.fls0_optimize();
           this.setBanner("Storage Memory optimized and deleted space reclaimed.", "ok");
-          this.refresh();
+          await this.refresh();
           void this.cb.persistFlash();
         } catch (err) {
           this.setBanner(errorMessage(err), "error");
+        } finally {
+          this.btnOptimize.disabled = false;
         }
       },
       { signal },
@@ -369,8 +548,417 @@ export class FilesModal {
 
   open(): void {
     this.clearBanner();
-    this.refresh();
+    this.clearMainMemBanner();
+    if (this.activeTab === "mainmem") {
+      void this.refreshMainMem();
+    } else {
+      void this.refresh();
+    }
     this.dialog.showModal();
+  }
+
+  private setActiveTab(tab: MemoryTab): void {
+    this.activeTab = tab;
+    const isFls = tab === "fls0";
+
+    this.tabFlsBtn.classList.toggle("active", isFls);
+    this.tabFlsBtn.setAttribute("aria-selected", String(isFls));
+    this.tabMmBtn.classList.toggle("active", !isFls);
+    this.tabMmBtn.setAttribute("aria-selected", String(!isFls));
+
+    this.flsPane.classList.toggle("hidden", !isFls);
+    this.mmPane.classList.toggle("hidden", isFls);
+    this.btnInstall.classList.toggle("hidden", !isFls);
+    this.btnNewBasic.classList.toggle("hidden", !isFls);
+
+    if (this.titleEl) {
+      this.titleEl.innerHTML = isFls
+        ? "Storage Memory (<code>fls0</code>)"
+        : "Main Memory (<code>MCS</code>)";
+    }
+    if (this.footerHintEl) {
+      this.footerHintEl.innerHTML = isFls
+        ? "Tip: drop <code>.g1a</code> or <code>.g1m</code> onto the calculator to install &amp; run"
+        : "Live read-only snapshot of Casio Main Memory (<code>MCS</code>) in RAM";
+    }
+
+    if (isFls) {
+      void this.refresh();
+    } else {
+      void this.refreshMainMem();
+    }
+  }
+
+  private buildMainMemPane(signal: AbortSignal) {
+    const pane = document.createElement("div");
+    pane.className = "mem-pane mm-pane hidden";
+    pane.setAttribute("role", "tabpanel");
+
+    const warnBanner = document.createElement("div");
+    warnBanner.className = "usb-banner warn hidden";
+    warnBanner.textContent = MM_UNAVAILABLE_MSG;
+
+    const summaryBox = document.createElement("div");
+    summaryBox.className = "fls-storage-box mm-summary-box";
+
+    const topRow = document.createElement("div");
+    topRow.className = "mm-summary-row";
+
+    const statsEl = document.createElement("span");
+    statsEl.className = "fls-stats mm-stats";
+    statsEl.textContent = "Inspecting Main Memory…";
+
+    const summaryActions = document.createElement("div");
+    summaryActions.className = "mm-summary-actions";
+
+    const btnRefresh = document.createElement("button");
+    btnRefresh.type = "button";
+    btnRefresh.className = "btn sm";
+    btnRefresh.textContent = "Refresh";
+    btnRefresh.title = "Re-scan live Main Memory (MCS) in SH7305 RAM";
+
+    const btnExportAll = document.createElement("button");
+    btnExportAll.type = "button";
+    btnExportAll.className = "btn sm primary";
+    btnExportAll.textContent = "Export All (.g1m)";
+    btnExportAll.title = "Export all Main Memory items into mainmem-backup.g1m";
+    btnExportAll.disabled = true;
+
+    summaryActions.append(btnRefresh, btnExportAll);
+    topRow.append(statsEl, summaryActions);
+
+    const bar = document.createElement("div");
+    bar.className = "fls-bar";
+    bar.setAttribute("aria-label", "Main Memory usage");
+    const barUsed = document.createElement("div");
+    barUsed.className = "mm-bar-used";
+    bar.appendChild(barUsed);
+
+    summaryBox.append(topRow, bar);
+
+    const filterBar = document.createElement("div");
+    filterBar.className = "mm-filter-bar";
+    filterBar.setAttribute("role", "group");
+    filterBar.setAttribute("aria-label", "Filter Main Memory items by category");
+
+    for (const cat of MM_CATEGORIES) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `mm-chip${cat.id === "all" ? " active" : ""}`;
+      btn.dataset.category = cat.id;
+      btn.textContent = `${cat.label} (0)`;
+      btn.addEventListener(
+        "click",
+        () => {
+          if (this.mmFilter === cat.id) return;
+          this.mmFilter = cat.id;
+          this.renderMainMemItems();
+        },
+        { signal },
+      );
+      this.mmFilterBtns.set(cat.id, btn);
+      filterBar.appendChild(btn);
+    }
+
+    const statusBanner = document.createElement("div");
+    statusBanner.className = "usb-banner hidden";
+
+    const listEl = document.createElement("div");
+    listEl.className = "mm-item-list";
+
+    pane.append(warnBanner, summaryBox, filterBar, statusBanner, listEl);
+
+    btnRefresh.addEventListener("click", () => void this.refreshMainMem(), { signal });
+    btnExportAll.addEventListener("click", () => void this.exportAllMainMem(), { signal });
+
+    return {
+      pane,
+      warnBanner,
+      statsEl,
+      barUsed,
+      btnRefresh,
+      btnExportAll,
+      filterBar,
+      statusBanner,
+      listEl,
+    };
+  }
+
+  private clearMainMemBanner(): void {
+    this.mmStatusBanner.classList.add("hidden");
+    this.mmStatusBanner.classList.remove("ok", "error");
+    this.mmStatusBanner.textContent = "";
+  }
+
+  private setMainMemBanner(msg: string, variant: "ok" | "error"): void {
+    this.mmStatusBanner.textContent = msg;
+    this.mmStatusBanner.classList.remove("hidden", "ok", "error");
+    this.mmStatusBanner.classList.add(variant);
+  }
+
+  private async exportAllMainMem(): Promise<void> {
+    this.clearMainMemBanner();
+    this.mmBtnExportAll.disabled = true;
+    try {
+      const bytes = await this.emu.mainmem_export_all_g1m();
+      const filename = "mainmem-backup.g1m";
+      triggerDownload(filename, bytes);
+      const msg = `Exported ${filename} (${formatSize(bytes.length)})`;
+      this.setMainMemBanner(msg, "ok");
+      this.cb.showToast(msg, "ok");
+    } catch (err) {
+      const msg = errorMessage(err);
+      this.setMainMemBanner(msg, "error");
+      this.cb.showToast(msg, "error");
+    } finally {
+      const hasExportable =
+        this.mmListing?.found === true && this.mmListing.items.some((it) => it.size > 0);
+      this.mmBtnExportAll.disabled = !hasExportable;
+    }
+  }
+
+  private async refreshMainMem(): Promise<void> {
+    const seq = ++this.mmRefreshSeq;
+    this.clearMainMemBanner();
+
+    if (this.emu.isUsingTestRom() || this.emu.isHleMode()) {
+      this.mmListing = null;
+      this.renderMainMemUnavailable();
+      return;
+    }
+
+    this.mmBtnRefresh.disabled = true;
+    try {
+      const raw = await this.emu.mainmem_list_json();
+      if (seq !== this.mmRefreshSeq) return;
+      const listing = JSON.parse(raw) as MainMemListing;
+      this.mmListing = listing;
+
+      if (!listing.found) {
+        this.renderMainMemUnavailable();
+        return;
+      }
+
+      this.mmWarnBanner.classList.add("hidden");
+      this.mmFilterBar.classList.remove("hidden");
+      this.mmListEl.classList.remove("hidden");
+
+      const total = Math.max(1, listing.total_bytes);
+      const usedPct = Math.min(100, (listing.used_bytes / total) * 100);
+      this.mmBarUsed.style.width = `${usedPct.toFixed(2)}%`;
+
+      const itemWord = listing.items.length === 1 ? "item" : "items";
+      this.mmStatsEl.textContent = `${formatSize(listing.used_bytes)} used · ${formatSize(listing.free_bytes)} free (${formatSize(listing.total_bytes)} total) · ${listing.items.length} ${itemWord}`;
+
+      const hasExportable = listing.items.some((it) => it.size > 0);
+      this.mmBtnExportAll.disabled = !hasExportable;
+
+      this.renderMainMemItems();
+    } catch (err) {
+      if (seq !== this.mmRefreshSeq) return;
+      this.mmListing = null;
+      this.mmBtnExportAll.disabled = true;
+      this.mmStatsEl.textContent = "Failed to inspect Main Memory";
+      this.mmBarUsed.style.width = "0%";
+      this.setMainMemBanner(errorMessage(err), "error");
+      this.mmListEl.innerHTML = "";
+    } finally {
+      if (seq === this.mmRefreshSeq) {
+        this.mmBtnRefresh.disabled = false;
+      }
+    }
+  }
+
+  private renderMainMemUnavailable(): void {
+    this.mmWarnBanner.textContent = MM_UNAVAILABLE_MSG;
+    this.mmWarnBanner.classList.remove("hidden");
+    this.mmStatsEl.textContent = "Main Memory (MCS) unavailable";
+    this.mmBarUsed.style.width = "0%";
+    this.mmBtnExportAll.disabled = true;
+    this.mmFilterBar.classList.add("hidden");
+    this.mmListEl.innerHTML = "";
+    this.mmListEl.classList.add("hidden");
+  }
+
+  private renderMainMemItems(): void {
+    const listing = this.mmListing;
+    if (!listing || !listing.found) {
+      this.renderMainMemUnavailable();
+      return;
+    }
+
+    const counts: Record<MainMemCategory, number> = {
+      all: listing.items.length,
+      program: 0,
+      list: 0,
+      matrix: 0,
+      other: 0,
+    };
+    for (const item of listing.items) {
+      counts[mainMemCategoryFor(item.kind)]++;
+    }
+
+    for (const cat of MM_CATEGORIES) {
+      const btn = this.mmFilterBtns.get(cat.id);
+      if (!btn) continue;
+      btn.classList.toggle("active", this.mmFilter === cat.id);
+      btn.textContent = "";
+      btn.append(document.createTextNode(cat.label));
+      const countSpan = document.createElement("span");
+      countSpan.className = "mm-chip-count";
+      countSpan.textContent = String(counts[cat.id]);
+      btn.appendChild(countSpan);
+    }
+
+    const filtered = listing.items.filter(
+      (item) => this.mmFilter === "all" || mainMemCategoryFor(item.kind) === this.mmFilter,
+    );
+
+    this.mmListEl.innerHTML = "";
+    if (listing.items.length === 0) {
+      this.mmListEl.innerHTML = `<div class="fls-empty">Main Memory (MCS) is currently empty. Create a program, list, or matrix on the calculator, then click Refresh.</div>`;
+      return;
+    }
+    if (filtered.length === 0) {
+      const activeLabel =
+        MM_CATEGORIES.find((c) => c.id === this.mmFilter)?.label.toLowerCase() ?? "matching";
+      this.mmListEl.innerHTML = `<div class="fls-empty">No ${activeLabel} items in Main Memory.</div>`;
+      return;
+    }
+
+    const sorted = [...filtered].sort((a, b) => {
+      const kd = (MM_KIND_ORDER[a.kind] ?? 99) - (MM_KIND_ORDER[b.kind] ?? 99);
+      if (kd !== 0) return kd;
+      const dd = a.dir.localeCompare(b.dir);
+      if (dd !== 0) return dd;
+      return a.name.localeCompare(b.name);
+    });
+
+    for (const item of sorted) {
+      this.mmListEl.appendChild(this.createMainMemCard(item));
+    }
+  }
+
+  private createMainMemCard(item: MainMemEntry): HTMLElement {
+    const card = document.createElement("div");
+    card.className = "mm-card";
+
+    const head = document.createElement("div");
+    head.className = "mm-card-head";
+
+    const meta = document.createElement("div");
+    meta.className = "mm-card-meta";
+
+    const kindPill = document.createElement("span");
+    kindPill.className = `mm-kind-pill kind-${item.kind}`;
+    kindPill.textContent = MM_KIND_LABEL[item.kind] ?? item.kind.toUpperCase();
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "mm-item-name";
+    nameEl.textContent = item.name;
+
+    const dirBadge = document.createElement("span");
+    dirBadge.className = "mm-dir-badge";
+    dirBadge.textContent = item.dir;
+    dirBadge.title = `MCS directory: ${item.dir}`;
+
+    meta.append(kindPill, nameEl, dirBadge);
+
+    const dimsText = formatDimensions(item);
+    if (dimsText) {
+      const dimBadge = document.createElement("span");
+      dimBadge.className = "mm-dim-badge";
+      dimBadge.textContent = dimsText;
+      meta.appendChild(dimBadge);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "mm-card-actions";
+
+    if (item.kind === "program") {
+      const btnCopy = document.createElement("button");
+      btnCopy.type = "button";
+      btnCopy.className = "btn sm";
+      btnCopy.textContent = "Copy BASIC";
+      btnCopy.title = `Copy detokenized Casio BASIC source of ${item.name}`;
+      btnCopy.addEventListener("click", async () => {
+        try {
+          await copyTextToClipboard(item.preview ?? "");
+          this.cb.showToast(`Copied ${item.name} BASIC source to clipboard`, "ok");
+        } catch (err) {
+          this.cb.showToast(`Copy failed: ${errorMessage(err)}`, "error");
+        }
+      });
+      actions.appendChild(btnCopy);
+    }
+
+    const btnExport = document.createElement("button");
+    btnExport.type = "button";
+    btnExport.className = "btn sm primary";
+    btnExport.textContent = "Export .g1m";
+    btnExport.title = `Export ${item.dir}/${item.name} as a .g1m file`;
+    btnExport.addEventListener("click", async () => {
+      this.clearMainMemBanner();
+      btnExport.disabled = true;
+      try {
+        const bytes = await this.emu.mainmem_export_item_g1m(item.dir, item.name);
+        const filename = `${sanitizeExportFilename(item.name)}.g1m`;
+        triggerDownload(filename, bytes);
+        this.cb.showToast(`Exported ${filename} (${formatSize(bytes.length)})`, "ok");
+      } catch (err) {
+        const msg = errorMessage(err);
+        this.setMainMemBanner(msg, "error");
+        this.cb.showToast(msg, "error");
+      } finally {
+        btnExport.disabled = false;
+      }
+    });
+    actions.appendChild(btnExport);
+
+    head.append(meta, actions);
+
+    const sub = document.createElement("div");
+    sub.className = "mm-card-sub";
+    sub.textContent = `${formatSize(item.size)} · ${formatRamAddr(item.ram_addr)}`;
+
+    card.append(head, sub);
+
+    const previewText = formatMainMemPreview(item);
+    if (previewText !== null) {
+      const previewWrap = document.createElement("div");
+      previewWrap.className = "mm-preview-wrap";
+
+      const pre = document.createElement("pre");
+      pre.className = "mm-preview";
+      pre.textContent = previewText;
+
+      const lineCount = previewText.split("\n").length;
+      const isLong = lineCount > 5 || previewText.length > 240;
+
+      previewWrap.appendChild(pre);
+
+      if (isLong) {
+        pre.classList.add("collapsed");
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "mm-preview-toggle";
+        toggleBtn.textContent =
+          lineCount > 5 ? `Show all ${lineCount} lines` : "Show full preview";
+        toggleBtn.addEventListener("click", () => {
+          const collapsed = pre.classList.toggle("collapsed");
+          toggleBtn.textContent = collapsed
+            ? lineCount > 5
+              ? `Show all ${lineCount} lines`
+              : "Show full preview"
+            : "Collapse preview";
+        });
+        previewWrap.appendChild(toggleBtn);
+      }
+
+      card.appendChild(previewWrap);
+    }
+
+    return card;
   }
 
   private clearBanner(): void {
@@ -387,13 +975,14 @@ export class FilesModal {
 
   /**
    * Installs one or more files into `fls0` Storage Memory.
-   * When `autoActivate` is true (e.g. dropped directly onto the calculator):
+   * When `autoRun` is true (e.g. dropped directly onto the calculator):
    *   - Single `.g1a`: installs, reboots, and immediately launches the add-in.
    *   - Single `.g1m`/`.g2m`: installs and imports into Main Memory (opening PRGM if applicable).
    *   - Multiple files: installs all and reboots to Main Menu so new add-ins appear.
    */
-  async installFiles(files: File[], autoActivate: boolean): Promise<void> {
-    if (this.emu.is_using_test_rom()) {
+  async installFiles(files: FileList | File[], autoRun = false): Promise<void> {
+    const fileArray = Array.from(files);
+    if (this.emu.isUsingTestRom()) {
       const msg = "Load a calculator ROM first before installing .g1a or .g1m files.";
       if (this.dialog.open) this.setBanner(msg, "error");
       this.cb.showToast(msg, "error");
@@ -403,10 +992,10 @@ export class FilesModal {
     const installed: InstallResult[] = [];
     const errors: string[] = [];
 
-    for (const file of files) {
+    for (const file of fileArray) {
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const res = JSON.parse(this.emu.fls0_write_file(file.name, bytes)) as InstallResult;
+        const res = JSON.parse(await this.emu.fls0_write_file(file.name, bytes)) as InstallResult;
         installed.push(res);
       } catch (err) {
         errors.push(`${file.name}: ${errorMessage(err)}`);
@@ -421,22 +1010,22 @@ export class FilesModal {
     }
 
     let toastMsg = "";
-    if (autoActivate && installed.length === 1) {
+    if (autoRun && installed.length === 1) {
       const only = installed[0];
       if (only.kind === "g1a") {
         try {
-          this.runAddIn(only.filename);
+          await this.runAddIn(only.filename);
           toastMsg = `Installed & launched ${only.filename}`;
         } catch (err) {
-          this.rebootToMainMenu();
+          await this.rebootToMainMenu();
           toastMsg = `Installed ${only.filename} (${errorMessage(err)})`;
         }
       } else if (only.kind === "g1m") {
         try {
-          this.importG1m(only.filename);
+          await this.importG1m(only.filename);
           toastMsg = `Installed & imported ${only.filename} to Main Memory`;
         } catch (err) {
-          this.rebootToMainMenu();
+          await this.rebootToMainMenu();
           toastMsg = `Installed ${only.filename} to fls0 (${errorMessage(err)})`;
         }
       } else {
@@ -444,8 +1033,8 @@ export class FilesModal {
       }
     } else {
       const hasAddIn = installed.some((r) => r.kind === "g1a");
-      if (autoActivate && hasAddIn) {
-        this.rebootToMainMenu();
+      if (autoRun && hasAddIn) {
+        await this.rebootToMainMenu();
       }
       const names = installed.map((r) => r.filename).join(", ");
       toastMsg =
@@ -460,33 +1049,24 @@ export class FilesModal {
 
     if (this.dialog.open) {
       this.setBanner(toastMsg, errors.length > 0 ? "error" : "ok");
-      this.refresh();
+      await this.refresh();
     }
     this.cb.showToast(toastMsg, errors.length > 0 ? "error" : "ok");
     await this.cb.persistFlash();
   }
 
-  private rebootToMainMenu(): void {
-    this.emu.reset();
+  private async rebootToMainMenu(): Promise<void> {
+    await this.emu.reset();
     this.cb.syncRtc();
-    this.emu.boot_to_idle(240);
+    await this.emu.boot_to_idle(240);
     this.cb.unpause();
     this.cb.syncBacklight(true);
     this.cb.refreshLcd(true);
     this.cb.onMachineReset();
   }
 
-  private runAddIn(filename: string): void {
-    this.emu.launch_fls0_addin(filename);
-    this.cb.syncRtc();
-    this.cb.unpause();
-    this.cb.syncBacklight(true);
-    this.cb.refreshLcd(true);
-    this.cb.onMachineReset();
-  }
-
-  private importG1m(filename: string): void {
-    this.emu.import_fls0_g1m(filename, true);
+  private async runAddIn(filename: string): Promise<void> {
+    await this.emu.launch_fls0_addin(filename);
     this.cb.syncRtc();
     this.cb.unpause();
     this.cb.syncBacklight(true);
@@ -494,8 +1074,18 @@ export class FilesModal {
     this.cb.onMachineReset();
   }
 
-  refresh(): void {
-    const isTestRom = this.emu.is_using_test_rom();
+  private async importG1m(filename: string): Promise<void> {
+    await this.emu.import_fls0_g1m(filename, true);
+    this.cb.syncRtc();
+    this.cb.unpause();
+    this.cb.syncBacklight(true);
+    this.cb.refreshLcd(true);
+    this.cb.onMachineReset();
+  }
+
+  async refresh(): Promise<void> {
+    const seq = ++this.flsRefreshSeq;
+    const isTestRom = this.emu.isUsingTestRom();
     this.testRomBanner.classList.toggle("hidden", !isTestRom);
     this.btnInstall.disabled = isTestRom;
     this.dropzone.classList.toggle("disabled", isTestRom);
@@ -509,7 +1099,16 @@ export class FilesModal {
       return;
     }
 
-    const listing = JSON.parse(this.emu.fls0_list_json()) as Fls0Listing;
+    let listing: Fls0Listing;
+    try {
+      listing = JSON.parse(await this.emu.fls0_list_json()) as Fls0Listing;
+    } catch (err) {
+      if (seq !== this.flsRefreshSeq) return;
+      this.setBanner(errorMessage(err), "error");
+      return;
+    }
+    if (seq !== this.flsRefreshSeq) return;
+
     const total = Math.max(1, listing.total_bytes);
     const usedPct = Math.min(100, (listing.used_bytes / total) * 100);
     const reclaimPct = Math.min(100 - usedPct, (listing.reclaimable_bytes / total) * 100);
@@ -593,14 +1192,17 @@ export class FilesModal {
         btnRun.className = "btn sm primary";
         btnRun.textContent = "Run";
         btnRun.title = `Reboot and launch ${f.name}`;
-        btnRun.addEventListener("click", () => {
+        btnRun.addEventListener("click", async () => {
+          btnRun.disabled = true;
           try {
-            this.runAddIn(f.name);
+            await this.runAddIn(f.name);
             this.dialog.close();
             this.cb.showToast(`Launched ${f.name}`, "ok");
             void this.cb.persistFlash();
           } catch (err) {
             this.setBanner(errorMessage(err), "error");
+          } finally {
+            btnRun.disabled = false;
           }
         });
         actions.appendChild(btnRun);
@@ -612,7 +1214,7 @@ export class FilesModal {
           btnEdit.className = "btn sm";
           btnEdit.textContent = "Edit BASIC";
           btnEdit.title = `Edit Casio BASIC program inside ${f.name}`;
-          btnEdit.addEventListener("click", () => this.openEditBasicEditor(f.name));
+          btnEdit.addEventListener("click", () => void this.openEditBasicEditor(f.name));
           actions.appendChild(btnEdit);
         }
 
@@ -621,14 +1223,17 @@ export class FilesModal {
         btnImport.className = "btn sm primary";
         btnImport.textContent = "Import";
         btnImport.title = `Copy ${f.name} into calculator Main Memory`;
-        btnImport.addEventListener("click", () => {
+        btnImport.addEventListener("click", async () => {
+          btnImport.disabled = true;
           try {
-            this.importG1m(f.name);
+            await this.importG1m(f.name);
             this.dialog.close();
             this.cb.showToast(`Imported ${f.name} to Main Memory`, "ok");
             void this.cb.persistFlash();
           } catch (err) {
             this.setBanner(errorMessage(err), "error");
+          } finally {
+            btnImport.disabled = false;
           }
         });
         actions.appendChild(btnImport);
@@ -641,7 +1246,7 @@ export class FilesModal {
         btnEdit.className = "btn sm";
         btnEdit.textContent = "Edit BASIC";
         btnEdit.title = `Edit Casio BASIC program inside ${f.name}`;
-        btnEdit.addEventListener("click", () => this.openEditBasicEditor(f.name));
+        btnEdit.addEventListener("click", () => void this.openEditBasicEditor(f.name));
         actions.appendChild(btnEdit);
       }
 
@@ -650,12 +1255,15 @@ export class FilesModal {
       btnDl.className = "btn sm";
       btnDl.textContent = "Export";
       btnDl.title = `Download ${f.name}`;
-      btnDl.addEventListener("click", () => {
+      btnDl.addEventListener("click", async () => {
+        btnDl.disabled = true;
         try {
-          const bytes = this.emu.fls0_read_file(f.name);
+          const bytes = await this.emu.fls0_read_file(f.name);
           triggerDownload(f.name, bytes);
         } catch (err) {
           this.setBanner(errorMessage(err), "error");
+        } finally {
+          btnDl.disabled = false;
         }
       });
       actions.appendChild(btnDl);
@@ -665,15 +1273,18 @@ export class FilesModal {
       btnDel.className = "btn sm danger";
       btnDel.textContent = "Delete";
       btnDel.title = `Delete ${f.name} from Storage Memory`;
-      btnDel.addEventListener("click", () => {
+      btnDel.addEventListener("click", async () => {
         if (!window.confirm(`Delete ${f.name} from Storage Memory?`)) return;
+        btnDel.disabled = true;
         try {
-          this.emu.fls0_delete_file(f.name);
+          await this.emu.fls0_delete_file(f.name);
           this.setBanner(`Deleted ${f.name}. Reset to refresh the Main Menu.`, "ok");
-          this.refresh();
+          await this.refresh();
           void this.cb.persistFlash();
         } catch (err) {
           this.setBanner(errorMessage(err), "error");
+        } finally {
+          btnDel.disabled = false;
         }
       });
       actions.appendChild(btnDel);
@@ -842,7 +1453,7 @@ export class FilesModal {
           progSelect.value = this.basicActiveProgName;
           return;
         }
-        this.selectBasicProgram(nextName);
+        void this.selectBasicProgram(nextName);
       },
       { signal },
     );
@@ -861,7 +1472,7 @@ export class FilesModal {
       { signal },
     );
 
-    btnDownload.addEventListener("click", () => this.downloadBasicG1m(), { signal });
+    btnDownload.addEventListener("click", () => void this.downloadBasicG1m(), { signal });
     btnSave.addEventListener("click", () => void this.saveBasicToFls0(false), { signal });
     btnSaveImport.addEventListener("click", () => void this.saveBasicToFls0(true), { signal });
 
@@ -908,7 +1519,7 @@ export class FilesModal {
   }
 
   private updateBasicMetaUI(): void {
-    const isTestRom = this.emu.is_using_test_rom();
+    const isTestRom = this.emu.isUsingTestRom();
     this.basicBtnSave.disabled = isTestRom;
     this.basicBtnSaveImport.disabled = isTestRom;
     this.basicBtnSave.title = isTestRom
@@ -953,11 +1564,12 @@ export class FilesModal {
     this.basicNameInput.select();
   }
 
-  private openEditBasicEditor(filename: string): void {
+  private async openEditBasicEditor(filename: string): Promise<void> {
     try {
-      const api = requireBasicWasm();
-      const bytes = this.emu.fls0_read_file(filename);
-      const programs = JSON.parse(api.g1m_list_programs_json(bytes)) as G1mProgramInfo[];
+      const bytes = await this.emu.fls0_read_file(filename);
+      const programs = JSON.parse(
+        await this.emu.g1m_list_programs_json(bytes),
+      ) as G1mProgramInfo[];
       if (programs.length === 0) {
         this.setBanner(`No Casio BASIC PROGRAM objects found in ${filename}.`, "error");
         return;
@@ -986,7 +1598,7 @@ export class FilesModal {
       }
 
       this.clearBasicBanner();
-      this.selectBasicProgram(programs[0].name);
+      await this.selectBasicProgram(programs[0].name);
       this.updateBasicMetaUI();
       this.basicDialog.showModal();
       this.basicTextarea.focus();
@@ -995,38 +1607,44 @@ export class FilesModal {
     }
   }
 
-  private selectBasicProgram(progName: string): void {
-    const api = requireBasicWasm();
+  private async selectBasicProgram(progName: string): Promise<void> {
     const info = this.basicPrograms.find((p) => p.name === progName);
     this.basicActiveProgName = progName;
     this.basicProgSelect.value = progName;
     this.basicLockPill.classList.toggle("hidden", !(info?.password_protected ?? false));
 
-    const source = this.basicContainerBytes
-      ? api.g1m_extract_program(this.basicContainerBytes, progName)
-      : (info?.source ?? "");
-    this.basicTextarea.value = source;
-    this.basicCleanSource = source;
-    this.clearBasicBanner();
-    this.updateBasicStats();
+    try {
+      const source = this.basicContainerBytes
+        ? await this.emu.g1m_extract_program(this.basicContainerBytes, progName)
+        : (info?.source ?? "");
+      this.basicTextarea.value = source;
+      this.basicCleanSource = source;
+      this.clearBasicBanner();
+      this.updateBasicStats();
+    } catch (err) {
+      this.setBasicBanner(errorMessage(err), "error");
+    }
   }
 
-  private buildCurrentG1m(): { filename: string; progName: string; bytes: Uint8Array } {
-    const api = requireBasicWasm();
+  private async buildCurrentG1m(): Promise<{
+    filename: string;
+    progName: string;
+    bytes: Uint8Array;
+  }> {
     const source = this.basicTextarea.value;
     if (this.basicMode === "new") {
       const progName = this.basicNameInput.value.trim().toUpperCase();
       if (!progName) {
         throw new Error("Enter a program name (1–8 characters).");
       }
-      const bytes = api.g1m_build_program(progName, source);
+      const bytes = await this.emu.g1m_build_program(progName, source);
       return { filename: `${progName}.g1m`, progName, bytes };
     }
 
     if (!this.basicContainerBytes) {
       throw new Error("Original .g1m container bytes are missing.");
     }
-    const bytes = api.g1m_replace_program(
+    const bytes = await this.emu.g1m_replace_program(
       this.basicContainerBytes,
       this.basicActiveProgName,
       source,
@@ -1038,9 +1656,9 @@ export class FilesModal {
     };
   }
 
-  private downloadBasicG1m(): void {
+  private async downloadBasicG1m(): Promise<void> {
     try {
-      const { filename, bytes } = this.buildCurrentG1m();
+      const { filename, bytes } = await this.buildCurrentG1m();
       triggerDownload(filename, bytes);
       this.setBasicBanner(`Downloaded ${filename} (${formatSize(bytes.length)}).`, "ok");
     } catch (err) {
@@ -1049,26 +1667,27 @@ export class FilesModal {
   }
 
   private async saveBasicToFls0(andImport: boolean): Promise<void> {
-    if (this.emu.is_using_test_rom()) {
+    if (this.emu.isUsingTestRom()) {
       this.setBasicBanner("Load a calculator ROM first to save into fls0.", "error");
       return;
     }
     try {
-      const { filename, progName, bytes } = this.buildCurrentG1m();
-      const res = JSON.parse(this.emu.fls0_write_file(filename, bytes)) as InstallResult;
+      const { filename, progName, bytes } = await this.buildCurrentG1m();
+      const res = JSON.parse(await this.emu.fls0_write_file(filename, bytes)) as InstallResult;
       this.basicCleanSource = this.basicTextarea.value;
 
       if (this.basicMode === "edit") {
         this.basicContainerBytes = bytes;
-        const api = requireBasicWasm();
-        this.basicPrograms = JSON.parse(api.g1m_list_programs_json(bytes)) as G1mProgramInfo[];
+        this.basicPrograms = JSON.parse(
+          await this.emu.g1m_list_programs_json(bytes),
+        ) as G1mProgramInfo[];
       }
 
-      this.refresh();
+      await this.refresh();
       await this.cb.persistFlash();
 
       if (andImport) {
-        this.importG1m(res.filename);
+        await this.importG1m(res.filename);
         this.basicDialog.close();
         this.dialog.close();
         this.cb.showToast(`Saved ${progName} to ${res.filename} & imported to PRGM`, "ok");

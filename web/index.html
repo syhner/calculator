@@ -97,6 +97,16 @@
             <button type="button" class="seg-btn" data-speed="4" title="4× speed">4×</button>
             <button type="button" class="seg-btn" data-speed="max" title="Maximum speed">Max</button>
           </div>
+          <button
+            id="btn-rewind"
+            class="btn btn-rewind"
+            type="button"
+            disabled
+            title="Rewind 0.5s (Alt+←)"
+            aria-label="Rewind 0.5 seconds"
+          >
+            ↺ <span id="rewind-badge" class="menu-pill hidden">0</span>
+          </button>
           <button id="btn-debug-toggle" class="btn desktop-only-btn" type="button">Debugger</button>
           <button
             id="btn-rec-indicator"
@@ -107,6 +117,16 @@
           >
             <span class="rec-dot" aria-hidden="true"></span>
             <span id="rec-timer">0:00</span>
+          </button>
+          <button
+            id="btn-macro-indicator"
+            class="btn btn-rec hidden"
+            type="button"
+            title="Stop macro recording / playback"
+            aria-label="Stop macro recording or playback"
+          >
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="macro-ind-label">REC</span>
           </button>
           <div class="dropdown" id="more-menu">
             <button
@@ -138,10 +158,40 @@
                 class="dropdown-item"
                 type="button"
                 role="menuitem"
-                title="Virtual 3-pin serial link (SCIF0) & serial console"
+                title="3-pin serial link (SCIF0) — tab-to-tab BroadcastChannel or physical WebSerial adapter"
               >
-                <span>Serial Link (SCIF0)…</span>
+                <span>Serial Link (SCIF0 / WebSerial)…</span>
                 <span id="link-pill" class="menu-pill hidden">Linked</span>
+              </button>
+              <button
+                id="btn-vusb"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Attach virtual USB cable, inspect descriptors, transfer via Protocol 7.00, or browse Mass Storage"
+              >
+                <span>Virtual USB Host…</span>
+                <span id="vusb-pill" class="menu-pill hidden">VBUS</span>
+              </button>
+              <button
+                id="btn-macros"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Record, edit, and replay keystroke macro scripts"
+              >
+                <span>Keystroke Macros…</span>
+                <span id="macros-pill" class="menu-pill hidden">REC</span>
+              </button>
+              <button
+                id="btn-rewind-timeline"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Scrub through captured time-travel rewind checkpoints"
+              >
+                <span>Rewind Timeline…</span>
+                <span id="rewind-menu-pill" class="menu-pill hidden">0</span>
               </button>
               <button
                 id="btn-debug-mobile"
@@ -397,7 +447,52 @@
       </div>
     </dialog>
 
-    <dialog id="link-modal" class="modal modal-wide" aria-label="Virtual Serial Link"></dialog>
+    <dialog id="link-modal" class="modal modal-wide" aria-label="Serial Link (SCIF0 / WebSerial)"></dialog>
+
+    <dialog id="macros-modal" class="modal modal-wide" aria-label="Keystroke Macros"></dialog>
+
+    <dialog id="vusb-modal" class="modal modal-wide" aria-label="Virtual USB Host"></dialog>
+
+    <dialog id="rewind-modal" class="modal" aria-labelledby="rewind-modal-title">
+      <div class="modal-header">
+        <h2 id="rewind-modal-title">Rewind Timeline</h2>
+        <button id="rewind-close" class="icon-btn" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body rewind-body">
+        <div class="rewind-slider-wrap">
+          <div class="rewind-slider-ends">
+            <span id="rewind-start-label">Oldest</span>
+            <span id="rewind-count-label">0 checkpoints</span>
+            <span id="rewind-end-label">Newest</span>
+          </div>
+          <input
+            id="rewind-slider"
+            class="rewind-slider"
+            type="range"
+            min="0"
+            max="0"
+            value="0"
+            step="1"
+            disabled
+            aria-label="Rewind checkpoint"
+          />
+        </div>
+        <div id="rewind-meta" class="rewind-meta">
+          No rewind checkpoints captured yet.
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <div class="modal-footer-left">
+          <button id="rewind-clear" class="btn danger" type="button" disabled>Clear History</button>
+        </div>
+        <div class="modal-footer-actions">
+          <button id="rewind-jump" class="btn primary" type="button" disabled>Jump Here</button>
+          <button id="rewind-done" class="btn" type="button">Close</button>
+        </div>
+      </div>
+    </dialog>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 

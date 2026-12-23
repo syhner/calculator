@@ -1,15 +1,17 @@
-import initWasm, {
-  Emulator,
-  rom_dumper_flash_size,
-  rom_dumper_load_addr,
-  rom_dumper_stub,
-} from "./wasm/calculator_wasm";
+import {
+  EmuClient,
+  type EmuFrameEvent,
+  type RewindEntryMeta,
+  type RewindStatus,
+  type SpeedMode,
+} from "./emu-client";
 import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
 import { DebuggerPanel } from "./debugger";
 import { FilesModal, isRomFile } from "./files";
 import { GifRecorder } from "./gif";
 import { LcdRenderer } from "./lcd";
 import { SerialLinkModal } from "./link";
+import { MacrosModal } from "./macros";
 import { onAppInstalled, onInstallAvailable, promptInstall, registerPwa } from "./pwa";
 import { ShortcutsModal } from "./shortcuts";
 import { SlotsModal } from "./slots";
@@ -33,13 +35,9 @@ import {
   type DumpProgress,
   type DumpResult,
 } from "./usb-dump";
+import { VirtualUsbModal } from "./virtual-usb";
 
-// Cap per-frame delta so backgrounded tabs don't cause giant catch-up bursts
-const MAX_FRAME_DT_MS = 50;
-// Wall-clock budget per animation frame in Max speed mode so the UI stays responsive
-const MAX_SPEED_BUDGET_MS = 12;
-
-type SpeedMode = 1 | 2 | 4 | "max";
+const FLASH_PERSIST_DEBOUNCE_MS = 1200;
 
 function formatFileTimestamp(d = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -51,6 +49,34 @@ function formatRecordingDuration(ms: number): string {
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
   return `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${n} B`;
+}
+
+function formatRewindClock(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const tenths = Math.floor(d.getMilliseconds() / 100);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${tenths}`;
+}
+
+function formatRelativeAgo(timestampMs: number, now = Date.now()): string {
+  const diffMs = Math.max(0, now - timestampMs);
+  if (diffMs < 500) return "just now";
+  if (diffMs < 60_000) return `${(diffMs / 1000).toFixed(1)}s ago`;
+  const mins = Math.floor(diffMs / 60_000);
+  const secs = Math.floor((diffMs % 60_000) / 1000);
+  return `${mins}m ${secs}s ago`;
+}
+
+function formatCycles(cycles: number): string {
+  if (cycles >= 1_000_000) return `${(cycles / 1_000_000).toFixed(2)}M cyc`;
+  if (cycles >= 1_000) return `${(cycles / 1_000).toFixed(1)}k cyc`;
+  return `${cycles} cyc`;
 }
 
 function downloadBlob(blob: Blob, filename: string): void {
@@ -79,8 +105,7 @@ fitCalculator();
 registerPwa();
 
 async function main() {
-  await initWasm();
-  const emu = new Emulator();
+  const emu = await EmuClient.create();
 
   const canvas = document.getElementById("lcd-canvas") as HTMLCanvasElement;
   const lcdBezel = document.getElementById("lcd-bezel") as HTMLElement;
@@ -94,7 +119,44 @@ async function main() {
   const slotsModalEl = document.getElementById("slots-modal") as HTMLDialogElement;
   const shortcutsModalEl = document.getElementById("shortcuts-modal") as HTMLDialogElement;
   const linkModalEl = document.getElementById("link-modal") as HTMLDialogElement;
+  const macrosModalEl = document.getElementById("macros-modal") as HTMLDialogElement;
+  const vusbModalEl = document.getElementById("vusb-modal") as HTMLDialogElement;
+  const rewindModalEl = document.getElementById("rewind-modal") as HTMLDialogElement;
   const toastEl = document.getElementById("toast") as HTMLElement;
+
+  // Rewind & More-menu status controls
+  const btnRewind = document.getElementById("btn-rewind") as HTMLButtonElement;
+  const rewindBadge = document.getElementById("rewind-badge") as HTMLElement;
+  const btnRewindTimeline = document.getElementById("btn-rewind-timeline") as HTMLButtonElement;
+  const rewindMenuPill = document.getElementById("rewind-menu-pill") as HTMLElement;
+  const rewindSlider = document.getElementById("rewind-slider") as HTMLInputElement;
+  const rewindStartLabel = document.getElementById("rewind-start-label") as HTMLElement;
+  const rewindCountLabel = document.getElementById("rewind-count-label") as HTMLElement;
+  const rewindEndLabel = document.getElementById("rewind-end-label") as HTMLElement;
+  const rewindMeta = document.getElementById("rewind-meta") as HTMLElement;
+  const rewindJumpBtn = document.getElementById("rewind-jump") as HTMLButtonElement;
+  const rewindClearBtn = document.getElementById("rewind-clear") as HTMLButtonElement;
+  const rewindCloseBtn = document.getElementById("rewind-close") as HTMLButtonElement;
+  const rewindDoneBtn = document.getElementById("rewind-done") as HTMLButtonElement;
+
+  const moreStatusDot = document.getElementById("more-status-dot") as HTMLElement;
+  const btnGrayscale = document.getElementById("btn-grayscale") as HTMLButtonElement;
+  const grayscalePill = document.getElementById("grayscale-pill") as HTMLElement;
+  const btnRecordGif = document.getElementById("btn-record-gif") as HTMLButtonElement;
+  const recordGifLabel = document.getElementById("record-gif-label") as HTMLElement;
+  const recordGifPill = document.getElementById("record-gif-pill") as HTMLElement;
+  const btnRecIndicator = document.getElementById("btn-rec-indicator") as HTMLButtonElement;
+  const recTimerEl = document.getElementById("rec-timer") as HTMLElement;
+  const btnMacroIndicator = document.getElementById("btn-macro-indicator") as HTMLButtonElement;
+  const macroIndLabel = document.getElementById("macro-ind-label") as HTMLElement;
+  const btnMacros = document.getElementById("btn-macros") as HTMLButtonElement;
+  const macrosPill = document.getElementById("macros-pill") as HTMLElement;
+  const btnVusb = document.getElementById("btn-vusb") as HTMLButtonElement;
+  const vusbPill = document.getElementById("vusb-pill") as HTMLElement;
+  const linkPill = document.getElementById("link-pill") as HTMLElement;
+  const btnDebugToggle = document.getElementById("btn-debug-toggle") as HTMLButtonElement;
+  const btnDebugMobile = document.getElementById("btn-debug-mobile") as HTMLButtonElement;
+  const debugMobilePill = document.getElementById("debug-mobile-pill") as HTMLElement;
 
   let toastTimer = 0;
   function showToast(message: string, variant: "ok" | "error" = "ok") {
@@ -108,14 +170,25 @@ async function main() {
   }
 
   const lcd = new LcdRenderer(canvas);
+  const gifRecorder = new GifRecorder();
   let paused = false;
-  let speedMode: SpeedMode = 1;
   let lastEffectiveBacklight = false;
   let currentRomName = "rom.bin";
+  let lastRecSec = -1;
+  let lastLinkActive = false;
+  let lastVbusAttached = false;
+  let lastRewindCount = -1;
+  let macroRecording = false;
+  let macroPlaying = false;
+
+  const setPaused = (v: boolean) => {
+    paused = v;
+    void emu.setPaused(v);
+  };
 
   const syncRtcFromHost = () => {
     const now = new Date();
-    emu.set_rtc_datetime(
+    void emu.set_rtc_datetime(
       now.getFullYear(),
       now.getMonth() + 1,
       now.getDate(),
@@ -133,16 +206,16 @@ async function main() {
     const savedRom = await loadSavedRom();
     if (savedRom && savedRom.bytes.length > 0) {
       currentRomName = savedRom.name;
-      emu.load_rom(savedRom.bytes);
+      await emu.load_rom(savedRom.bytes);
       romBadge.textContent = savedRom.name;
       romBadge.classList.add("user-rom");
       const savedState = await loadSavedState();
-      if (savedState && savedState.length > 0 && emu.import_state(savedState)) {
+      if (savedState && savedState.length > 0 && (await emu.import_state(savedState))) {
         syncRtcFromHost();
       } else {
         const savedRam = await loadSavedRam();
         if (savedRam && savedRam.length > 0) {
-          emu.import_ram(savedRam);
+          await emu.import_ram(savedRam);
         }
         syncRtcFromHost();
       }
@@ -151,16 +224,163 @@ async function main() {
     console.warn("IndexedDB restore skipped:", err);
   }
 
-  // Bind pointer handlers to the pre-rendered keypad buttons
+  const syncMoreStatusDot = () => {
+    const grayOn = lcd.getMode() === "grayscale";
+    const gifRecOn = gifRecorder.isRecording();
+    const macroActive = macroRecording || macroPlaying;
+    const anyActive = grayOn || lastLinkActive || gifRecOn || lastVbusAttached || macroActive;
+    moreStatusDot.classList.toggle("hidden", !anyActive);
+    moreStatusDot.classList.toggle("rec", gifRecOn || macroRecording);
+  };
+
+  const syncVbusUi = (connected: boolean) => {
+    lastVbusAttached = connected;
+    vusbPill.classList.toggle("hidden", !connected);
+    vusbPill.classList.toggle("on", connected);
+    syncMoreStatusDot();
+  };
+
+  function applyFrameDisplay(frame: EmuFrameEvent, forceRender = false, sample = true): void {
+    const effective = frame.lcdOn && frame.backlightOn;
+    let backlightChanged = false;
+    if (effective !== lastEffectiveBacklight) {
+      lastEffectiveBacklight = effective;
+      lcd.setBacklight(effective);
+      lcdBezel.classList.toggle("backlit", effective);
+      backlightChanged = true;
+    }
+
+    const shouldRender =
+      forceRender ||
+      backlightChanged ||
+      frame.lcdDirty ||
+      frame.forced ||
+      lcd.getMode() === "grayscale";
+    if (shouldRender) {
+      const bgCss = lcd.render(
+        frame.framebuffer,
+        frame.lcdOn,
+        frame.lcdContrast,
+        sample && !forceRender && !backlightChanged,
+      );
+      lcdBezel.style.setProperty("--lcd-bg", bgCss);
+    }
+  }
+
+  function syncBacklight(forceRender = false) {
+    const last = emu.lastFrame;
+    if (!last) {
+      if (forceRender) void emu.forceFrame();
+      return;
+    }
+    const effective = last.lcdOn && last.backlightOn;
+    if (effective !== lastEffectiveBacklight || forceRender) {
+      lastEffectiveBacklight = effective;
+      lcd.setBacklight(effective);
+      lcdBezel.classList.toggle("backlit", effective);
+      const bgCss = lcd.render(last.framebuffer, last.lcdOn, last.lcdContrast, false);
+      lcdBezel.style.setProperty("--lcd-bg", bgCss);
+    }
+  }
+
+  function refreshLcd(force = false, sample = false) {
+    const last = emu.lastFrame;
+    if (last && (force || last.lcdDirty)) {
+      const bgCss = lcd.render(last.framebuffer, last.lcdOn, last.lcdContrast, sample);
+      lcdBezel.style.setProperty("--lcd-bg", bgCss);
+    }
+    if (force) {
+      void emu.forceFrame();
+    }
+  }
+
+  function refreshLcdFromLast(sample = false) {
+    const last = emu.lastFrame;
+    if (!last) return;
+    const bgCss = lcd.render(last.framebuffer, last.lcdOn, last.lcdContrast, sample);
+    lcdBezel.style.setProperty("--lcd-bg", bgCss);
+  }
+
+  // Serialize IndexedDB writes and pair savestate + dirty NOR flash (`fls0`) in one transaction.
+  let storageEpoch = 0;
+  let flashDirty = false;
+  let storageTail: Promise<void> = Promise.resolve();
+  let storageInFlight = false;
+  let persistPending = false;
+  let persistDebounceTimer = 0;
+
+  const finishStorageTask = (done: Promise<void>) => {
+    if (storageTail !== done) return;
+    storageInFlight = false;
+    if (persistPending) {
+      persistPending = false;
+      void persistMachineIfUserRom(false);
+    }
+  };
+
+  const runExclusiveStorageOp = (op: () => Promise<void>): Promise<void> => {
+    window.clearTimeout(persistDebounceTimer);
+    persistDebounceTimer = 0;
+    storageEpoch++;
+    flashDirty = false;
+    persistPending = false;
+    storageInFlight = true;
+    const run = storageTail.then(op, op);
+    const done = run.finally(() => finishStorageTask(done));
+    storageTail = done;
+    return run;
+  };
+
+  const persistMachineIfUserRom = (forceFlash = false): Promise<void> => {
+    if (emu.isUsingTestRom() || emu.isHleMode()) return Promise.resolve();
+    if (forceFlash) {
+      flashDirty = true;
+    }
+    if (storageInFlight) {
+      persistPending = true;
+      return storageTail;
+    }
+
+    const epoch = storageEpoch;
+    const includeFlash = flashDirty;
+    flashDirty = false;
+    storageInFlight = true;
+
+    const run = (async () => {
+      const stateBytes = await emu.export_state();
+      if (epoch !== storageEpoch) return;
+      const romSnapshot = includeFlash
+        ? { name: currentRomName, bytes: await emu.export_flash() }
+        : undefined;
+      if (epoch !== storageEpoch) return;
+      await saveSnapshot(stateBytes, romSnapshot);
+    })().catch(() => {
+      if (includeFlash && epoch === storageEpoch) {
+        flashDirty = true;
+      }
+    });
+    const done = run.finally(() => finishStorageTask(done));
+    storageTail = done;
+    return run;
+  };
+
+  const schedulePersist = () => {
+    if (emu.isUsingTestRom() || emu.isHleMode()) return;
+    window.clearTimeout(persistDebounceTimer);
+    persistDebounceTimer = window.setTimeout(() => {
+      persistDebounceTimer = 0;
+      void persistMachineIfUserRom(false);
+    }, FLASH_PERSIST_DEBOUNCE_MS);
+  };
+
+  // Bind panels & modals
   const ac = new AbortController();
   const dbgPanel = new DebuggerPanel(
     dbgPanelEl,
     emu,
     {
       isPaused: () => paused,
-      setPaused: (v) => {
-        paused = v;
-      },
+      setPaused,
       refreshLcd: (force) => refreshLcd(force),
       syncBacklight: (force) => syncBacklight(force),
     },
@@ -173,9 +393,7 @@ async function main() {
       syncRtc: syncRtcFromHost,
       refreshLcd: (force) => refreshLcd(force),
       syncBacklight: (force) => syncBacklight(force),
-      unpause: () => {
-        paused = false;
-      },
+      unpause: () => setPaused(false),
       onMachineReset: () => dbgPanel.onMachineReset(),
       persistFlash: () => persistMachineIfUserRom(true),
       showToast,
@@ -186,7 +404,7 @@ async function main() {
     slotsModalEl,
     emu,
     {
-      getRomName: () => (emu.is_using_test_rom() ? "Test ROM" : currentRomName),
+      getRomName: () => (emu.isUsingTestRom() ? "Test ROM" : currentRomName),
       captureThumbnail: () => lcd.captureThumbnailDataUrl(),
       syncRtc: syncRtcFromHost,
       resetLcdHistory: () => lcd.resetHistory(),
@@ -200,6 +418,230 @@ async function main() {
   );
   const shortcutsModal = new ShortcutsModal(shortcutsModalEl, ac.signal);
   const serialLinkModal = new SerialLinkModal(linkModalEl, emu, ac.signal);
+  const macrosModal = new MacrosModal(
+    macrosModalEl,
+    {
+      setKey: (row, col, pressed) => emu.setKey(row, col, pressed),
+      clearKeys: () => emu.clearKeys(),
+      showToast,
+      onStateChange: ({ recording, playing }) => {
+        macroRecording = recording;
+        macroPlaying = playing;
+        const active = recording || playing;
+        btnMacroIndicator.classList.toggle("hidden", !active);
+        btnMacroIndicator.classList.toggle("playing", playing && !recording);
+        macroIndLabel.textContent = recording ? "REC" : "PLAY";
+        btnMacroIndicator.title = recording
+          ? "Stop macro recording and open script"
+          : "Stop macro playback";
+        macrosPill.classList.toggle("hidden", !active);
+        macrosPill.classList.toggle("rec", recording);
+        macrosPill.classList.toggle("on", playing && !recording);
+        macrosPill.textContent = recording ? "REC" : "PLAY";
+        syncMoreStatusDot();
+      },
+    },
+    ac.signal,
+  );
+  const vusbModal = new VirtualUsbModal(
+    vusbModalEl,
+    emu,
+    {
+      onVbusChange: (connected) => {
+        syncVbusUi(connected);
+      },
+      onFlashChanged: async () => {
+        await persistMachineIfUserRom(true);
+      },
+      showToast,
+    },
+    ac.signal,
+  );
+
+  // Rewind controls & Timeline modal
+  let rewindSnapshot: RewindStatus | null = null;
+  let rewindBusy = false;
+
+  const updateRewindUi = (count: number) => {
+    lastRewindCount = count;
+    btnRewind.disabled = count === 0;
+    rewindBadge.textContent = String(count);
+    rewindBadge.classList.toggle("hidden", count === 0);
+    rewindMenuPill.textContent = String(count);
+    rewindMenuPill.classList.toggle("hidden", count === 0);
+    dbgPanel.updateRewindCount(count);
+  };
+
+  const renderRewindEntryMeta = (status: RewindStatus, idx: number) => {
+    rewindMeta.innerHTML = "";
+    const entry: RewindEntryMeta | undefined = status.entries[idx];
+    if (!entry) {
+      rewindMeta.textContent = "No rewind checkpoints captured yet.";
+      return;
+    }
+
+    const primary = document.createElement("div");
+    primary.className = "rewind-meta-primary";
+    primary.textContent = `Checkpoint #${idx + 1} / ${status.count} · ${formatRewindClock(entry.timestampMs)} (${formatRelativeAgo(entry.timestampMs)})`;
+
+    const secondary = document.createElement("div");
+    secondary.className = "rewind-meta-secondary";
+    secondary.textContent = `${formatCycles(entry.cycles)} · ${entry.label} · ${formatBytes(entry.bytes)} (${formatBytes(status.totalBytes)} total)`;
+
+    rewindMeta.append(primary, secondary);
+  };
+
+  const renderRewindModalStatus = (status: RewindStatus) => {
+    rewindSnapshot = status;
+    const count = status.count;
+    rewindCountLabel.textContent = `${count} checkpoint${count === 1 ? "" : "s"}`;
+
+    if (count === 0) {
+      rewindSlider.min = "0";
+      rewindSlider.max = "0";
+      rewindSlider.value = "0";
+      rewindSlider.disabled = true;
+      rewindStartLabel.textContent = "Oldest";
+      rewindEndLabel.textContent = "Newest";
+      rewindJumpBtn.disabled = true;
+      rewindClearBtn.disabled = true;
+      rewindMeta.textContent =
+        "No rewind checkpoints captured yet. Run the calculator to build rewind history.";
+      return;
+    }
+
+    const lastIdx = count - 1;
+    rewindSlider.min = "0";
+    rewindSlider.max = String(lastIdx);
+    rewindSlider.value = String(lastIdx);
+    rewindSlider.disabled = false;
+    rewindStartLabel.textContent = formatRewindClock(status.entries[0]!.timestampMs);
+    rewindEndLabel.textContent = formatRewindClock(status.entries[lastIdx]!.timestampMs);
+    rewindJumpBtn.disabled = false;
+    rewindClearBtn.disabled = false;
+    renderRewindEntryMeta(status, lastIdx);
+  };
+
+  const performQuickRewind = async () => {
+    if (rewindBusy) return;
+    rewindBusy = true;
+    try {
+      const res = await emu.rewindBack(1);
+      updateRewindUi(res.status.count);
+      if (!res.restored || !res.entry) {
+        showToast("No earlier rewind checkpoint available", "error");
+        return;
+      }
+      lcd.resetHistory();
+      syncRtcFromHost();
+      if (dbgPanel.isVisible()) {
+        dbgPanel.refresh(true);
+      }
+      showToast(
+        `Rewound to ${formatRewindClock(res.entry.timestampMs)} (${formatCycles(res.entry.cycles)})`,
+        "ok",
+      );
+    } catch (err) {
+      showToast(`Rewind failed: ${String(err)}`, "error");
+    } finally {
+      rewindBusy = false;
+    }
+  };
+
+  const openRewindModal = async () => {
+    try {
+      const status = await emu.rewindStatus();
+      updateRewindUi(status.count);
+      renderRewindModalStatus(status);
+      if (!rewindModalEl.open) {
+        rewindModalEl.showModal();
+      }
+    } catch (err) {
+      showToast(`Could not load rewind timeline: ${String(err)}`, "error");
+    }
+  };
+
+  btnRewind.addEventListener("click", () => {
+    closeMenus();
+    void performQuickRewind();
+  });
+
+  btnRewindTimeline.addEventListener("click", () => {
+    closeMenus();
+    void openRewindModal();
+  });
+
+  rewindSlider.addEventListener(
+    "input",
+    () => {
+      if (!rewindSnapshot) return;
+      renderRewindEntryMeta(rewindSnapshot, Number(rewindSlider.value));
+    },
+    { signal: ac.signal },
+  );
+
+  rewindJumpBtn.addEventListener(
+    "click",
+    async () => {
+      if (!rewindSnapshot || rewindSnapshot.count === 0) return;
+      const idx = Number(rewindSlider.value);
+      rewindJumpBtn.disabled = true;
+      try {
+        const res = await emu.rewindJump(idx);
+        updateRewindUi(res.status.count);
+        if (!res.restored || !res.entry) {
+          showToast("Could not restore selected checkpoint", "error");
+          renderRewindModalStatus(res.status);
+          return;
+        }
+        lcd.resetHistory();
+        syncRtcFromHost();
+        if (dbgPanel.isVisible()) {
+          dbgPanel.refresh(true);
+        }
+        rewindModalEl.close();
+        showToast(
+          `Jumped to checkpoint #${idx + 1} (${formatRewindClock(res.entry.timestampMs)})`,
+          "ok",
+        );
+      } catch (err) {
+        showToast(`Rewind jump failed: ${String(err)}`, "error");
+      } finally {
+        rewindJumpBtn.disabled = !rewindSnapshot || rewindSnapshot.count === 0;
+      }
+    },
+    { signal: ac.signal },
+  );
+
+  rewindClearBtn.addEventListener(
+    "click",
+    async () => {
+      try {
+        const status = await emu.rewindClear();
+        updateRewindUi(status.count);
+        renderRewindModalStatus(status);
+        showToast("Cleared rewind history", "ok");
+      } catch (err) {
+        showToast(`Failed to clear rewind history: ${String(err)}`, "error");
+      }
+    },
+    { signal: ac.signal },
+  );
+
+  const closeRewindModal = () => {
+    if (rewindModalEl.open) rewindModalEl.close();
+  };
+  rewindCloseBtn.addEventListener("click", closeRewindModal, { signal: ac.signal });
+  rewindDoneBtn.addEventListener("click", closeRewindModal, { signal: ac.signal });
+  rewindModalEl.addEventListener(
+    "click",
+    (e) => {
+      if (e.target === rewindModalEl) closeRewindModal();
+    },
+    { signal: ac.signal },
+  );
+
+  // Bind pointer handlers to the pre-rendered keypad buttons
   const keyButtons = new Map<string, HTMLButtonElement>();
   // True multi-touch tracking keyed by pointerId so simultaneous presses (e.g. SHIFT + key) work cleanly
   const activePointers = new Map<number, { key: CalcKey; btn: HTMLButtonElement }>();
@@ -229,7 +671,8 @@ async function main() {
       }
       activePointers.set(e.pointerId, { key: k, btn });
       btn.classList.add("pressed");
-      emu.set_key(k.row, k.col, true);
+      emu.setKey(k.row, k.col, true);
+      macrosModal.recordKey(k.row, k.col, true);
       if (e.pointerType === "touch" && typeof navigator.vibrate === "function") {
         navigator.vibrate(8);
       }
@@ -240,7 +683,8 @@ async function main() {
       activePointers.delete(e.pointerId);
       if (!isKeyCurrentlyHeld(entry.key.id)) {
         entry.btn.classList.remove("pressed");
-        emu.set_key(entry.key.row, entry.key.col, false);
+        emu.setKey(entry.key.row, entry.key.col, false);
+        macrosModal.recordKey(entry.key.row, entry.key.col, false);
       }
     };
 
@@ -264,6 +708,16 @@ async function main() {
     );
   };
 
+  const anyModalOpen = (): boolean =>
+    usbModal.open ||
+    filesModalEl.open ||
+    slotsModalEl.open ||
+    shortcutsModalEl.open ||
+    linkModalEl.open ||
+    macrosModalEl.open ||
+    vusbModalEl.open ||
+    rewindModalEl.open;
+
   window.addEventListener(
     "keydown",
     (e) => {
@@ -273,7 +727,7 @@ async function main() {
           shortcutsModalEl.close();
           return;
         }
-        if (!usbModal.open && !filesModalEl.open && !slotsModalEl.open && !linkModalEl.open) {
+        if (!anyModalOpen()) {
           e.preventDefault();
           closeMenus();
           shortcutsModal.open();
@@ -282,13 +736,22 @@ async function main() {
       }
 
       if (
-        usbModal.open ||
-        filesModalEl.open ||
-        slotsModalEl.open ||
-        shortcutsModalEl.open ||
-        linkModalEl.open ||
-        isTypingInField()
+        e.altKey &&
+        e.key === "ArrowLeft" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        !anyModalOpen() &&
+        !isTypingInField()
       ) {
+        e.preventDefault();
+        if (!e.repeat) {
+          void performQuickRewind();
+        }
+        return;
+      }
+
+      if (anyModalOpen() || isTypingInField() || e.altKey || e.ctrlKey || e.metaKey) {
         return;
       }
       const mapped = pcKeyMap.get(e.key);
@@ -296,7 +759,8 @@ async function main() {
       e.preventDefault();
       if (e.repeat) return;
       activePcKeys.set(e.key, mapped);
-      emu.set_key(mapped.row, mapped.col, true);
+      emu.setKey(mapped.row, mapped.col, true);
+      macrosModal.recordKey(mapped.row, mapped.col, true);
       keyButtons.get(mapped.id)?.classList.add("pressed");
     },
     { signal: ac.signal },
@@ -309,7 +773,8 @@ async function main() {
       if (!mapped) return;
       activePcKeys.delete(e.key);
       if (!isKeyCurrentlyHeld(mapped.id)) {
-        emu.set_key(mapped.row, mapped.col, false);
+        emu.setKey(mapped.row, mapped.col, false);
+        macrosModal.recordKey(mapped.row, mapped.col, false);
         keyButtons.get(mapped.id)?.classList.remove("pressed");
       }
     },
@@ -319,7 +784,20 @@ async function main() {
   window.addEventListener(
     "blur",
     () => {
-      emu.clear_keys();
+      const releasedIds = new Set<string>();
+      for (const k of activePcKeys.values()) {
+        if (!releasedIds.has(k.id)) {
+          releasedIds.add(k.id);
+          macrosModal.recordKey(k.row, k.col, false);
+        }
+      }
+      for (const p of activePointers.values()) {
+        if (!releasedIds.has(p.key.id)) {
+          releasedIds.add(p.key.id);
+          macrosModal.recordKey(p.key.row, p.key.col, false);
+        }
+      }
+      emu.clearKeys();
       for (const btn of keyButtons.values()) btn.classList.remove("pressed");
       activePcKeys.clear();
       activePointers.clear();
@@ -330,7 +808,7 @@ async function main() {
   // ROM loading (file picker, drag-and-drop, and USB extraction)
   async function loadRomBytes(name: string, bytes: Uint8Array) {
     currentRomName = name;
-    emu.load_rom(bytes);
+    await emu.load_rom(bytes);
     syncRtcFromHost();
     romBadge.textContent = name;
     romBadge.classList.add("user-rom");
@@ -350,14 +828,14 @@ async function main() {
   async function loadG1aFile(file: File) {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const meta = JSON.parse(emu.load_g1a(bytes)) as {
+      const meta = JSON.parse(await emu.load_g1a(bytes)) as {
         internal_name?: string;
         version?: string;
       };
       const label = meta.internal_name?.trim() || file.name;
       currentRomName = file.name;
       syncRtcFromHost();
-      paused = false;
+      setPaused(false);
       romBadge.textContent = `HLE · ${label}`;
       romBadge.classList.add("user-rom");
       lcd.resetHistory();
@@ -401,7 +879,7 @@ async function main() {
     } else if (
       files.length === 1 &&
       /\.(g1a|g2a)$/i.test(files[0].name) &&
-      (emu.is_using_test_rom() || emu.is_hle_mode())
+      (emu.isUsingTestRom() || emu.isHleMode())
     ) {
       void loadG1aFile(files[0]);
     } else {
@@ -480,9 +958,9 @@ async function main() {
     g1aInput.click();
   });
 
-  document.getElementById("btn-test-rom")!.addEventListener("click", () => {
+  document.getElementById("btn-test-rom")!.addEventListener("click", async () => {
     setLoadRomMenuOpen(false);
-    emu.load_test_rom();
+    await emu.load_test_rom();
     syncRtcFromHost();
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
@@ -507,7 +985,7 @@ async function main() {
     if (!window.confirm("Clear saved ROM, flash, savestate, and all save slots from this browser?")) {
       return;
     }
-    emu.load_test_rom();
+    await emu.load_test_rom();
     syncRtcFromHost();
     romBadge.textContent = "Test ROM";
     romBadge.classList.remove("user-rom");
@@ -517,12 +995,16 @@ async function main() {
     await runExclusiveStorageOp(() => clearAllSaved()).catch((err) => console.warn(err));
   });
 
-  document.getElementById("btn-download-rom")!.addEventListener("click", () => {
+  document.getElementById("btn-download-rom")!.addEventListener("click", async () => {
     closeMenus();
-    const bytes = emu.export_flash();
-    const filename = emu.is_using_test_rom() ? "test-rom.rom" : currentRomName;
-    const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
-    downloadBlob(blob, filename);
+    try {
+      const bytes = await emu.export_flash();
+      const filename = emu.isUsingTestRom() ? "test-rom.rom" : currentRomName;
+      const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
+      downloadBlob(blob, filename);
+    } catch (err) {
+      showToast(`Failed to export ROM: ${String(err)}`, "error");
+    }
   });
 
   // USB ROM Extractor modal
@@ -544,12 +1026,6 @@ async function main() {
 
   let usbAbort: AbortController | null = null;
   let usbPendingInfo: CalcDeviceInfo | undefined;
-
-  function formatBytes(n: number): string {
-    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
-    if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
-    return `${n} B`;
-  }
 
   function formatUsbError(err: unknown): string {
     const msg = err instanceof Error ? err.message : String(err);
@@ -635,9 +1111,10 @@ async function main() {
     usbAbort = new AbortController();
     setUsbUiState("busy");
     try {
+      const flashSize = await emu.rom_dumper_flash_size();
       const result = await streamRomFromStub(
         device,
-        rom_dumper_flash_size(),
+        flashSize,
         updateUsbProgress,
         usbPendingInfo,
         usbAbort.signal,
@@ -676,8 +1153,11 @@ async function main() {
     setUsbUiState("busy");
 
     try {
-      const stub = rom_dumper_stub();
-      const loadAddr = rom_dumper_load_addr();
+      const [stub, loadAddr, flashSize] = await Promise.all([
+        emu.rom_dumper_stub(),
+        emu.rom_dumper_load_addr(),
+        emu.rom_dumper_flash_size(),
+      ]);
       const info = await uploadRomDumperStub(
         device,
         stub,
@@ -691,7 +1171,7 @@ async function main() {
         phase: "reconnecting",
         message: "RAM dumper started on calculator. Waiting for USB reconnect…",
         bytesDone: 0,
-        bytesTotal: rom_dumper_flash_size(),
+        bytesTotal: flashSize,
         bytesPerSec: 0,
         deviceInfo: info,
       });
@@ -702,7 +1182,7 @@ async function main() {
         try {
           const result = await streamRomFromStub(
             reconnected,
-            rom_dumper_flash_size(),
+            flashSize,
             updateUsbProgress,
             info,
             abort.signal,
@@ -720,7 +1200,7 @@ async function main() {
           message:
             "Calculator is running SH7305 ROM DUMP. Click Reconnect & Stream ROM to grant access to the re-enumerated USB device.",
           bytesDone: 0,
-          bytesTotal: rom_dumper_flash_size(),
+          bytesTotal: flashSize,
           bytesPerSec: 0,
           deviceInfo: info,
         });
@@ -781,9 +1261,9 @@ async function main() {
     }
   });
 
-  document.getElementById("btn-reset")!.addEventListener("click", () => {
+  document.getElementById("btn-reset")!.addEventListener("click", async () => {
     closeMenus();
-    emu.reset();
+    await emu.reset();
     syncRtcFromHost();
     void runExclusiveStorageOp(() => clearSavedState()).catch(() => {});
     lcd.resetHistory();
@@ -798,38 +1278,15 @@ async function main() {
   for (const btn of speedButtons) {
     btn.addEventListener("click", () => {
       const raw = btn.dataset.speed;
-      speedMode = raw === "max" ? "max" : ((Number(raw) || 1) as 1 | 2 | 4);
+      const mode: SpeedMode = raw === "max" ? "max" : ((Number(raw) || 1) as 1 | 2 | 4);
+      void emu.setSpeedMode(mode);
       for (const other of speedButtons) {
         other.classList.toggle("active", other === btn);
       }
     });
   }
 
-  // More menu status indicators (Grayscale LCD + Serial Link + GIF Recorder + Mobile Debugger)
-  const moreStatusDot = document.getElementById("more-status-dot") as HTMLElement;
-  const btnGrayscale = document.getElementById("btn-grayscale") as HTMLButtonElement;
-  const grayscalePill = document.getElementById("grayscale-pill") as HTMLElement;
-  const btnRecordGif = document.getElementById("btn-record-gif") as HTMLButtonElement;
-  const recordGifLabel = document.getElementById("record-gif-label") as HTMLElement;
-  const recordGifPill = document.getElementById("record-gif-pill") as HTMLElement;
-  const btnRecIndicator = document.getElementById("btn-rec-indicator") as HTMLButtonElement;
-  const recTimerEl = document.getElementById("rec-timer") as HTMLElement;
-  const linkPill = document.getElementById("link-pill") as HTMLElement;
-  const btnDebugToggle = document.getElementById("btn-debug-toggle") as HTMLButtonElement;
-  const btnDebugMobile = document.getElementById("btn-debug-mobile") as HTMLButtonElement;
-  const debugMobilePill = document.getElementById("debug-mobile-pill") as HTMLElement;
-
-  const gifRecorder = new GifRecorder();
-  let lastRecSec = -1;
-
-  let lastLinkActive = false;
-  const syncMoreStatusDot = () => {
-    const grayOn = lcd.getMode() === "grayscale";
-    const recOn = gifRecorder.isRecording();
-    moreStatusDot.classList.toggle("hidden", !grayOn && !lastLinkActive && !recOn);
-    moreStatusDot.classList.toggle("rec", recOn);
-  };
-
+  // GIF recording (captures frames on main thread, encodes off-main-thread in worker)
   const syncRecordingUi = (now = performance.now()) => {
     const recOn = gifRecorder.isRecording();
     btnRecIndicator.classList.toggle("hidden", !recOn);
@@ -853,38 +1310,59 @@ async function main() {
     showToast("Recording LCD GIF…", "ok");
   };
 
-  const stopGifRecording = (reason?: "limit") => {
+  const stopGifRecording = async (reason?: "limit") => {
     const now = performance.now();
-    let result;
-    try {
-      result = gifRecorder.stop(now);
-    } catch (err) {
-      syncRecordingUi(now);
-      showToast(`GIF recording failed: ${String(err)}`, "error");
-      return;
-    }
+    const raw = gifRecorder.stopRaw(now);
     syncRecordingUi(now);
-    if (!result) return;
-    const filename = `sh7305-lcd-${formatFileTimestamp()}.gif`;
-    downloadBlob(result.blob, filename);
-    const framesLabel = `${result.frameCount} frame${result.frameCount === 1 ? "" : "s"}`;
-    const prefix = reason === "limit" ? "Frame limit reached — saved" : "Saved";
-    showToast(`${prefix} ${filename} (${framesLabel}, ${formatBytes(result.bytes.length)})`, "ok");
+    if (!raw) return;
+    showToast("Encoding GIF…", "ok");
+    try {
+      const bytes = await emu.encodeGif(raw.frames, raw.endTimeMs, raw.scale);
+      const blob = new Blob([bytes as BlobPart], { type: "image/gif" });
+      const filename = `sh7305-lcd-${formatFileTimestamp()}.gif`;
+      downloadBlob(blob, filename);
+      const framesLabel = `${raw.frames.length} frame${raw.frames.length === 1 ? "" : "s"}`;
+      const prefix = reason === "limit" ? "Frame limit reached — saved" : "Saved";
+      showToast(`${prefix} ${filename} (${framesLabel}, ${formatBytes(bytes.length)})`, "ok");
+    } catch (err) {
+      showToast(`GIF encoding failed: ${String(err)}`, "error");
+    }
   };
 
   btnRecordGif.addEventListener("click", () => {
     closeMenus();
     if (gifRecorder.isRecording()) {
-      stopGifRecording();
+      void stopGifRecording();
     } else {
       startGifRecording();
     }
   });
   btnRecIndicator.addEventListener("click", () => {
     closeMenus();
-    stopGifRecording();
+    void stopGifRecording();
   });
 
+  // Macro recording / playback indicator & More menu item
+  btnMacros.addEventListener("click", () => {
+    closeMenus();
+    macrosModal.open();
+  });
+  btnMacroIndicator.addEventListener("click", () => {
+    closeMenus();
+    if (macrosModal.isRecording()) {
+      macrosModal.toggleRecording();
+    } else if (macrosModal.isPlaying()) {
+      macrosModal.stopPlayback();
+    }
+  });
+
+  // Virtual USB Host modal
+  btnVusb.addEventListener("click", () => {
+    closeMenus();
+    vusbModal.open();
+  });
+
+  // Grayscale LCD blending toggle
   const syncGrayscaleUi = () => {
     const enabled = lcd.getMode() === "grayscale";
     btnGrayscale.setAttribute("aria-checked", String(enabled));
@@ -897,7 +1375,7 @@ async function main() {
     const next = lcd.getMode() === "grayscale" ? "crisp" : "grayscale";
     lcd.setMode(next);
     syncGrayscaleUi();
-    refreshLcd(true, false);
+    refreshLcdFromLast(false);
     closeMenus();
     showToast(
       next === "grayscale" ? "Grayscale LCD blending enabled" : "Crisp monochrome LCD enabled",
@@ -929,11 +1407,21 @@ async function main() {
     }
   });
 
-  // Virtual 3-pin serial link (SCIF0) modal
+  // Serial Link (SCIF0 / WebSerial) modal
+  const syncLinkStatus = () => {
+    const linked = serialLinkModal.isLinked();
+    if (linked !== lastLinkActive) {
+      lastLinkActive = linked;
+      linkPill.classList.toggle("hidden", !linked);
+      linkPill.classList.toggle("on", linked);
+      syncMoreStatusDot();
+    }
+  };
   document.getElementById("btn-link")!.addEventListener("click", () => {
     closeMenus();
     serialLinkModal.open();
   });
+  linkModalEl.addEventListener("close", syncLinkStatus, { signal: ac.signal });
 
   // Keyboard shortcuts cheat sheet
   document.getElementById("btn-shortcuts")!.addEventListener("click", () => {
@@ -976,151 +1464,37 @@ async function main() {
     }
   });
 
-  // Serialize IndexedDB writes and pair savestate + dirty NOR flash (`fls0`) in one transaction.
-  let storageEpoch = 0;
-  let flashDirty = false;
-  let storageTail: Promise<void> = Promise.resolve();
-  let storageInFlight = false;
-  let persistPending = false;
-
-  const finishStorageTask = (done: Promise<void>) => {
-    if (storageTail !== done) return;
-    storageInFlight = false;
-    if (persistPending) {
-      persistPending = false;
-      void persistMachineIfUserRom(false);
-    }
-  };
-
-  const runExclusiveStorageOp = (op: () => Promise<void>): Promise<void> => {
-    storageEpoch++;
-    flashDirty = false;
-    persistPending = false;
-    storageInFlight = true;
-    const run = storageTail.then(op, op);
-    const done = run.finally(() => finishStorageTask(done));
-    storageTail = done;
-    return run;
-  };
-
-  const persistMachineIfUserRom = (forceFlash = false): Promise<void> => {
-    if (emu.is_using_test_rom() || emu.is_hle_mode()) return Promise.resolve();
-    if (forceFlash || emu.take_flash_dirty()) {
-      flashDirty = true;
-    }
-    if (storageInFlight) {
-      persistPending = true;
-      return storageTail;
-    }
-
-    const epoch = storageEpoch;
-    const includeFlash = flashDirty;
-    const stateBytes = emu.export_state();
-    const romSnapshot = includeFlash
-      ? { name: currentRomName, bytes: emu.export_flash() }
-      : undefined;
-    flashDirty = false;
-    storageInFlight = true;
-
-    const run = saveSnapshot(stateBytes, romSnapshot).catch(() => {
-      if (includeFlash && epoch === storageEpoch) {
-        flashDirty = true;
-      }
-    });
-    const done = run.finally(() => finishStorageTask(done));
-    storageTail = done;
-    return run;
-  };
-  window.addEventListener("pagehide", () => void persistMachineIfUserRom(false));
-  window.addEventListener("beforeunload", () => void persistMachineIfUserRom(false));
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") void persistMachineIfUserRom(false);
+  // Persistence triggers (periodic + lifecycle best-effort save)
+  window.addEventListener("pagehide", () => void persistMachineIfUserRom(false), {
+    signal: ac.signal,
   });
+  window.addEventListener("beforeunload", () => void persistMachineIfUserRom(false), {
+    signal: ac.signal,
+  });
+  document.addEventListener(
+    "visibilitychange",
+    () => {
+      if (document.visibilityState === "hidden") void persistMachineIfUserRom(false);
+    },
+    { signal: ac.signal },
+  );
   const persistIntervalId = window.setInterval(() => void persistMachineIfUserRom(false), 10_000);
 
   // Prevent toolbar buttons from retaining focus and intercepting keyboard shortcuts
   for (const el of document.querySelectorAll<HTMLButtonElement>(".topbar button")) {
-    el.addEventListener("click", () => el.blur());
+    el.addEventListener("click", () => el.blur(), { signal: ac.signal });
   }
 
-  function syncBacklight(forceRender = false) {
-    const effective = emu.is_lcd_on() && emu.is_backlight_on();
-    if (effective !== lastEffectiveBacklight || forceRender) {
-      lastEffectiveBacklight = effective;
-      lcd.setBacklight(effective);
-      lcdBezel.classList.toggle("backlit", effective);
-      refreshLcd(true, false);
-    }
-  }
-
-  function refreshLcd(force = false, sample = true) {
-    const dirty = emu.take_lcd_dirty();
-    if (!force && !dirty) return;
-    const fb = emu.framebuffer();
-    const bgCss = lcd.render(fb, emu.is_lcd_on(), emu.lcd_contrast(), sample);
-    lcdBezel.style.setProperty("--lcd-bg", bgCss);
-  }
-
+  // Worker frame event stream (drives LCD rendering, GIF capture, SCIF0 TX, VBUS, Rewind, flash persist & debugger)
   let frameCount = 0;
-  let lastFrameTime = 0;
-  let rafId = 0;
-  function frame(now: number) {
-    const dtMs =
-      lastFrameTime === 0
-        ? 16.667
-        : Math.min(Math.max(now - lastFrameTime, 0), MAX_FRAME_DT_MS);
-    lastFrameTime = now;
+  const unsubFrame = emu.onFrame((frame) => {
+    applyFrameDisplay(frame, false, !frame.forced || frame.lcdDirty);
 
-    if (!paused) {
-      // Pace down while a key is physically held in high-speed modes so a normal
-      // tap does not trigger Casio OS key auto-repeat across menus.
-      const keyHeld = activePcKeys.size > 0 || activePointers.size > 0;
-      if (speedMode === "max" && !keyHeld) {
-        const deadline = performance.now() + MAX_SPEED_BUDGET_MS;
-        const chunkCycles = Math.max(10_000, Math.round((4 / 1000) * emu.cpu_hz()));
-        do {
-          const stopReason = emu.step_cycles_debug(chunkCycles);
-          if (stopReason) {
-            dbgPanel.notifyStop(stopReason);
-            break;
-          }
-        } while (!paused && performance.now() < deadline);
-      } else {
-        const effectiveSpeed =
-          speedMode === "max" ? 1 : keyHeld && speedMode > 2 ? 2 : speedMode;
-        const cycles = Math.round((dtMs / 1000) * emu.cpu_hz() * effectiveSpeed);
-        if (cycles > 0) {
-          const stopReason = emu.step_cycles_debug(cycles);
-          if (stopReason) {
-            dbgPanel.notifyStop(stopReason);
-          }
-        }
-      }
-      syncBacklight(false);
-      refreshLcd(lcd.getMode() === "grayscale", true);
-      serialLinkModal.tick();
-      const linked = serialLinkModal.isLinked();
-      if (linked !== lastLinkActive) {
-        lastLinkActive = linked;
-        linkPill.classList.toggle("hidden", !linked);
-        syncMoreStatusDot();
-      }
-      if (dbgPanel.isVisible() && frameCount % 6 === 0) {
-        dbgPanel.refresh(false);
-      }
-    } else {
-      serialLinkModal.tick();
-      const linked = serialLinkModal.isLinked();
-      if (linked !== lastLinkActive) {
-        lastLinkActive = linked;
-        linkPill.classList.toggle("hidden", !linked);
-        syncMoreStatusDot();
-      }
-    }
     if (gifRecorder.isRecording()) {
+      const now = performance.now();
       const outcome = gifRecorder.captureIfChanged(lcd.getCurrentFrame(), now);
       if (outcome === "limit_reached") {
-        stopGifRecording("limit");
+        void stopGifRecording("limit");
       } else {
         const sec = Math.floor(gifRecorder.getElapsedMs(now) / 1000);
         if (sec !== lastRecSec) {
@@ -1129,8 +1503,58 @@ async function main() {
         }
       }
     }
+
+    if (frame.scifTx.length > 0) {
+      serialLinkModal.handleEmulatedTx(frame.scifTx);
+    }
+    syncLinkStatus();
+
+    if (frame.usbVbus !== lastVbusAttached) {
+      vusbModal.setVbusAttached(frame.usbVbus);
+      syncVbusUi(frame.usbVbus);
+    }
+
+    if (frame.rewindCount !== lastRewindCount) {
+      updateRewindUi(frame.rewindCount);
+    }
+
+    if (frame.flashDirty) {
+      flashDirty = true;
+      schedulePersist();
+    }
+
+    if (frame.stopReason) {
+      paused = true;
+      dbgPanel.notifyStop(frame.stopReason);
+    }
+
+    if (dbgPanel.isVisible() && frameCount % 6 === 0) {
+      dbgPanel.refresh(false);
+    }
+
     frameCount++;
-    rafId = requestAnimationFrame(frame);
+  });
+
+  // Lightweight UI heartbeat for link badge and GIF timer while LCD is static
+  const statusPollTimerId = window.setInterval(() => {
+    syncLinkStatus();
+    if (gifRecorder.isRecording()) {
+      const sec = Math.floor(gifRecorder.getElapsedMs(performance.now()) / 1000);
+      if (sec !== lastRecSec) {
+        lastRecSec = sec;
+        recTimerEl.textContent = formatRecordingDuration(sec * 1000);
+      }
+    }
+  }, 500);
+
+  // Paint initial frame and sync status indicators from cached worker snapshot
+  if (emu.lastFrame) {
+    applyFrameDisplay(emu.lastFrame, true, false);
+    vusbModal.setVbusAttached(emu.lastFrame.usbVbus);
+    syncVbusUi(emu.lastFrame.usbVbus);
+    updateRewindUi(emu.lastFrame.rewindCount);
+  } else {
+    void emu.forceFrame();
   }
 
   const workspace = document.querySelector<HTMLElement>(".workspace");
@@ -1139,17 +1563,18 @@ async function main() {
   void document.fonts?.ready.then(() => fitCalculator());
   fitCalculator();
 
-  // Prevent duplicate animation loops and key listeners during Vite HMR
+  // Prevent duplicate workers, intervals, and key listeners during Vite HMR
   const hot = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;
   hot?.dispose(() => {
-    cancelAnimationFrame(rafId);
-    clearInterval(persistIntervalId);
+    unsubFrame();
+    window.clearInterval(persistIntervalId);
+    window.clearInterval(statusPollTimerId);
+    window.clearTimeout(persistDebounceTimer);
+    window.clearTimeout(toastTimer);
     resizeObserver.disconnect();
     ac.abort();
+    emu.dispose();
   });
-
-  syncBacklight(true);
-  rafId = requestAnimationFrame(frame);
 }
 
 main().catch((err) => {

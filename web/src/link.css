@@ -1,4 +1,4 @@
-/* Virtual 3-Pin Serial Link (SCIF0) & Console Modal */
+/* 3-Pin Serial Link (SCIF0) — Virtual Tabs + WebSerial Hardware Bridge & Console Modal */
 
 .modal.slink-dialog {
   width: min(680px, calc(100vw - 24px));
@@ -52,7 +52,55 @@
   overflow: hidden;
 }
 
-/* Virtual cable bar */
+/* Segmented transport mode switcher */
+.slink-mode-bar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #101318;
+  border: 1px solid #232934;
+}
+
+.slink-mode-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted, #8b95a5);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.slink-mode-btn:hover {
+  color: var(--text, #e6ebf2);
+  background: rgba(37, 43, 54, 0.65);
+}
+
+.slink-mode-btn.active {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.42);
+  color: #93c5fd;
+}
+
+.slink-mode-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25);
+  flex: 0 0 auto;
+}
+
+/* Transport control card */
 .slink-cable-card {
   display: flex;
   flex-direction: column;
@@ -76,6 +124,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 
 .slink-dot {
@@ -102,6 +151,17 @@
   color: var(--text, #e6ebf2);
 }
 
+.slink-conn-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.38);
+  color: #86efac;
+}
+
 .slink-cable-controls {
   display: flex;
   align-items: center;
@@ -109,7 +169,17 @@
   flex-wrap: wrap;
 }
 
-.slink-channel-label {
+.slink-serial-config {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid #1d222c;
+}
+
+.slink-channel-label,
+.slink-field-label {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -133,6 +203,12 @@
 .slink-input:focus,
 .slink-select:focus {
   border-color: var(--accent, #3b82f6);
+}
+
+.slink-input:disabled,
+.slink-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .slink-channel-input {
@@ -394,5 +470,9 @@
   .slink-send-input {
     flex-basis: 100%;
     order: 3;
+  }
+
+  .slink-serial-config {
+    gap: 8px;
   }
 }

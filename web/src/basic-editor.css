@@ -243,3 +243,322 @@
   background: rgba(34, 197, 94, 0.14);
   border-color: rgba(34, 197, 94, 0.65);
 }
+
+/* Memory Region Segmented Tabs (Storage Memory fls0 / Main Memory MCS) */
+
+.mem-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #101318;
+  border: 1px solid #232934;
+}
+
+.mem-tab-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.mem-tab-btn code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+}
+
+.mem-tab-btn:hover:not(.active) {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.mem-tab-btn.active {
+  background: #222938;
+  border-color: rgba(59, 130, 246, 0.45);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+.mem-tab-btn.active code {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+.mem-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* Main Memory (MCS) Inspector & Exporter */
+
+.mm-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mm-stats {
+  min-width: 0;
+}
+
+.mm-summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mm-summary-actions .btn.sm,
+.mm-card-actions .btn.sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  line-height: 1.15;
+}
+
+.mm-bar-used {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #10b981, #34d399);
+  transition: width 0.15s ease;
+}
+
+.mm-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mm-chip {
+  appearance: none;
+  border: 1px solid #2b3342;
+  background: #141922;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.mm-chip:hover {
+  color: var(--text);
+  border-color: #3f495a;
+  background: #1b2230;
+}
+
+.mm-chip.active {
+  color: #e6ebf2;
+  border-color: var(--accent);
+  background: rgba(59, 130, 246, 0.18);
+}
+
+.mm-chip-count {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+}
+
+.mm-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  transform: translateZ(0);
+  padding-right: 2px;
+}
+
+.mm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: #101318;
+  border: 1px solid #232934;
+}
+
+.mm-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mm-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mm-kind-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #1e2430;
+  border: 1px solid #303848;
+  color: #cbd5e1;
+  flex-shrink: 0;
+}
+
+.mm-kind-pill.kind-program {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.35);
+  color: #86efac;
+}
+
+.mm-kind-pill.kind-list {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.38);
+  color: #93c5fd;
+}
+
+.mm-kind-pill.kind-matrix {
+  background: rgba(168, 85, 247, 0.16);
+  border-color: rgba(168, 85, 247, 0.38);
+  color: #d8b4fe;
+}
+
+.mm-kind-pill.kind-vwin,
+.mm-kind-pill.kind-ydata,
+.mm-kind-pill.kind-equation {
+  background: rgba(245, 196, 81, 0.14);
+  border-color: rgba(245, 196, 81, 0.35);
+  color: #fde68a;
+}
+
+.mm-kind-pill.kind-picture,
+.mm-kind-pill.kind-capture {
+  background: rgba(236, 72, 153, 0.14);
+  border-color: rgba(236, 72, 153, 0.35);
+  color: #f9a8d4;
+}
+
+.mm-kind-pill.kind-alpha_var,
+.mm-kind-pill.kind-stat {
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(20, 184, 166, 0.35);
+  color: #5eead4;
+}
+
+.mm-item-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mm-dir-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #1a1f29;
+  border: 1px solid #2b3240;
+  color: var(--muted);
+}
+
+.mm-dim-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  color: #bfdbfe;
+}
+
+.mm-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mm-card-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.mm-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mm-preview {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #0b0e13;
+  border: 1px solid #1f2532;
+  color: #d7e0ec;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+.mm-preview.collapsed {
+  max-height: 7.4em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 62%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 62%, transparent 100%);
+}
+
+.mm-preview-toggle {
+  align-self: flex-start;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #93c5fd;
+  font-size: 11px;
+  padding: 1px 2px;
+  cursor: pointer;
+}
+
+.mm-preview-toggle:hover {
+  text-decoration: underline;
+  color: #bfdbfe;
+}

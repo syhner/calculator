@@ -1,15 +1,8 @@
-import type { Emulator } from "./wasm/calculator_wasm";
+import type { EmuClient } from "./emu-client";
 import { SymbolTable, parseSymbols } from "./symbols";
 import "./debugger-ext.css";
 
 type DbgTab = "cpu" | "mem" | "breaks" | "prof" | "hw" | "mmio";
-
-type ProfilerEmu = Emulator & {
-  set_profiler_enabled?: (enabled: boolean) => void;
-  is_profiler_enabled?: () => boolean;
-  reset_profiler?: () => void;
-  profiler_snapshot_json?: (top_n: number) => string;
-};
 
 interface ProfilerHotspot {
   pc: number;
@@ -234,12 +227,20 @@ function formatCompactCount(n: number): string {
 const STEP_MAX_CYCLES = 2_000_000;
 
 export class DebuggerPanel {
-  private readonly emu: ProfilerEmu;
+  private readonly emu: EmuClient;
   private readonly root: HTMLElement;
   private readonly hooks: DebuggerHooks;
+  private readonly signal: AbortSignal;
   private visible = false;
   private activeTab: DbgTab = "cpu";
   private stopBanner = "";
+
+  // Async refresh coalescing & execution guard
+  private refreshGen = 0;
+  private refreshInFlight = false;
+  private stepping = false;
+  private rewindCount = -1;
+  private lastDebugRunActive: boolean | null = null;
 
   // Loaded ELF / .map symbol table
   private symbols = new SymbolTable();
@@ -261,6 +262,8 @@ export class DebuggerPanel {
 
   // DOM references
   private btnPause!: HTMLButtonElement;
+  private btnStepBack!: HTMLButtonElement;
+  private rewindCountEl!: HTMLElement;
   private statusPill!: HTMLElement;
   private statusMeta!: HTMLElement;
   private stopBannerEl!: HTMLElement;
@@ -331,43 +334,73 @@ export class DebuggerPanel {
   private hwBodyEl!: HTMLElement;
   private mmioBodyEl!: HTMLElement;
 
-  constructor(root: HTMLElement, emu: Emulator, hooks: DebuggerHooks, signal: AbortSignal) {
+  constructor(root: HTMLElement, emu: EmuClient, hooks: DebuggerHooks, signal: AbortSignal) {
     this.root = root;
-    this.emu = emu as ProfilerEmu;
+    this.emu = emu;
     this.hooks = hooks;
+    this.signal = signal;
     this.buildDom();
     this.bindEvents(signal);
+    this.updateRewindCount(this.emu.getRewindCount());
+    const unsubFrame = this.emu.onFrame((frame) => {
+      this.updateRewindCount(frame.rewindCount);
+    });
+    signal.addEventListener("abort", unsubFrame, { once: true });
   }
 
   public isVisible(): boolean {
     return this.visible;
   }
 
-  public setVisible(visible: boolean) {
+  public setVisible(visible: boolean): void {
     this.visible = visible;
     this.root.classList.toggle("hidden", !visible);
-    if (visible) this.refresh(false);
+    if (visible) {
+      this.updateRewindCount(this.emu.getRewindCount());
+      this.scheduleRefresh(true, false);
+    } else {
+      this.refreshGen++;
+      this.refreshInFlight = false;
+    }
   }
 
-  public notifyStop(reason: string) {
+  public notifyStop(reason: string): void {
     if (!reason) return;
     this.stopBanner = reason;
     this.hooks.setPaused(true);
     this.hooks.syncBacklight(false);
     this.hooks.refreshLcd(true);
+    this.updateRewindCount(this.emu.getRewindCount());
     this.refresh(true);
   }
 
-  public clearStopBanner() {
+  public clearStopBanner(): void {
     this.stopBanner = "";
   }
 
-  public onMachineReset() {
+  public onMachineReset(): void {
     this.prevCpu = null;
     this.changedRegs.clear();
     this.stopBanner = "";
     this.disasmFollowPc = true;
-    this.refresh(false);
+    this.lastDebugRunActive = null;
+    this.updateRewindCount(this.emu.getRewindCount());
+    this.scheduleRefresh(true, false);
+  }
+
+  public updateRewindCount(count: number): void {
+    const normalized = Math.max(0, Math.floor(count));
+    if (normalized === this.rewindCount && this.btnStepBack.disabled === (normalized === 0)) {
+      return;
+    }
+    this.rewindCount = normalized;
+    this.btnStepBack.disabled = normalized === 0;
+    this.btnStepBack.title =
+      normalized === 0
+        ? "Step back to previous checkpoint (0 available)"
+        : `Step back to previous checkpoint (${normalized} available)`;
+    this.rewindCountEl.textContent = String(normalized);
+    this.rewindCountEl.classList.toggle("hidden", normalized === 0);
   }
 
   private buildDom() {
@@ -375,6 +408,7 @@ export class DebuggerPanel {
       <div class="dbg-exec-bar">
         <div class="dbg-controls">
           <button id="dbg-pause" class="btn primary" type="button" title="Pause / Resume (F5)">Pause</button>
+          <button id="dbg-step-back" class="btn dbg-step-back" type="button" title="Step back to previous checkpoint (0 available)" disabled>⏮ Back <span id="dbg-rewind-count" class="dbg-rewind-count hidden">0</span></button>
           <button id="dbg-step" class="btn" type="button" title="Step 1 instruction (F11)">Step</button>
           <button id="dbg-over" class="btn" type="button" title="Step over call (F10)">Over</button>
           <button id="dbg-out" class="btn" type="button" title="Step out to PR (Shift+F11)">Out</button>
@@ -598,6 +632,8 @@ export class DebuggerPanel {
 
     const q = <T extends HTMLElement>(sel: string) => this.root.querySelector<T>(sel)!;
     this.btnPause = q("#dbg-pause");
+    this.btnStepBack = q("#dbg-step-back");
+    this.rewindCountEl = q("#dbg-rewind-count");
     this.statusPill = q("#dbg-status-pill");
     this.statusMeta = q("#dbg-status-meta");
     this.stopBannerEl = q("#dbg-stop-banner");
@@ -672,11 +708,12 @@ export class DebuggerPanel {
 
     // Execution controls
     on(this.btnPause, "click", () => this.togglePause());
-    on(this.root.querySelector("#dbg-step")!, "click", () => this.doStepInto());
-    on(this.root.querySelector("#dbg-over")!, "click", () => this.doStepOver());
-    on(this.root.querySelector("#dbg-out")!, "click", () => this.doStepOut());
-    on(this.root.querySelector("#dbg-frame")!, "click", () => this.doStepFrame());
-    on(this.root.querySelector("#dbg-step100")!, "click", () => this.doStepCycles(100));
+    on(this.btnStepBack, "click", () => void this.doStepBack());
+    on(this.root.querySelector("#dbg-step")!, "click", () => void this.doStepInto());
+    on(this.root.querySelector("#dbg-over")!, "click", () => void this.doStepOver());
+    on(this.root.querySelector("#dbg-out")!, "click", () => void this.doStepOut());
+    on(this.root.querySelector("#dbg-frame")!, "click", () => void this.doStepFrame());
+    on(this.root.querySelector("#dbg-step100")!, "click", () => void this.doStepCycles(100));
     on(this.root.querySelector("#dbg-stop-dismiss")!, "click", () => {
       this.stopBanner = "";
       this.stopBannerEl.classList.add("hidden");
@@ -697,7 +734,7 @@ export class DebuggerPanel {
       this.symError = "";
       this.updateSymbolStatus();
       this.updateSymbolDatalist("");
-      this.refresh(false);
+      this.scheduleRefresh(true, false);
     });
 
     // Symbol autocomplete on address inputs
@@ -732,13 +769,13 @@ export class DebuggerPanel {
           this.togglePause();
         } else if (e.key === "F10") {
           e.preventDefault();
-          this.doStepOver();
+          void this.doStepOver();
         } else if (e.key === "F11") {
           e.preventDefault();
           if (e.shiftKey) {
-            this.doStepOut();
+            void this.doStepOut();
           } else {
-            this.doStepInto();
+            void this.doStepInto();
           }
         }
       },
@@ -756,9 +793,12 @@ export class DebuggerPanel {
         if (entered === null) return;
         const parsed = parseHexAddr(entered);
         if (parsed === null) return;
-        if (this.emu.set_register(reg, parsed)) {
-          this.refresh(true);
-        }
+        void this.emu
+          .set_register(reg, parsed)
+          .then((ok) => {
+            if (ok) this.refresh(true);
+          })
+          .catch((err) => this.logAsyncError("set_register", err));
         return;
       }
       const jumpBtn = target.closest<HTMLElement>("[data-reg-jump]");
@@ -775,7 +815,7 @@ export class DebuggerPanel {
     // Disassembly controls
     on(this.disasmFollowEl, "change", () => {
       this.disasmFollowPc = this.disasmFollowEl.checked;
-      this.refresh(false);
+      this.scheduleRefresh(true, false);
     });
     on(this.disasmAddrInput, "change", () => {
       const parsed = this.resolveAddrInput(this.disasmAddrInput.value);
@@ -784,21 +824,23 @@ export class DebuggerPanel {
       this.disasmAddrInput.value = hex(this.disasmAddr);
       this.disasmFollowPc = false;
       this.disasmFollowEl.checked = false;
-      this.refresh(false);
+      this.scheduleRefresh(true, false);
     });
     on(this.disasmBodyEl, "click", (e) => {
       const target = e.target as HTMLElement;
       const runBtn = target.closest<HTMLElement>("[data-run-to]");
       if (runBtn) {
         const addr = Number(runBtn.dataset.runTo) >>> 0;
-        this.doRunTo(addr);
+        void this.doRunTo(addr);
         return;
       }
       const bpBtn = target.closest<HTMLElement>("[data-bp-toggle]");
       if (bpBtn) {
         const addr = Number(bpBtn.dataset.bpToggle) >>> 0;
-        this.emu.toggle_breakpoint(addr);
-        this.refresh(false);
+        void this.emu
+          .toggle_breakpoint(addr)
+          .then(() => this.scheduleRefresh(true, false))
+          .catch((err) => this.logAsyncError("toggle_breakpoint", err));
       }
     });
 
@@ -808,37 +850,40 @@ export class DebuggerPanel {
       if (parsed !== null) {
         this.memAddr = parsed;
         this.memAddrInput.value = hex(this.memAddr);
-        this.refresh(false);
+        this.scheduleRefresh(true, false);
       }
     });
     on(this.memLenSelect, "change", () => {
       this.memLen = Number.parseInt(this.memLenSelect.value, 10) || 128;
-      this.refresh(false);
+      this.scheduleRefresh(true, false);
     });
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-mem-delta]")) {
       on(btn, "click", () => {
         const delta = Number.parseInt(btn.dataset.memDelta!, 10);
         this.memAddr = (this.memAddr + delta) >>> 0;
         this.memAddrInput.value = hex(this.memAddr);
-        this.refresh(false);
+        this.scheduleRefresh(true, false);
       });
     }
     on(this.root.querySelector("#dbg-mem-jumps")!, "click", (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-jump]");
       if (!btn) return;
       const key = btn.dataset.jump!;
-      let addr = this.memAddr;
-      if (key === "pc") addr = this.emu.pc() >>> 0;
-      else if (key === "sp") addr = this.emu.registers()[15] >>> 0;
-      else if (key === "pr") addr = this.emu.pr() >>> 0;
-      else if (key === "gbr") addr = this.emu.gbr() >>> 0;
-      else {
-        const parsed = parseHexAddr(key);
-        if (parsed !== null) addr = parsed;
-      }
-      this.memAddr = addr;
-      this.memAddrInput.value = hex(addr);
-      this.refresh(false);
+      void (async () => {
+        let addr = this.memAddr;
+        if (key === "pc") addr = (await this.emu.pc()) >>> 0;
+        else if (key === "sp") addr = (await this.emu.registers())[15] >>> 0;
+        else if (key === "pr") addr = (await this.emu.pr()) >>> 0;
+        else if (key === "gbr") addr = (await this.emu.gbr()) >>> 0;
+        else {
+          const parsed = parseHexAddr(key);
+          if (parsed !== null) addr = parsed;
+        }
+        if (this.signal.aborted) return;
+        this.memAddr = addr;
+        this.memAddrInput.value = hex(addr);
+        this.scheduleRefresh(true, false);
+      })().catch((err) => this.logAsyncError("mem jump", err));
     });
     on(this.memBodyEl, "click", (e) => {
       const cell = (e.target as HTMLElement).closest<HTMLElement>("[data-mem-byte]");
@@ -849,21 +894,28 @@ export class DebuggerPanel {
       if (entered === null) return;
       const parsed = parseHexAddr(entered);
       if (parsed === null || parsed > 0xff) return;
-      if (!this.emu.poke_memory(addr, parsed)) {
-        this.stopBanner = `0x${hex(addr)} is read-only (Flash/MMIO/unmapped)`;
-      }
-      this.refresh(false);
+      void this.emu
+        .poke_memory(addr, parsed)
+        .then((ok) => {
+          if (!ok) {
+            this.stopBanner = `0x${hex(addr)} is read-only (Flash/MMIO/unmapped)`;
+          }
+          this.scheduleRefresh(true, false);
+        })
+        .catch((err) => this.logAsyncError("poke_memory", err));
     });
 
     // Break-on-event flags
     const syncBreakFlags = () => {
-      this.emu.set_break_flags(
-        this.chkBreakIllegal.checked,
-        this.chkBreakExc.checked,
-        this.chkBreakIrq.checked,
-        this.chkBreakSyscall.checked,
-      );
-      this.refreshBadges();
+      void this.emu
+        .set_break_flags(
+          this.chkBreakIllegal.checked,
+          this.chkBreakExc.checked,
+          this.chkBreakIrq.checked,
+          this.chkBreakSyscall.checked,
+        )
+        .then(() => this.refreshBadges())
+        .catch((err) => this.logAsyncError("set_break_flags", err));
     };
     on(this.chkBreakIllegal, "change", syncBreakFlags);
     on(this.chkBreakExc, "change", syncBreakFlags);
@@ -875,20 +927,26 @@ export class DebuggerPanel {
       e.preventDefault();
       const addr = this.resolveAddrInput(this.bpAddrInput.value);
       if (addr === null) return;
-      this.emu.add_breakpoint(addr);
       this.bpAddrInput.value = "";
-      this.refresh(false);
+      void this.emu
+        .add_breakpoint(addr)
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("add_breakpoint", err));
     });
     on(this.root.querySelector("#dbg-bp-clear")!, "click", () => {
-      this.emu.clear_breakpoints();
-      this.refresh(false);
+      void this.emu
+        .clear_breakpoints()
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("clear_breakpoints", err));
     });
     on(this.bpListEl, "click", (e) => {
       const target = e.target as HTMLElement;
       const del = target.closest<HTMLElement>("[data-bp-del]");
       if (del) {
-        this.emu.remove_breakpoint(Number(del.dataset.bpDel) >>> 0);
-        this.refresh(false);
+        void this.emu
+          .remove_breakpoint(Number(del.dataset.bpDel) >>> 0)
+          .then(() => this.scheduleRefresh(true, false))
+          .catch((err) => this.logAsyncError("remove_breakpoint", err));
         return;
       }
       const jump = target.closest<HTMLElement>("[data-disasm-jump]");
@@ -903,20 +961,28 @@ export class DebuggerPanel {
       const addr = this.resolveAddrInput(this.wpAddrInput.value);
       if (addr === null) return;
       const len = Number.parseInt(this.wpLenSelect.value, 10) || 4;
-      this.emu.add_watchpoint(addr, len, this.wpReadChk.checked, this.wpWriteChk.checked);
+      const onRead = this.wpReadChk.checked;
+      const onWrite = this.wpWriteChk.checked;
       this.wpAddrInput.value = "";
-      this.refresh(false);
+      void this.emu
+        .add_watchpoint(addr, len, onRead, onWrite)
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("add_watchpoint", err));
     });
     on(this.root.querySelector("#dbg-wp-clear")!, "click", () => {
-      this.emu.clear_watchpoints();
-      this.refresh(false);
+      void this.emu
+        .clear_watchpoints()
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("clear_watchpoints", err));
     });
     on(this.wpListEl, "click", (e) => {
       const target = e.target as HTMLElement;
       const del = target.closest<HTMLElement>("[data-wp-del]");
       if (del) {
-        this.emu.remove_watchpoint(Number(del.dataset.wpDel));
-        this.refresh(false);
+        void this.emu
+          .remove_watchpoint(Number(del.dataset.wpDel))
+          .then(() => this.scheduleRefresh(true, false))
+          .catch((err) => this.logAsyncError("remove_watchpoint", err));
         return;
       }
       const jump = target.closest<HTMLElement>("[data-mem-jump]");
@@ -927,12 +993,16 @@ export class DebuggerPanel {
 
     // Trace controls
     on(this.chkTraceEnabled, "change", () => {
-      this.emu.set_trace_enabled(this.chkTraceEnabled.checked);
-      this.refresh(false);
+      void this.emu
+        .set_trace_enabled(this.chkTraceEnabled.checked)
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("set_trace_enabled", err));
     });
     on(this.root.querySelector("#dbg-trace-clear")!, "click", () => {
-      this.emu.clear_trace();
-      this.refresh(false);
+      void this.emu
+        .clear_trace()
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("clear_trace", err));
     });
     on(this.traceBodyEl, "click", (e) => {
       const jump = (e.target as HTMLElement).closest<HTMLElement>("[data-disasm-jump]");
@@ -941,15 +1011,17 @@ export class DebuggerPanel {
 
     // Profiler controls
     on(this.profToggleBtn, "click", () => {
-      if (!this.emu.set_profiler_enabled || !this.emu.is_profiler_enabled) return;
-      const next = !this.emu.is_profiler_enabled();
-      this.emu.set_profiler_enabled(next);
-      this.refresh(false);
+      void (async () => {
+        const next = !(await this.emu.is_profiler_enabled());
+        await this.emu.set_profiler_enabled(next);
+        this.scheduleRefresh(true, false);
+      })().catch((err) => this.logAsyncError("toggle_profiler", err));
     });
     on(this.profResetBtn, "click", () => {
-      if (!this.emu.reset_profiler) return;
-      this.emu.reset_profiler();
-      this.refresh(false);
+      void this.emu
+        .reset_profiler()
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("reset_profiler", err));
     });
     on(this.profHotspotsEl, "click", (e) => {
       const row = (e.target as HTMLElement).closest<HTMLElement>("[data-disasm-jump]");
@@ -964,11 +1036,13 @@ export class DebuggerPanel {
       for (const b of this.root.querySelectorAll<HTMLButtonElement>("[data-mmio-filter]")) {
         b.classList.toggle("active", b === btn);
       }
-      this.refresh(false);
+      this.scheduleRefresh(true, false);
     });
     on(this.root.querySelector("#dbg-mmio-clear")!, "click", () => {
-      this.emu.clear_mmio_log();
-      this.refresh(false);
+      void this.emu
+        .clear_mmio_log()
+        .then(() => this.scheduleRefresh(true, false))
+        .catch((err) => this.logAsyncError("clear_mmio_log", err));
     });
     on(this.mmioBodyEl, "click", (e) => {
       const jump = (e.target as HTMLElement).closest<HTMLElement>("[data-disasm-jump]");
@@ -990,7 +1064,7 @@ export class DebuggerPanel {
     }
     this.updateSymbolStatus();
     this.updateSymbolDatalist("");
-    this.refresh(false);
+    this.scheduleRefresh(true, false);
   }
 
   private updateSymbolStatus() {
@@ -1073,7 +1147,7 @@ export class DebuggerPanel {
     for (const [k, pane] of this.tabPanes) {
       pane.classList.toggle("hidden", k !== tab);
     }
-    this.refresh(false);
+    this.scheduleRefresh(true, false);
   }
 
   private jumpToDisasm(addr: number) {
@@ -1090,50 +1164,116 @@ export class DebuggerPanel {
     this.selectTab("mem");
   }
 
+  private logAsyncError(context: string, err: unknown) {
+    if (!this.signal.aborted) {
+      console.warn(`Debugger ${context} failed:`, err);
+    }
+  }
+
   private togglePause() {
     const nextPaused = !this.hooks.isPaused();
     this.hooks.setPaused(nextPaused);
     if (!nextPaused) {
       this.stopBanner = "";
     }
-    this.refresh(false);
+    this.scheduleRefresh(true, false);
   }
 
   private finishStep(reason: string) {
     this.hooks.setPaused(true);
     this.stopBanner = reason;
+    this.updateRewindCount(this.emu.getRewindCount());
     this.hooks.syncBacklight(false);
     this.hooks.refreshLcd(true);
     this.refresh(true);
   }
 
-  private doStepInto() {
-    this.finishStep(this.emu.step_instruction_debug());
+  private async runStepAction(label: string, fn: () => Promise<string>): Promise<void> {
+    if (this.stepping) return;
+    this.stepping = true;
+    try {
+      this.hooks.setPaused(true);
+      const reason = await fn();
+      if (this.signal.aborted) return;
+      this.finishStep(reason);
+    } catch (err) {
+      this.logAsyncError(label, err);
+    } finally {
+      this.stepping = false;
+    }
   }
 
-  private doStepOver() {
-    this.finishStep(this.emu.step_over(STEP_MAX_CYCLES));
+  private async doStepBack(): Promise<void> {
+    if (this.stepping) return;
+    this.stepping = true;
+    try {
+      this.hooks.setPaused(true);
+      const res = await this.emu.rewindBack(1);
+      if (this.signal.aborted) return;
+      this.updateRewindCount(res.status.count);
+      if (res.restored && res.entry) {
+        this.stopBanner = `Rewound to cycle ${Math.floor(res.entry.cycles).toLocaleString()} (${res.entry.label})`;
+        this.hooks.syncBacklight(true);
+        this.hooks.refreshLcd(true);
+        this.refresh(true);
+      } else {
+        this.btnStepBack.disabled = true;
+        this.stopBanner = "No earlier rewind checkpoints available";
+        this.stopBannerText.textContent = this.stopBanner;
+        this.stopBannerEl.classList.remove("hidden");
+        this.scheduleRefresh(true, false);
+      }
+    } catch (err) {
+      this.logAsyncError("step_back", err);
+    } finally {
+      this.stepping = false;
+    }
   }
 
-  private doStepOut() {
-    this.finishStep(this.emu.step_out(STEP_MAX_CYCLES));
+  private doStepInto(): Promise<void> {
+    return this.runStepAction("step_instruction_debug", () => this.emu.step_instruction_debug());
   }
 
-  private doRunTo(addr: number) {
-    this.finishStep(this.emu.run_to(addr, STEP_MAX_CYCLES));
+  private doStepOver(): Promise<void> {
+    return this.runStepAction("step_over", () => this.emu.step_over(STEP_MAX_CYCLES));
   }
 
-  private doStepFrame() {
-    const budget = Math.max(100_000, Math.round(this.emu.cpu_hz() / 15));
-    this.finishStep(this.emu.step_frame(budget));
+  private doStepOut(): Promise<void> {
+    return this.runStepAction("step_out", () => this.emu.step_out(STEP_MAX_CYCLES));
   }
 
-  private doStepCycles(cycles: number) {
-    this.finishStep(this.emu.step_cycles_debug(cycles));
+  private doRunTo(addr: number): Promise<void> {
+    return this.runStepAction("run_to", () => this.emu.run_to(addr, STEP_MAX_CYCLES));
   }
 
-  private refreshBadges() {
-    const breaks = JSON.parse(this.emu.debug_breaks_json()) as BreaksSnapshot;
+  private doStepFrame(): Promise<void> {
+    return this.runStepAction("step_frame", async () => {
+      const cpuHz = await this.emu.cpu_hz();
+      const budget = Math.max(100_000, Math.round(cpuHz / 15));
+      return this.emu.step_frame(budget);
+    });
+  }
+
+  private doStepCycles(cycles: number): Promise<void> {
+    return this.runStepAction("step_cycles_debug", () => this.emu.step_cycles_debug(cycles));
+  }
+
+  private syncWorkerDebugRun(breaks: BreaksSnapshot): void {
+    const hasHooks =
+      breaks.breakpoints.length > 0 ||
+      breaks.watchpoints.length > 0 ||
+      breaks.break_on_illegal ||
+      breaks.break_on_exception ||
+      breaks.break_on_interrupt ||
+      breaks.break_on_syscall ||
+      breaks.trace_enabled;
+    if (hasHooks !== this.lastDebugRunActive) {
+      this.lastDebugRunActive = hasHooks;
+      void this.emu.setDebugRunActive(hasHooks).catch((err) => this.logAsyncError("setDebugRunActive", err));
+    }
+  }
+
+  private applyBadges(breaks: BreaksSnapshot, mmioCount: number, profEnabled: boolean): void {
     const totalBreaks =
       breaks.breakpoints.length +
       breaks.watchpoints.length +
@@ -1144,99 +1284,226 @@ export class DebuggerPanel {
     this.badgeBreaks.textContent = String(totalBreaks);
     this.badgeBreaks.classList.toggle("hidden", totalBreaks === 0);
 
-    const mmio = JSON.parse(this.emu.debug_mmio_json()) as MmioRow[];
-    this.badgeMmio.textContent = String(mmio.length);
-    this.badgeMmio.classList.toggle("hidden", mmio.length === 0);
+    this.badgeMmio.textContent = String(mmioCount);
+    this.badgeMmio.classList.toggle("hidden", mmioCount === 0);
 
-    const profOn = Boolean(this.emu.is_profiler_enabled?.());
-    this.badgeProf.classList.toggle("hidden", !profOn);
+    this.badgeProf.classList.toggle("hidden", !profEnabled);
+    this.syncWorkerDebugRun(breaks);
   }
 
-  public refresh(trackDiff = false) {
-    if (!this.visible) return;
+  private async refreshBadges(): Promise<void> {
+    const [breaksJson, mmioJson, profEnabled] = await Promise.all([
+      this.emu.debug_breaks_json(),
+      this.emu.debug_mmio_json(),
+      this.emu.is_profiler_enabled(),
+    ]);
+    if (this.signal.aborted) return;
+    const breaks = JSON.parse(breaksJson) as BreaksSnapshot;
+    const mmio = JSON.parse(mmioJson) as MmioRow[];
+    this.applyBadges(breaks, mmio.length, profEnabled);
+  }
 
-    const cpu = JSON.parse(this.emu.debug_cpu_json()) as CpuSnapshot;
-    const paused = this.hooks.isPaused();
+  public refresh(force = false): void {
+    this.scheduleRefresh(force, force);
+  }
 
-    // Update execution bar
-    this.btnPause.textContent = paused ? "Resume" : "Pause";
-    this.btnPause.classList.toggle("primary", paused);
+  private scheduleRefresh(force: boolean, trackDiff: boolean): void {
+    if (!this.visible || this.signal.aborted) return;
+    if (this.refreshInFlight && !force) return;
+    const gen = ++this.refreshGen;
+    this.refreshInFlight = true;
+    void this.runRefresh(gen, trackDiff);
+  }
 
-    if (cpu.halted) {
-      this.statusPill.textContent = "HALTED";
-      this.statusPill.className = "dbg-pill danger";
-    } else if (cpu.in_delay_slot && cpu.delayed_target !== null) {
-      this.statusPill.textContent = `DELAY → 0x${hex(cpu.delayed_target)}`;
-      this.statusPill.className = "dbg-pill warn";
-    } else if (cpu.sleeping) {
-      this.statusPill.textContent = paused ? "PAUSED · SLEEP" : "SLEEP";
-      this.statusPill.className = "dbg-pill warn";
-    } else if (paused) {
-      this.statusPill.textContent = cpu.syscall_name ? `PAUSED · ${cpu.syscall_name}` : "PAUSED";
-      this.statusPill.className = "dbg-pill paused";
-    } else {
-      this.statusPill.textContent = "RUNNING";
-      this.statusPill.className = "dbg-pill running";
-    }
-    this.statusMeta.textContent = `${(cpu.cpu_hz / 1_000_000).toFixed(2)} MHz · ${Math.floor(cpu.cycles).toLocaleString()} cyc`;
+  private async runRefresh(gen: number, trackDiff: boolean): Promise<void> {
+    try {
+      const tab = this.activeTab;
+      const followPc = this.disasmFollowPc;
+      const disasmAddr = this.disasmAddr;
+      const memAddr = this.memAddr;
+      const memLen = this.memLen;
 
-    if (this.stopBanner) {
-      this.stopBannerText.textContent = this.stopBanner;
-      this.stopBannerEl.classList.remove("hidden");
-    } else {
-      this.stopBannerEl.classList.add("hidden");
-    }
+      let cpuJson: string;
+      let breaksJson: string;
+      let mmioJson: string;
+      let profEnabled: boolean;
+      let disasmJson: string | null = null;
+      let memJson: string | null = null;
+      let traceJson: string | null = null;
+      let profSnap: ProfilerSnapshot | null = null;
+      let hwJson: string | null = null;
 
-    if (trackDiff && this.prevCpu) {
-      this.changedRegs.clear();
-      const prev = this.prevCpu;
-      for (const k of [
-        "pc",
-        "sr",
-        "pr",
-        "gbr",
-        "vbr",
-        "mach",
-        "macl",
-        "ssr",
-        "spc",
-        "sgr",
-        "dbr",
-      ] as const) {
-        if (prev[k] !== cpu[k]) this.changedRegs.add(k);
+      switch (tab) {
+        case "cpu": {
+          if (!followPc) {
+            [cpuJson, breaksJson, mmioJson, profEnabled, disasmJson] = await Promise.all([
+              this.emu.debug_cpu_json(),
+              this.emu.debug_breaks_json(),
+              this.emu.debug_mmio_json(),
+              this.emu.is_profiler_enabled(),
+              this.emu.debug_disasm_json(disasmAddr, 0, 18),
+            ]);
+          } else {
+            [cpuJson, breaksJson, mmioJson, profEnabled] = await Promise.all([
+              this.emu.debug_cpu_json(),
+              this.emu.debug_breaks_json(),
+              this.emu.debug_mmio_json(),
+              this.emu.is_profiler_enabled(),
+            ]);
+          }
+          break;
+        }
+        case "mem": {
+          [cpuJson, breaksJson, mmioJson, profEnabled, memJson] = await Promise.all([
+            this.emu.debug_cpu_json(),
+            this.emu.debug_breaks_json(),
+            this.emu.debug_mmio_json(),
+            this.emu.is_profiler_enabled(),
+            this.emu.debug_memory_json(memAddr, memLen),
+          ]);
+          break;
+        }
+        case "breaks": {
+          [cpuJson, breaksJson, mmioJson, profEnabled, traceJson] = await Promise.all([
+            this.emu.debug_cpu_json(),
+            this.emu.debug_breaks_json(),
+            this.emu.debug_mmio_json(),
+            this.emu.is_profiler_enabled(),
+            this.emu.debug_trace_json(),
+          ]);
+          break;
+        }
+        case "prof": {
+          let profJson: string;
+          [cpuJson, breaksJson, mmioJson, profJson] = await Promise.all([
+            this.emu.debug_cpu_json(),
+            this.emu.debug_breaks_json(),
+            this.emu.debug_mmio_json(),
+            this.emu.profiler_snapshot_json(30),
+          ]);
+          profSnap = JSON.parse(profJson) as ProfilerSnapshot;
+          profEnabled = profSnap.enabled;
+          break;
+        }
+        case "hw": {
+          [cpuJson, breaksJson, mmioJson, profEnabled, hwJson] = await Promise.all([
+            this.emu.debug_cpu_json(),
+            this.emu.debug_breaks_json(),
+            this.emu.debug_mmio_json(),
+            this.emu.is_profiler_enabled(),
+            this.emu.debug_hardware_json(),
+          ]);
+          break;
+        }
+        case "mmio": {
+          [cpuJson, breaksJson, mmioJson, profEnabled] = await Promise.all([
+            this.emu.debug_cpu_json(),
+            this.emu.debug_breaks_json(),
+            this.emu.debug_mmio_json(),
+            this.emu.is_profiler_enabled(),
+          ]);
+          break;
+        }
       }
-      for (let i = 0; i < 16; i++) {
-        if (prev.r[i] !== cpu.r[i]) this.changedRegs.add(`r${i}`);
-      }
-      for (let i = 0; i < 8; i++) {
-        if (prev.r_bank[i] !== cpu.r_bank[i]) this.changedRegs.add(`r${i}_bank`);
-      }
-    } else if (!paused) {
-      this.changedRegs.clear();
-    }
-    this.prevCpu = cpu;
 
-    this.refreshBadges();
+      if (!this.visible || this.signal.aborted || gen !== this.refreshGen) return;
 
-    switch (this.activeTab) {
-      case "cpu":
-        this.renderCpuTab(cpu);
-        break;
-      case "mem":
-        this.renderMemoryTab();
-        break;
-      case "breaks":
-        this.renderBreaksTab();
-        break;
-      case "prof":
-        this.renderProfilerTab();
-        break;
-      case "hw":
-        this.renderHardwareTab();
-        break;
-      case "mmio":
-        this.renderMmioTab();
-        break;
+      const cpu = JSON.parse(cpuJson) as CpuSnapshot;
+      if (tab === "cpu" && disasmJson === null) {
+        disasmJson = await this.emu.debug_disasm_json(cpu.pc >>> 0, 5, 14);
+        if (!this.visible || this.signal.aborted || gen !== this.refreshGen) return;
+      }
+
+      const breaks = JSON.parse(breaksJson) as BreaksSnapshot;
+      const mmio = JSON.parse(mmioJson) as MmioRow[];
+      const paused = this.hooks.isPaused();
+
+      // Update execution bar
+      this.btnPause.textContent = paused ? "Resume" : "Pause";
+      this.btnPause.classList.toggle("primary", paused);
+
+      if (cpu.halted) {
+        this.statusPill.textContent = "HALTED";
+        this.statusPill.className = "dbg-pill danger";
+      } else if (cpu.in_delay_slot && cpu.delayed_target !== null) {
+        this.statusPill.textContent = `DELAY → 0x${hex(cpu.delayed_target)}`;
+        this.statusPill.className = "dbg-pill warn";
+      } else if (cpu.sleeping) {
+        this.statusPill.textContent = paused ? "PAUSED · SLEEP" : "SLEEP";
+        this.statusPill.className = "dbg-pill warn";
+      } else if (paused) {
+        this.statusPill.textContent = cpu.syscall_name ? `PAUSED · ${cpu.syscall_name}` : "PAUSED";
+        this.statusPill.className = "dbg-pill paused";
+      } else {
+        this.statusPill.textContent = "RUNNING";
+        this.statusPill.className = "dbg-pill running";
+      }
+      this.statusMeta.textContent = `${(cpu.cpu_hz / 1_000_000).toFixed(2)} MHz · ${Math.floor(cpu.cycles).toLocaleString()} cyc`;
+
+      if (this.stopBanner) {
+        this.stopBannerText.textContent = this.stopBanner;
+        this.stopBannerEl.classList.remove("hidden");
+      } else {
+        this.stopBannerEl.classList.add("hidden");
+      }
+
+      if (trackDiff && this.prevCpu) {
+        this.changedRegs.clear();
+        const prev = this.prevCpu;
+        for (const k of [
+          "pc",
+          "sr",
+          "pr",
+          "gbr",
+          "vbr",
+          "mach",
+          "macl",
+          "ssr",
+          "spc",
+          "sgr",
+          "dbr",
+        ] as const) {
+          if (prev[k] !== cpu[k]) this.changedRegs.add(k);
+        }
+        for (let i = 0; i < 16; i++) {
+          if (prev.r[i] !== cpu.r[i]) this.changedRegs.add(`r${i}`);
+        }
+        for (let i = 0; i < 8; i++) {
+          if (prev.r_bank[i] !== cpu.r_bank[i]) this.changedRegs.add(`r${i}_bank`);
+        }
+      } else if (!paused) {
+        this.changedRegs.clear();
+      }
+      this.prevCpu = cpu;
+
+      this.applyBadges(breaks, mmio.length, profEnabled);
+
+      switch (tab) {
+        case "cpu":
+          this.renderCpuTab(cpu, JSON.parse(disasmJson!) as DisasmRow[]);
+          break;
+        case "mem":
+          this.renderMemoryTab(JSON.parse(memJson!) as MemorySnapshot);
+          break;
+        case "breaks":
+          this.renderBreaksTab(breaks, JSON.parse(traceJson!) as TraceRow[]);
+          break;
+        case "prof":
+          this.renderProfilerTab(profSnap!);
+          break;
+        case "hw":
+          this.renderHardwareTab(JSON.parse(hwJson!) as HardwareSnapshot);
+          break;
+        case "mmio":
+          this.renderMmioTab(mmio);
+          break;
+      }
+    } catch (err) {
+      this.logAsyncError("refresh", err);
+    } finally {
+      if (gen === this.refreshGen) {
+        this.refreshInFlight = false;
+      }
     }
   }
 
@@ -1249,7 +1516,7 @@ export class DebuggerPanel {
     return `<div class="dbg-reg${changed}">${nameHtml}<button class="dbg-reg-val" data-reg-edit="${regKey}" data-reg-val="${h}" title="Click to edit ${label}" type="button">${h}</button></div>`;
   }
 
-  private renderCpuTab(cpu: CpuSnapshot) {
+  private renderCpuTab(cpu: CpuSnapshot, lines: DisasmRow[]) {
     if (cpu.last_illegal) {
       this.illegalBannerEl.textContent = `Last illegal opcode: ${cpu.last_illegal}`;
       this.illegalBannerEl.classList.remove("hidden");
@@ -1368,9 +1635,6 @@ export class DebuggerPanel {
     if (this.disasmFollowPc && document.activeElement !== this.disasmAddrInput) {
       this.disasmAddrInput.value = hex(center);
     }
-    const before = this.disasmFollowPc ? 5 : 0;
-    const after = this.disasmFollowPc ? 14 : 18;
-    const lines = JSON.parse(this.emu.debug_disasm_json(center, before, after)) as DisasmRow[];
 
     let prevHadDelaySlot = false;
     this.disasmBodyEl.innerHTML = lines
@@ -1423,8 +1687,7 @@ export class DebuggerPanel {
       .join("");
   }
 
-  private renderMemoryTab() {
-    const snap = JSON.parse(this.emu.debug_memory_json(this.memAddr, this.memLen)) as MemorySnapshot;
+  private renderMemoryTab(snap: MemorySnapshot) {
     const paText =
       snap.paddr === null
         ? `<span class="dbg-tag danger">UNMAPPED (TLB miss)</span>`
@@ -1455,8 +1718,7 @@ export class DebuggerPanel {
     this.memBodyEl.innerHTML = rows.join("");
   }
 
-  private renderBreaksTab() {
-    const brk = JSON.parse(this.emu.debug_breaks_json()) as BreaksSnapshot;
+  private renderBreaksTab(brk: BreaksSnapshot, trace: TraceRow[]) {
     this.chkBreakIllegal.checked = brk.break_on_illegal;
     this.chkBreakExc.checked = brk.break_on_exception;
     this.chkBreakIrq.checked = brk.break_on_interrupt;
@@ -1496,7 +1758,6 @@ export class DebuggerPanel {
             })
             .join("");
 
-    const trace = JSON.parse(this.emu.debug_trace_json()) as TraceRow[];
     if (trace.length === 0) {
       this.traceBodyEl.innerHTML = `<div class="dbg-empty">${
         brk.trace_enabled ? "Trace empty — step or run to capture" : "Enable Record to capture the last 128 instructions"
@@ -1574,21 +1835,9 @@ export class DebuggerPanel {
     };
   }
 
-  private renderProfilerTab() {
-    if (!this.emu.profiler_snapshot_json || !this.emu.is_profiler_enabled) {
-      this.profToggleBtn.disabled = true;
-      this.profResetBtn.disabled = true;
-      this.profStatusPill.textContent = "UNAVAILABLE";
-      this.profStatusPill.className = "dbg-pill warn";
-      this.profMetricsEl.innerHTML = "";
-      this.setProfEmpty("Rebuild WASM (npm run build:wasm) to enable the Cycle & Cache Profiler.");
-      return;
-    }
-
+  private renderProfilerTab(snap: ProfilerSnapshot) {
     this.profToggleBtn.disabled = false;
     this.profResetBtn.disabled = false;
-
-    const snap = JSON.parse(this.emu.profiler_snapshot_json(30)) as ProfilerSnapshot;
     this.profToggleBtn.textContent = snap.enabled ? "Stop" : "Start";
     this.profToggleBtn.classList.toggle("primary", !snap.enabled);
     this.profToggleBtn.classList.toggle("danger", snap.enabled);
@@ -1679,8 +1928,7 @@ export class DebuggerPanel {
     }
   }
 
-  private renderHardwareTab() {
-    const hw = JSON.parse(this.emu.debug_hardware_json()) as HardwareSnapshot;
+  private renderHardwareTab(hw: HardwareSnapshot) {
 
     const pendingHtml =
       hw.intc.pending.length === 0
@@ -1812,8 +2060,7 @@ export class DebuggerPanel {
     `;
   }
 
-  private renderMmioTab() {
-    const all = JSON.parse(this.emu.debug_mmio_json()) as MmioRow[];
+  private renderMmioTab(all: MmioRow[]) {
     const rows = all.filter((r) => {
       if (this.mmioFilter === "writes") return r.is_write;
       if (this.mmioFilter === "reads") return !r.is_write;
