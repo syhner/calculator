@@ -7,6 +7,7 @@ import initWasm, {
 import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
 import { DebuggerPanel } from "./debugger";
 import { FilesModal, isRomFile } from "./files";
+import { GifRecorder } from "./gif";
 import { LcdRenderer } from "./lcd";
 import { SerialLinkModal } from "./link";
 import { onAppInstalled, onInstallAvailable, promptInstall, registerPwa } from "./pwa";
@@ -43,6 +44,24 @@ type SpeedMode = 1 | 2 | 4 | "max";
 function formatFileTimestamp(d = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function formatRecordingDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 declare global {
@@ -462,14 +481,7 @@ async function main() {
     const bytes = emu.export_flash();
     const filename = emu.is_using_test_rom() ? "test-rom.rom" : currentRomName;
     const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(blob, filename);
   });
 
   // USB ROM Extractor modal
@@ -752,20 +764,85 @@ async function main() {
     });
   }
 
-  // More menu status indicators (Grayscale LCD + Serial Link + Mobile Debugger)
+  // More menu status indicators (Grayscale LCD + Serial Link + GIF Recorder + Mobile Debugger)
   const moreStatusDot = document.getElementById("more-status-dot") as HTMLElement;
   const btnGrayscale = document.getElementById("btn-grayscale") as HTMLButtonElement;
   const grayscalePill = document.getElementById("grayscale-pill") as HTMLElement;
+  const btnRecordGif = document.getElementById("btn-record-gif") as HTMLButtonElement;
+  const recordGifLabel = document.getElementById("record-gif-label") as HTMLElement;
+  const recordGifPill = document.getElementById("record-gif-pill") as HTMLElement;
+  const btnRecIndicator = document.getElementById("btn-rec-indicator") as HTMLButtonElement;
+  const recTimerEl = document.getElementById("rec-timer") as HTMLElement;
   const linkPill = document.getElementById("link-pill") as HTMLElement;
   const btnDebugToggle = document.getElementById("btn-debug-toggle") as HTMLButtonElement;
   const btnDebugMobile = document.getElementById("btn-debug-mobile") as HTMLButtonElement;
   const debugMobilePill = document.getElementById("debug-mobile-pill") as HTMLElement;
 
+  const gifRecorder = new GifRecorder();
+  let lastRecSec = -1;
+
   let lastLinkActive = false;
   const syncMoreStatusDot = () => {
     const grayOn = lcd.getMode() === "grayscale";
-    moreStatusDot.classList.toggle("hidden", !grayOn && !lastLinkActive);
+    const recOn = gifRecorder.isRecording();
+    moreStatusDot.classList.toggle("hidden", !grayOn && !lastLinkActive && !recOn);
+    moreStatusDot.classList.toggle("rec", recOn);
   };
+
+  const syncRecordingUi = (now = performance.now()) => {
+    const recOn = gifRecorder.isRecording();
+    btnRecIndicator.classList.toggle("hidden", !recOn);
+    recordGifPill.classList.toggle("hidden", !recOn);
+    recordGifLabel.textContent = recOn ? "Stop GIF Recording" : "Record GIF";
+    if (recOn) {
+      const sec = Math.floor(gifRecorder.getElapsedMs(now) / 1000);
+      lastRecSec = sec;
+      recTimerEl.textContent = formatRecordingDuration(sec * 1000);
+    } else {
+      lastRecSec = -1;
+      recTimerEl.textContent = "0:00";
+    }
+    syncMoreStatusDot();
+  };
+
+  const startGifRecording = () => {
+    const now = performance.now();
+    gifRecorder.start(lcd.getCurrentFrame(), now);
+    syncRecordingUi(now);
+    showToast("Recording LCD GIF…", "ok");
+  };
+
+  const stopGifRecording = (reason?: "limit") => {
+    const now = performance.now();
+    let result;
+    try {
+      result = gifRecorder.stop(now);
+    } catch (err) {
+      syncRecordingUi(now);
+      showToast(`GIF recording failed: ${String(err)}`, "error");
+      return;
+    }
+    syncRecordingUi(now);
+    if (!result) return;
+    const filename = `sh7305-lcd-${formatFileTimestamp()}.gif`;
+    downloadBlob(result.blob, filename);
+    const framesLabel = `${result.frameCount} frame${result.frameCount === 1 ? "" : "s"}`;
+    const prefix = reason === "limit" ? "Frame limit reached — saved" : "Saved";
+    showToast(`${prefix} ${filename} (${framesLabel}, ${formatBytes(result.bytes.length)})`, "ok");
+  };
+
+  btnRecordGif.addEventListener("click", () => {
+    closeMenus();
+    if (gifRecorder.isRecording()) {
+      stopGifRecording();
+    } else {
+      startGifRecording();
+    }
+  });
+  btnRecIndicator.addEventListener("click", () => {
+    closeMenus();
+    stopGifRecording();
+  });
 
   const syncGrayscaleUi = () => {
     const enabled = lcd.getMode() === "grayscale";
@@ -787,38 +864,27 @@ async function main() {
     );
   });
 
-  // Download or copy 128×64 LCD screenshot PNG
+  // Download 128×64 LCD screenshot PNG and copy to clipboard when supported
   document.getElementById("btn-screenshot")!.addEventListener("click", async () => {
     closeMenus();
     try {
-      const blob = await lcd.capturePngBlob();
+      const blobPromise = lcd.capturePngBlob();
+      const copyPromise =
+        typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function"
+          ? navigator.clipboard
+              .write([new ClipboardItem({ "image/png": blobPromise })])
+              .then(
+                () => true,
+                () => false,
+              )
+          : Promise.resolve(false);
+      const blob = await blobPromise;
       const filename = `sh7305-lcd-${formatFileTimestamp()}.png`;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(`Saved ${filename}`, "ok");
+      downloadBlob(blob, filename);
+      const copied = await copyPromise;
+      showToast(copied ? `Saved ${filename} & copied to clipboard` : `Saved ${filename}`, "ok");
     } catch (err) {
       showToast(`Screenshot failed: ${String(err)}`, "error");
-    }
-  });
-
-  document.getElementById("btn-copy-screenshot")!.addEventListener("click", async () => {
-    closeMenus();
-    try {
-      if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
-        showToast("Clipboard image copy is unavailable in this browser", "error");
-        return;
-      }
-      const blob = await lcd.capturePngBlob();
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-      showToast("Copied LCD screenshot to clipboard", "ok");
-    } catch (err) {
-      showToast(`Copy screenshot failed: ${String(err)}`, "error");
     }
   });
 
@@ -1008,6 +1074,18 @@ async function main() {
         lastLinkActive = linked;
         linkPill.classList.toggle("hidden", !linked);
         syncMoreStatusDot();
+      }
+    }
+    if (gifRecorder.isRecording()) {
+      const outcome = gifRecorder.captureIfChanged(lcd.getCurrentFrame(), now);
+      if (outcome === "limit_reached") {
+        stopGifRecording("limit");
+      } else {
+        const sec = Math.floor(gifRecorder.getElapsedMs(now) / 1000);
+        if (sec !== lastRecSec) {
+          lastRecSec = sec;
+          recTimerEl.textContent = formatRecordingDuration(sec * 1000);
+        }
       }
     }
     frameCount++;

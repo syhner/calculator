@@ -88,6 +88,16 @@
             <button type="button" class="seg-btn" data-speed="max" title="Maximum speed">Max</button>
           </div>
           <button id="btn-debug-toggle" class="btn desktop-only-btn" type="button">Debugger</button>
+          <button
+            id="btn-rec-indicator"
+            class="btn btn-rec hidden"
+            type="button"
+            title="Stop GIF recording and download"
+            aria-label="Stop GIF recording"
+          >
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="rec-timer">0:00</span>
+          </button>
           <div class="dropdown" id="more-menu">
             <button
               id="btn-more"
@@ -114,24 +124,6 @@
                 <span id="grayscale-pill" class="menu-pill">Off</span>
               </button>
               <button
-                id="btn-screenshot"
-                class="dropdown-item"
-                type="button"
-                role="menuitem"
-                title="Download 128×64 LCD screenshot as PNG"
-              >
-                <span>Screenshot (PNG)</span>
-              </button>
-              <button
-                id="btn-copy-screenshot"
-                class="dropdown-item"
-                type="button"
-                role="menuitem"
-                title="Copy 128×64 LCD screenshot to clipboard"
-              >
-                <span>Copy Screenshot</span>
-              </button>
-              <button
                 id="btn-link"
                 class="dropdown-item"
                 type="button"
@@ -150,6 +142,26 @@
               >
                 <span>Debugger</span>
                 <span id="debug-mobile-pill" class="menu-pill">Off</span>
+              </button>
+              <div class="dropdown-sep" role="separator"></div>
+              <button
+                id="btn-screenshot"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Download 128×64 LCD screenshot as PNG and copy to clipboard"
+              >
+                <span>Screenshot (PNG)</span>
+              </button>
+              <button
+                id="btn-record-gif"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Record 128×64 LCD screen as an animated GIF"
+              >
+                <span id="record-gif-label">Record GIF</span>
+                <span id="record-gif-pill" class="menu-pill rec hidden">REC</span>
               </button>
               <div class="dropdown-sep" role="separator"></div>
               <button id="btn-reset" class="dropdown-item" type="button" role="menuitem">

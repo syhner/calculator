@@ -3,14 +3,24 @@
  * crisp & frame-blended grayscale modes, contrast modulation, and LED backlight.
  */
 
-const LCD_W = 128;
-const LCD_H = 64;
+export const LCD_WIDTH = 128;
+export const LCD_HEIGHT = 64;
+const LCD_W = LCD_WIDTH;
+const LCD_H = LCD_HEIGHT;
 const LCD_PIXELS = LCD_W * LCD_H;
 const SCALE = 5; // 640x320 backing canvas -> crisp 320x160 CSS (exact 5x on 2x Retina)
 const GRAYSCALE_FRAMES = 4;
 const LCD_MODE_STORAGE_KEY = "sh7305-lcd-mode";
 
 export type LcdMode = "crisp" | "grayscale";
+export type RgbColor = readonly [number, number, number];
+
+export interface LcdIndexedFrame {
+  readonly width: number;
+  readonly height: number;
+  readonly palette: readonly RgbColor[];
+  readonly pixels: Uint8Array;
+}
 
 interface Palette {
   bg: [number, number, number];
@@ -58,6 +68,10 @@ export class LcdRenderer {
   private ringIndex = 0;
   private ringPrimed = false;
 
+  // Latest rendered 128x64 indexed pixels & palette (single source of truth for GIF capture)
+  private lastPixels = new Uint8Array(LCD_PIXELS);
+  private lastPalette: RgbColor[] = [PALETTE_CLASSIC.bg, PALETTE_CLASSIC.fg];
+
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     canvas.width = LCD_W * SCALE;
@@ -92,6 +106,16 @@ export class LcdRenderer {
   resetHistory(): void {
     this.ringPrimed = false;
     this.ringIndex = 0;
+  }
+
+  /** Returns a read-only view of the latest rendered 128x64 indexed frame & palette. */
+  getCurrentFrame(): LcdIndexedFrame {
+    return {
+      width: LCD_W,
+      height: LCD_H,
+      palette: this.lastPalette,
+      pixels: this.lastPixels,
+    };
   }
 
   /** Captures the current rendered LCD canvas as a crisp PNG Blob. */
@@ -186,6 +210,9 @@ export class LcdRenderer {
         ]);
       }
 
+      this.lastPalette = shades;
+      this.lastPixels.set(this.pixelSum);
+
       for (let y = 0; y < LCD_H; y++) {
         const pixRow = y * LCD_W;
         for (let x = 0; x < LCD_W; x++) {
@@ -204,10 +231,13 @@ export class LcdRenderer {
         }
       }
     } else {
+      this.lastPalette = [bg, fg];
       for (let y = 0; y < LCD_H; y++) {
         const rowOff = y * 16;
+        const pixRow = y * LCD_W;
         for (let x = 0; x < LCD_W; x++) {
           const on = displayOn && (packed[rowOff + (x >> 3)] & (0x80 >> (x & 7))) !== 0;
+          this.lastPixels[pixRow + x] = on ? 1 : 0;
           const c = on ? fg : bg;
 
           for (let sy = 0; sy < SCALE; sy++) {

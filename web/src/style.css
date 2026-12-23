@@ -146,6 +146,51 @@ body {
   color: #93c5fd;
 }
 
+.menu-pill.rec {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fca5a5;
+}
+
+.btn-rec {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-rec:hover {
+  background: rgba(239, 68, 68, 0.26);
+  border-color: rgba(239, 68, 68, 0.75);
+}
+
+.btn-rec.hidden {
+  display: none;
+}
+
+.rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.8);
+  animation: rec-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
 .btn-more {
   position: relative;
   min-width: 32px;
@@ -166,6 +211,10 @@ body {
   border-radius: 50%;
   background: #60a5fa;
   box-shadow: 0 0 0 1.5px var(--panel);
+}
+
+.status-dot.rec {
+  background: #ef4444;
 }
 
 .mobile-only-item {
