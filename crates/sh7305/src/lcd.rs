@@ -205,6 +205,20 @@ impl Lcd {
         }
     }
 
+    /// Writes a 1024-byte packed 128x64 monochrome framebuffer directly into LCD display RAM
+    /// (used by HLE `Bdisp_PutDisp_DD` / `GetKey` flushes).
+    pub fn blit_packed_framebuffer(&mut self, fb: &[u8; LCD_HEIGHT * LCD_VISIBLE_COLS]) {
+        for y in 0..LCD_HEIGHT {
+            let dst_off = y * LCD_RAM_COLS;
+            let src_off = y * LCD_VISIBLE_COLS;
+            self.ram[dst_off..dst_off + LCD_VISIBLE_COLS]
+                .copy_from_slice(&fb[src_off..src_off + LCD_VISIBLE_COLS]);
+        }
+        self.display_on = true;
+        self.start_line = 0;
+        self.dirty = true;
+    }
+
     /// Reads a single visible pixel (true = dark/on, false = light/off).
     pub fn pixel(&self, x: usize, y: usize) -> bool {
         if !self.display_on || x >= LCD_WIDTH || y >= LCD_HEIGHT {

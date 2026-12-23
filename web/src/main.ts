@@ -85,6 +85,7 @@ async function main() {
   const canvas = document.getElementById("lcd-canvas") as HTMLCanvasElement;
   const lcdBezel = document.getElementById("lcd-bezel") as HTMLElement;
   const romInput = document.getElementById("rom-input") as HTMLInputElement;
+  const g1aInput = document.getElementById("g1a-input") as HTMLInputElement;
   const romBadge = document.getElementById("rom-badge") as HTMLElement;
   const calcShell = document.getElementById("calc-shell") as HTMLElement;
   const dbgPanelEl = document.getElementById("debugger-panel") as HTMLElement;
@@ -346,10 +347,39 @@ async function main() {
     await loadRomBytes(file.name, bytes);
   }
 
+  async function loadG1aFile(file: File) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const meta = JSON.parse(emu.load_g1a(bytes)) as {
+        internal_name?: string;
+        version?: string;
+      };
+      const label = meta.internal_name?.trim() || file.name;
+      currentRomName = file.name;
+      syncRtcFromHost();
+      paused = false;
+      romBadge.textContent = `HLE · ${label}`;
+      romBadge.classList.add("user-rom");
+      lcd.resetHistory();
+      syncBacklight(true);
+      refreshLcd(true, false);
+      dbgPanel.onMachineReset();
+      showToast(`Running ${file.name} via HLE (no ROM)`, "ok");
+    } catch (err) {
+      showToast(`Failed to run ${file.name}: ${String(err)}`, "error");
+    }
+  }
+
   romInput.addEventListener("change", () => {
     const file = romInput.files?.[0];
     if (file) void loadRomFile(file);
     romInput.value = "";
+  });
+
+  g1aInput.addEventListener("change", () => {
+    const file = g1aInput.files?.[0];
+    if (file) void loadG1aFile(file);
+    g1aInput.value = "";
   });
 
   calcShell.addEventListener("dragover", (e) => {
@@ -368,6 +398,12 @@ async function main() {
       void slotsModal.importStateFile(files[0]);
     } else if (files.length === 1 && isRomFile(files[0])) {
       void loadRomFile(files[0]);
+    } else if (
+      files.length === 1 &&
+      /\.(g1a|g2a)$/i.test(files[0].name) &&
+      (emu.is_using_test_rom() || emu.is_hle_mode())
+    ) {
+      void loadG1aFile(files[0]);
     } else {
       void filesModal.installFiles(files, true);
     }
@@ -437,6 +473,11 @@ async function main() {
   document.getElementById("btn-upload-rom")!.addEventListener("click", () => {
     setLoadRomMenuOpen(false);
     romInput.click();
+  });
+
+  document.getElementById("btn-run-g1a")!.addEventListener("click", () => {
+    setLoadRomMenuOpen(false);
+    g1aInput.click();
   });
 
   document.getElementById("btn-test-rom")!.addEventListener("click", () => {
@@ -963,7 +1004,7 @@ async function main() {
   };
 
   const persistMachineIfUserRom = (forceFlash = false): Promise<void> => {
-    if (emu.is_using_test_rom()) return Promise.resolve();
+    if (emu.is_using_test_rom() || emu.is_hle_mode()) return Promise.resolve();
     if (forceFlash || emu.take_flash_dirty()) {
       flashDirty = true;
     }

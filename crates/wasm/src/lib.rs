@@ -73,6 +73,37 @@ impl Emulator {
         self.machine.load_test_rom();
     }
 
+    /// Loads and boots a `.g1a` add-in directly using the clean-room HLE Casio OS syscall layer
+    /// (no Casio ROM required). Returns JSON metadata `{ internal_name, version, date }`.
+    pub fn load_g1a(&mut self, data: &[u8]) -> Result<String, JsValue> {
+        let meta = self
+            .machine
+            .load_g1a(data)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        };
+        Ok(format!(
+            "{{\"internal_name\":\"{}\",\"version\":\"{}\",\"date\":\"{}\"}}",
+            esc(&meta.internal_name),
+            esc(&meta.version),
+            esc(&meta.date)
+        ))
+    }
+
+    pub fn is_hle_mode(&self) -> bool {
+        self.machine.is_hle_mode()
+    }
+
+    pub fn hle_unhandled_syscalls_json(&self) -> String {
+        self.machine
+            .hle
+            .as_ref()
+            .map_or_else(|| "{}".to_string(), |h| h.unhandled_syscalls_json())
+    }
+
     pub fn reset(&mut self) {
         self.machine.reset();
     }

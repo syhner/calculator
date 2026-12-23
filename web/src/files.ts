@@ -505,7 +505,7 @@ export class FilesModal {
       this.barUsed.style.width = "0%";
       this.barReclaim.style.width = "0%";
       this.btnOptimize.classList.add("hidden");
-      this.listEl.innerHTML = `<div class="fls-empty">Load your fx-9860GII ROM to manage Storage Memory.</div>`;
+      this.listEl.innerHTML = `<div class="fls-empty">Load your fx-9860GII ROM to manage Storage Memory, or drop a <code>.g1a</code> add-in to run directly in HLE mode (no ROM required).</div>`;
       return;
     }
 

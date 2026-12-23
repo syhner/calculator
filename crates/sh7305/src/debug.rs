@@ -149,6 +149,8 @@ pub fn casio_syscall_name(id: u32) -> Option<&'static str> {
         // Display / VRAM
         0x0028 => Some("Bdisp_PutDisp_DD"),
         0x0135 => Some("GetVRAMAddress"),
+        0x0138 => Some("Cursor_SetPosition"),
+        0x013C => Some("Print"),
         0x0143 => Some("Bdisp_AllClr_VRAM"),
         0x0153 => Some("Disp_Save"),
         0x0154 => Some("Disp_Restore"),
@@ -412,13 +414,23 @@ impl Machine {
         }
 
         let mut done = 0u32;
+        let has_hle = self.hle.is_some();
 
         while done < budget && !self.cpu.halted {
-            if self.cpu.sleeping {
+            if has_hle {
+                self.hle_poll();
+                if self.cpu.halted {
+                    break;
+                }
+            }
+            if self.cpu.sleeping || (has_hle && self.hle_is_waiting()) {
                 let prev_irq = self.cpu.interrupt_count;
                 let skip = self.cycles_until_sleep_wakeup(budget - done);
                 self.cpu.cycles += skip as u64;
                 self.tick_peripherals(skip);
+                if has_hle {
+                    self.hle_poll();
+                }
                 if self.debug.profiler.enabled {
                     self.debug.profiler.record_sleep(skip);
                 }
@@ -1388,10 +1400,7 @@ mod tests {
                 number: 0x090F,
             }
         );
-        assert_eq!(
-            reason.describe(),
-            "Syscall #0x090F (GetKey) @ 0x80010070"
-        );
+        assert_eq!(reason.describe(), "Syscall #0x090F (GetKey) @ 0x80010070");
         assert!(m.debug_cpu_json().contains("\"syscall_name\":\"GetKey\""));
         assert!(m.debug_trace_json().contains("\"syscall_name\":\"GetKey\""));
 

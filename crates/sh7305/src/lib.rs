@@ -15,6 +15,7 @@ pub mod etmu;
 pub mod fls0;
 pub mod gdb;
 pub mod gpio;
+pub mod hle;
 pub mod intc;
 pub mod keysc;
 pub mod lcd;
@@ -43,6 +44,7 @@ pub struct Machine {
     pub using_test_rom: bool,
     pub(crate) pphi_acc: u64,
     pub debug: DebugState,
+    pub hle: Option<hle::HleRuntime>,
 }
 
 impl Default for Machine {
@@ -60,10 +62,12 @@ impl Machine {
             using_test_rom: false,
             pphi_acc: 0,
             debug: DebugState::default(),
+            hle: None,
         }
     }
 
     pub fn load_rom(&mut self, data: &[u8]) {
+        self.hle = None;
         self.bus.load_rom(data);
         self.rom_loaded = true;
         self.using_test_rom = false;
@@ -71,6 +75,7 @@ impl Machine {
     }
 
     pub fn load_test_rom(&mut self) {
+        self.hle = None;
         let rom = test_rom::build_test_rom();
         self.bus.load_rom(&rom);
         self.rom_loaded = true;
@@ -79,6 +84,14 @@ impl Machine {
     }
 
     pub fn reset(&mut self) {
+        if let Some((img, meta)) = self
+            .hle
+            .as_ref()
+            .map(|h| (h.g1a_image.clone(), h.metadata.clone()))
+        {
+            self.boot_g1a_image(img, meta);
+            return;
+        }
         self.cpu.reset();
         self.bus.reset_volatile();
         self.pphi_acc = 0;
@@ -90,8 +103,26 @@ impl Machine {
 
     /// Executes one CPU instruction and ticks peripherals.
     pub fn step_instruction(&mut self) -> u32 {
+        if self.hle.is_some() {
+            self.hle_poll();
+            if self.hle_is_waiting() {
+                self.cpu.cycles += 1;
+                self.tick_peripherals(1);
+                self.hle_poll();
+                return 1;
+            }
+            if let Some(c) = self.hle_intercept_step() {
+                self.cpu.cycles += c as u64;
+                self.tick_peripherals(c);
+                self.hle_poll();
+                return c;
+            }
+        }
         let c = self.cpu.step(&mut self.bus);
         self.tick_peripherals(c);
+        if self.hle.is_some() {
+            self.hle_poll();
+        }
         c
     }
 
@@ -99,20 +130,38 @@ impl Machine {
     pub fn step_cycles(&mut self, budget: u32) -> u32 {
         const CHUNK: u32 = 128;
         let mut done = 0u32;
+        let has_hle = self.hle.is_some();
         while done < budget && !self.cpu.halted {
-            if self.cpu.sleeping {
+            if has_hle {
+                self.hle_poll();
+                if self.cpu.halted {
+                    break;
+                }
+            }
+            if self.cpu.sleeping || (has_hle && self.hle_is_waiting()) {
                 let skip = self.cycles_until_sleep_wakeup(budget - done);
                 self.cpu.cycles += skip as u64;
                 self.tick_peripherals(skip);
+                if has_hle {
+                    self.hle_poll();
+                }
                 done += skip;
                 continue;
             }
             let chunk_target = (budget - done).min(CHUNK);
             let mut chunk_done = 0u32;
             while chunk_done < chunk_target && !self.cpu.halted && !self.cpu.sleeping {
+                if has_hle && let Some(c) = self.hle_intercept_step() {
+                    self.cpu.cycles += c as u64;
+                    chunk_done += c;
+                    break;
+                }
                 chunk_done += self.cpu.step(&mut self.bus);
             }
             self.tick_peripherals(chunk_done);
+            if has_hle {
+                self.hle_poll();
+            }
             done += chunk_done;
         }
         done
@@ -196,6 +245,13 @@ impl Machine {
             best = best.min(cyc as u128);
         }
 
+        // HLE deadlines (GetKey/Bkey_GetKeyWait key or timeout, Sleep(ms), Timer_Install)
+        if let Some(hle) = self.hle.as_ref()
+            && let Some(cyc) = hle.cycles_until_wakeup(self.cpu.cycles)
+        {
+            best = best.min(cyc);
+        }
+
         (best as u32).clamp(1, max_cycles)
     }
 
@@ -272,11 +328,20 @@ impl Machine {
     }
 
     pub fn set_key(&mut self, row: u8, col: u8, pressed: bool) {
+        let was_pressed = self.bus.keysc.is_key_pressed(row, col);
         self.bus.keysc.set_key(row, col, pressed);
+        if pressed
+            && !was_pressed
+            && let Some(hle) = self.hle.as_mut()
+        {
+            hle.push_key_down(row, col);
+        }
         // AC/ON (0, 0) also triggers external IRQ1 (INTREQ00 bit 6) and wakes CPU from SLEEP
         if pressed && row == 0 && col == 0 {
             self.bus.intc.trigger_irq1();
-            self.cpu.sleeping = false;
+            if !self.hle_is_waiting() {
+                self.cpu.sleeping = false;
+            }
         }
     }
 
@@ -453,6 +518,11 @@ impl Machine {
     /// Casio fx-9860GII OS assigns Main Menu shortcut keys `H..=Z` to root `.g1a` files
     /// in their `fls0` directory order.
     pub fn launch_fls0_addin(&mut self, name: &str) -> Result<(), String> {
+        if self.hle.is_some() {
+            let bytes = self.fls0_read_file(name.trim())?;
+            self.load_g1a(&bytes)?;
+            return Ok(());
+        }
         if self.using_test_rom {
             return Err("Load a calculator ROM before running .g1a add-ins.".to_string());
         }

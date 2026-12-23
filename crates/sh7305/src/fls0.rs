@@ -534,6 +534,14 @@ fn init_empty_volume(flash: &mut [u8], dirty_mask: &mut u64) -> Result<(), Strin
     Ok(())
 }
 
+/// Formats an empty `fls0` Storage Memory volume in flash if one is not already present.
+pub fn ensure_formatted(flash: &mut [u8], dirty_mask: &mut u64) -> Result<(), String> {
+    if parse_volume(flash).is_none() {
+        init_empty_volume(flash, dirty_mask)?;
+    }
+    Ok(())
+}
+
 fn write_control_header(
     flash: &mut [u8],
     control_phys: usize,

@@ -39,6 +39,15 @@
                 Test ROM
               </button>
               <button
+                id="btn-run-g1a"
+                class="dropdown-item"
+                type="button"
+                role="menuitem"
+                title="Run a .g1a add-in directly via clean-room HLE syscalls (no Casio ROM required)"
+              >
+                Run .g1a Add-in (No ROM)…
+              </button>
+              <button
                 id="btn-usb-dump"
                 class="dropdown-item"
                 type="button"
@@ -72,6 +81,7 @@
               </button>
             </div>
             <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
+            <input id="g1a-input" type="file" accept=".g1a,.g2a" hidden />
           </div>
           <button
             id="btn-files"
