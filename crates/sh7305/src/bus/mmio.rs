@@ -74,7 +74,15 @@ impl Bus {
                     0
                 }
             }
-            0xA4D8_0000..=0xA4D8_00FF => self.usb.read8(addr - 0xA4D8_0000),
+            0xA4D8_0000..=0xA4D8_00FF => {
+                let v = self.usb.read8(addr - 0xA4D8_0000);
+                if self.usb.is_irq_pending() {
+                    self.intc.raise(0xA20);
+                } else {
+                    self.intc.clear(0xA20);
+                }
+                v
+            }
             // Verified live on physical SH7305 silicon: 0xA452_0000..0xA452_0007 (RWDT) always reads 0
             // across all MSTPCR0/MSTPCR2 states and widths (RAZ/WI on SH7305).
             0xA452_0000 | 0xA452_0004 => 0,
@@ -138,7 +146,15 @@ impl Bus {
                     0
                 }
             }
-            0xA4D8_0000..=0xA4D8_00FF => self.usb.read16(addr - 0xA4D8_0000),
+            0xA4D8_0000..=0xA4D8_00FF => {
+                let v = self.usb.read16(addr - 0xA4D8_0000);
+                if self.usb.is_irq_pending() {
+                    self.intc.raise(0xA20);
+                } else {
+                    self.intc.clear(0xA20);
+                }
+                v
+            }
             0xA408_0000..=0xA408_007F | 0xA414_0000..=0xA414_00FF => self.intc.read16(addr),
             _ => {
                 let word = self.mmio_fallback.get(&(addr & !3)).copied().unwrap_or(0);
@@ -174,7 +190,15 @@ impl Bus {
                 let lo = self.read16_mmio(addr + 2) as u32;
                 (hi << 16) | lo
             }
-            0xA4D8_0000..=0xA4D8_00FF => self.usb.read32(addr - 0xA4D8_0000),
+            0xA4D8_0000..=0xA4D8_00FF => {
+                let v = self.usb.read32(addr - 0xA4D8_0000);
+                if self.usb.is_irq_pending() {
+                    self.intc.raise(0xA20);
+                } else {
+                    self.intc.clear(0xA20);
+                }
+                v
+            }
             0xA414_0000..=0xA414_00FF => self.intc.read32(addr),
             _ => {
                 let v = self.mmio_fallback.get(&addr).copied().unwrap_or(0);

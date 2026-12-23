@@ -19,6 +19,7 @@ pub mod hle;
 pub mod intc;
 pub mod keysc;
 pub mod lcd;
+pub mod mainmem;
 pub mod rom_dumper;
 pub mod rtc;
 pub mod scif;
@@ -26,6 +27,7 @@ pub mod state;
 pub mod test_rom;
 pub mod tmu;
 pub mod usb;
+pub mod usb_host;
 
 use bus::Bus;
 use cpu::Cpu;
@@ -652,6 +654,66 @@ impl Machine {
             self.tap_key_internal(KEY_B, 15);
         }
         Ok(())
+    }
+
+    /// Returns whether virtual USB VBUS is currently attached to the emulated calculator.
+    pub fn is_usb_vbus(&self) -> bool {
+        self.bus.usb.vbus_connected
+    }
+
+    /// Attaches virtual USB (if needed), enumerates the emulated calculator, and returns JSON metadata.
+    pub fn usb_enumerate_json(&mut self) -> Result<String, String> {
+        usb_host::usb_enumerate_json(self)
+    }
+
+    /// Queries Casio Protocol 7.00 device information over the emulated USB link and returns JSON.
+    pub fn usb_p7_device_info_json(&mut self) -> Result<String, String> {
+        usb_host::usb_p7_device_info_json(self)
+    }
+
+    /// Sends a file into the emulated calculator over USB Protocol 7.00 (e.g. `fls0` Storage Memory).
+    pub fn usb_p7_send_file(
+        &mut self,
+        storage: &str,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<String, String> {
+        usb_host::usb_p7_send_file(self, storage, filename, data)
+    }
+
+    /// Queries USB Mass Storage (BOT/SCSI) inquiry and capacity over the emulated USB link.
+    pub fn usb_msc_info_json(&mut self) -> Result<String, String> {
+        usb_host::usb_msc_info_json(self)
+    }
+
+    /// Reads sectors from an emulated USB Mass Storage device via SCSI `READ(10)`.
+    pub fn usb_msc_read_sectors(&mut self, lba: u32, count: u16) -> Result<Vec<u8>, String> {
+        usb_host::usb_msc_read_sectors(self, lba, count)
+    }
+
+    /// Writes sectors to an emulated USB Mass Storage device via SCSI `WRITE(10)`.
+    pub fn usb_msc_write_sectors(&mut self, lba: u32, data: &[u8]) -> Result<(), String> {
+        usb_host::usb_msc_write_sectors(self, lba, data)
+    }
+
+    /// Lists all Casio OS Main Memory (MCS) directories and items directly from live RAM.
+    pub fn mainmem_list(&self) -> mainmem::MainMemListing {
+        mainmem::list_main_memory(&self.bus.ram)
+    }
+
+    /// Lists all Casio OS Main Memory (MCS) items as JSON, including BASIC/List/Matrix previews.
+    pub fn mainmem_list_json(&self) -> String {
+        mainmem::listing_to_json(&self.mainmem_list())
+    }
+
+    /// Exports a single Main Memory (MCS) item directly from RAM as a `.g1m` container.
+    pub fn mainmem_export_item_g1m(&self, dir: &str, name: &str) -> Result<Vec<u8>, String> {
+        mainmem::export_item_g1m(&self.bus.ram, dir, name)
+    }
+
+    /// Exports all exportable Main Memory (MCS) items directly from RAM into a `.g1m` backup.
+    pub fn mainmem_export_all_g1m(&self) -> Result<Vec<u8>, String> {
+        mainmem::export_all_g1m(&self.bus.ram)
     }
 }
 

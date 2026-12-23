@@ -423,6 +423,71 @@ impl Emulator {
         self.machine.scif_inject_rx(bytes);
     }
 
+    pub fn set_usb_vbus(&mut self, connected: bool) {
+        self.machine.set_usb_vbus(connected);
+    }
+
+    pub fn is_usb_vbus(&self) -> bool {
+        self.machine.is_usb_vbus()
+    }
+
+    pub fn usb_enumerate_json(&mut self) -> Result<String, JsValue> {
+        self.machine
+            .usb_enumerate_json()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn usb_p7_device_info_json(&mut self) -> Result<String, JsValue> {
+        self.machine
+            .usb_p7_device_info_json()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn usb_p7_send_file(
+        &mut self,
+        storage: &str,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<String, JsValue> {
+        self.machine
+            .usb_p7_send_file(storage, filename, data)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn usb_msc_info_json(&mut self) -> Result<String, JsValue> {
+        self.machine
+            .usb_msc_info_json()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn usb_msc_read_sectors(&mut self, lba: u32, count: u16) -> Result<Vec<u8>, JsValue> {
+        self.machine
+            .usb_msc_read_sectors(lba, count)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn usb_msc_write_sectors(&mut self, lba: u32, data: &[u8]) -> Result<(), JsValue> {
+        self.machine
+            .usb_msc_write_sectors(lba, data)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn mainmem_list_json(&self) -> String {
+        self.machine.mainmem_list_json()
+    }
+
+    pub fn mainmem_export_item_g1m(&self, dir: &str, name: &str) -> Result<Vec<u8>, JsValue> {
+        self.machine
+            .mainmem_export_item_g1m(dir, name)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn mainmem_export_all_g1m(&self) -> Result<Vec<u8>, JsValue> {
+        self.machine
+            .mainmem_export_all_g1m()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_rtc_datetime(
         &mut self,
