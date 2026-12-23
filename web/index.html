@@ -89,8 +89,9 @@
                 Clear Saved Data…
               </button>
             </div>
-            <input id="rom-input" type="file" accept=".rom,.bin,.fls" hidden />
-            <input id="g1a-input" type="file" accept=".g1a,.g2a" hidden />
+            <!-- Omit `accept`: iOS/Android file pickers grey out custom extensions like .rom/.g1a -->
+            <input id="rom-input" type="file" hidden />
+            <input id="g1a-input" type="file" hidden />
           </div>
           <button
             id="btn-addins"
@@ -465,13 +466,7 @@
 
         <div id="fls-dropzone" class="fls-dropzone" role="button" tabindex="0">
           <span>Drop <code>.g1a</code> add-ins or <code>.g1m</code> files here, or click to browse</span>
-          <input
-            id="fls-file-input"
-            type="file"
-            accept=".g1a,.g2a,.g1m,.g2m,.g1r,.g2r,.g1e,.g2e,.bin"
-            multiple
-            hidden
-          />
+          <input id="fls-file-input" type="file" multiple hidden />
         </div>
 
         <div id="fls-status" class="usb-banner hidden"></div>
@@ -517,7 +512,7 @@
           <button id="slots-import-btn" class="btn" type="button" title="Load a .shstate file into the emulator">
             Import .shstate…
           </button>
-          <input id="slot-import-input" type="file" accept=".shstate" hidden />
+          <input id="slot-import-input" type="file" hidden />
         </div>
         <div class="modal-footer-actions">
           <button id="slots-done" class="btn" type="button">Close</button>

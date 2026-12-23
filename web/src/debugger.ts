@@ -422,7 +422,7 @@ export class DebuggerPanel {
         <div class="dbg-sym-bar">
           <div class="dbg-sym-controls">
             <button id="dbg-sym-load" class="btn sm" type="button" title="Load symbols from 32-bit SH ELF or GNU .map / nm file">Symbols (.elf/.map)</button>
-            <input id="dbg-sym-input" type="file" accept=".elf,.map,.sym,.nm,.txt" class="hidden" />
+            <input id="dbg-sym-input" type="file" class="hidden" />
             <button id="dbg-sym-clear" class="btn sm hidden" type="button" title="Clear loaded symbols">Clear</button>
           </div>
           <span id="dbg-sym-status" class="dbg-sym-status">No symbols</span>

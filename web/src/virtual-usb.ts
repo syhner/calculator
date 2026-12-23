@@ -541,7 +541,6 @@ export class VirtualUsbModal {
               type="file"
               class="hidden"
               data-vusb="p7-file-input"
-              accept=".g1a,.g2a,.g1m,.g2m,.bin,*"
             />
             <div
               class="vusb-dropzone"

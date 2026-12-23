@@ -1069,7 +1069,6 @@ export class MacrosModal {
             <button class="macros-btn" type="button" data-macro="export">Export .txt</button>
             <input
               type="file"
-              accept=".txt,.macro,text/plain"
               class="hidden"
               data-macro="file-input"
             />
