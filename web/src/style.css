@@ -8,10 +8,15 @@
   --accent: #3b82f6;
   --shift-color: #f5c451;
   --alpha-color: #ef6c6c;
+  --topbar-h: 51px;
 }
 
 * {
   box-sizing: border-box;
+}
+
+html {
+  background-color: var(--bg);
 }
 
 html,
@@ -22,7 +27,8 @@ body {
 
 body {
   margin: 0;
-  background: radial-gradient(circle at top, #1b2029, var(--bg) 65%);
+  background-color: var(--bg);
+  background-image: radial-gradient(circle at top, #1b2029, var(--bg) 65%);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
   -webkit-tap-highlight-color: transparent;
@@ -30,25 +36,37 @@ body {
 
 #app {
   height: 100dvh;
+  padding-top: calc(var(--topbar-h) + env(safe-area-inset-top));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   overscroll-behavior: none;
 }
 
+/* iOS standalone PWAs with viewport-fit=cover undershoot 100dvh by the safe area, leaving a black bottom gap */
+@media (display-mode: standalone) {
+  html,
+  body,
+  #app {
+    height: 100vh;
+  }
+}
+
 .topbar {
-  flex: 0 0 auto;
-  position: relative;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
   z-index: 20;
+  height: calc(var(--topbar-h) + env(safe-area-inset-top));
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(10px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) 10px
+  padding: env(safe-area-inset-top) calc(18px + env(safe-area-inset-right)) 0
     calc(18px + env(safe-area-inset-left));
   border-bottom: 1px solid var(--border);
-  background: rgba(17, 19, 23, 0.88);
-  backdrop-filter: blur(8px);
+  background-color: var(--bg);
 }
 
 .brand {
@@ -762,6 +780,8 @@ body {
 @media (max-width: 720px) {
   .workspace {
     flex-wrap: wrap;
+  }
+  .workspace:has(.debugger:not(.hidden)) {
     overflow-y: auto;
   }
   .debugger {
@@ -771,8 +791,11 @@ body {
 }
 
 @media (max-width: 680px) {
+  :root {
+    --topbar-h: 44px;
+  }
   .topbar {
-    padding: calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px
+    padding: env(safe-area-inset-top) calc(10px + env(safe-area-inset-right)) 0
       calc(10px + env(safe-area-inset-left));
     gap: 8px;
   }
@@ -816,8 +839,53 @@ body {
     display: flex;
   }
   .workspace {
-    padding: 8px calc(8px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom))
-      calc(8px + env(safe-area-inset-left));
+    padding: 6px calc(6px + env(safe-area-inset-right))
+      max(6px, calc(env(safe-area-inset-bottom) - 10px)) calc(6px + env(safe-area-inset-left));
+  }
+}
+
+@media (max-width: 520px) {
+  .workspace {
+    padding: 4px calc(4px + env(safe-area-inset-right))
+      max(4px, calc(env(safe-area-inset-bottom) - 10px)) calc(4px + env(safe-area-inset-left));
+  }
+  .calc-shell {
+    padding: 10px 10px 14px;
+    border-radius: 22px 22px 28px 28px;
+    box-shadow:
+      0 12px 32px rgba(0, 0, 0, 0.55),
+      0 0 0 2px #181c30,
+      inset 0 2px 1px rgba(255, 255, 255, 0.65),
+      inset 0 -3px 6px rgba(0, 0, 0, 0.24);
+  }
+  .calc-header {
+    margin-bottom: 8px;
+    padding: 0 10px;
+  }
+  .calc-upper {
+    padding: 12px 10px 12px;
+    margin-bottom: 8px;
+  }
+  .lcd-bezel {
+    padding: 9px 9px 8px;
+  }
+  .lcd-subtag {
+    margin: 7px 0 8px;
+  }
+  .keypad-upper {
+    gap: 8px;
+  }
+  .keypad-lower {
+    gap: 9px;
+    padding: 2px 8px 0;
+  }
+  .key-grid-top,
+  .key-grid-sci {
+    gap: 7px 7px;
+  }
+  .key-grid-num {
+    gap: 7px 9px;
+    padding-top: 0;
   }
 }
 
