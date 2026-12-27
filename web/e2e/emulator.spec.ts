@@ -491,4 +491,76 @@ test.describe("SH7305 Calculator Web App E2E", () => {
 
     assertNoErrors();
   });
+
+  test("uses edge-to-edge mobile layout, expanded key hitboxes, and slide-to-steer REPLAY D-pad", async ({
+    page,
+  }) => {
+    const assertNoErrors = attachErrorGuard(page);
+
+    await page.setViewportSize({ width: 390, height: 664 });
+    await bootTestRom(page);
+
+    // Edge-to-edge fluid layout fills the mobile viewport width and collapses speed into a cycle button
+    const shell = page.locator("#calc-shell");
+    await expect(shell).toHaveClass(/mobile-fluid/);
+    const shellBox = await shell.boundingBox();
+    expect(shellBox).not.toBeNull();
+    expect(shellBox!.width).toBeGreaterThanOrEqual(385);
+
+    await expect(page.locator("#speed-control")).toBeHidden();
+    const speedBtn = page.locator("#btn-speed-mobile");
+    await expect(speedBtn).toBeVisible();
+    await expect(speedBtn).toHaveText("1×");
+    await speedBtn.click();
+    await expect(speedBtn).toHaveText("2×");
+    await speedBtn.click();
+    await expect(speedBtn).toHaveText("4×");
+
+    // Expanded hitbox: pressing 6px above F1 (on its Trace legend) still activates F1 (row 9, col 6)
+    const f1Box = await page.locator('#keypad-upper [data-key-id="f1"]').boundingBox();
+    expect(f1Box).not.toBeNull();
+    await page.mouse.move(f1Box!.x + f1Box!.width / 2, f1Box!.y - 6);
+    await page.mouse.down();
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 64, 45, 8, 1)).darkCount, {
+        message: "Expected pressing F1's expanded legend hitbox to light row 45",
+      })
+      .toBeGreaterThanOrEqual(6);
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 64, 45, 8, 1)).darkCount)
+      .toBe(0);
+
+    // Unified REPLAY D-pad: press in upper wedge (row 8, col 1 -> y=44, x=24..31), then slide to right wedge (row 7, col 1 -> y=43, x=24..31)
+    const dpadBox = await page.locator(".replay-dpad").boundingBox();
+    expect(dpadBox).not.toBeNull();
+    const cx = dpadBox!.x + dpadBox!.width / 2;
+    const cy = dpadBox!.y + dpadBox!.height / 2;
+
+    await page.mouse.move(cx + 8, cy - dpadBox!.height * 0.28);
+    await page.mouse.down();
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 24, 44, 8, 1)).darkCount, {
+        message: "Expected D-pad upper wedge to press UP (row 8, col 1)",
+      })
+      .toBeGreaterThanOrEqual(6);
+
+    await page.mouse.move(cx + dpadBox!.width * 0.28, cy + 6);
+    await expect
+      .poll(async () => {
+        const up = await readLcdRegionStats(page, 24, 44, 8, 1);
+        const right = await readLcdRegionStats(page, 24, 43, 8, 1);
+        return up.darkCount === 0 && right.darkCount >= 6;
+      }, {
+        message: "Expected sliding D-pad to right wedge to release UP and press RIGHT",
+      })
+      .toBe(true);
+
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 24, 43, 8, 1)).darkCount)
+      .toBe(0);
+
+    assertNoErrors();
+  });
 });

@@ -276,7 +276,8 @@ body {
   background: #ef4444;
 }
 
-.mobile-only-item {
+.mobile-only-item,
+.btn-speed-mobile {
   display: none;
 }
 
@@ -554,6 +555,7 @@ body {
   min-height: 13px;
   padding: 0 1px 3px;
   user-select: none;
+  pointer-events: none;
   white-space: nowrap;
 }
 
@@ -858,6 +860,7 @@ body {
 
 /* Base keycap styling */
 .key {
+  position: relative;
   appearance: none;
   border: 1px solid rgba(10, 14, 28, 0.88);
   border-radius: 7px 7px 11px 11px / 6px 6px 14px 14px;
@@ -881,6 +884,24 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* Invisible hit-area expansion covering each key's legend and adjacent grid gutters without overlap */
+.key:not(.key-nav)::after {
+  content: "";
+  position: absolute;
+  inset: -11px -2.5px -3px;
+}
+
+.key-fn::after {
+  inset: -10px -3px -3px;
+}
+
+.key-num::after,
+.key-op::after,
+.key-ac::after,
+.key-exe::after {
+  inset: -11px -3px -3px;
 }
 
 .key:active,
@@ -1012,7 +1033,7 @@ body {
 
 /* Large concave brushed-silver REPLAY rocker disc */
 .replay-dpad {
-  --dpad-btn: 32px;
+  --dpad-btn: 36px;
   grid-column: 5 / span 2;
   grid-row: 1 / span 2;
   position: relative;
@@ -1030,6 +1051,8 @@ body {
   justify-self: center;
   align-self: end;
   margin-bottom: -1px;
+  cursor: pointer;
+  touch-action: none;
 }
 
 /* Subtle concave inner dish on REPLAY rocker */
@@ -1092,8 +1115,9 @@ body {
 
 .replay-dpad .key-nav:active,
 .replay-dpad .key-nav.pressed {
-  transform: scale(0.86);
-  color: #252b3d;
+  transform: scale(0.88);
+  color: #1c2233;
+  background: radial-gradient(circle, rgba(28, 34, 51, 0.22) 0%, transparent 72%);
   filter: none;
 }
 
@@ -1280,22 +1304,53 @@ body {
     gap: 5px;
   }
   .toolbar .btn {
-    padding: 6px 9px;
+    min-height: 32px;
+    padding: 5px 9px;
     font-size: 11.5px;
   }
   .toolbar .btn-more {
-    padding: 6px 8px;
+    min-width: 34px;
+    padding: 5px 8px;
   }
   .toolbar .btn-rewind {
-    padding: 5px 7px;
+    min-width: 34px;
+    padding: 5px 8px;
     gap: 3px;
   }
   .toolbar .btn-rewind .menu-pill {
     display: none;
   }
-  .seg-btn {
-    padding: 4px 6px;
-    font-size: 11px;
+  #speed-control {
+    display: none;
+  }
+  .btn-speed-mobile {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 38px;
+    font-variant-numeric: tabular-nums;
+  }
+  .dropdown-menu {
+    max-height: calc(100dvh - var(--topbar-h) - env(safe-area-inset-top) - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .dropdown-item {
+    min-height: 38px;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  .icon-btn {
+    min-width: 36px;
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .toast {
+    top: calc(var(--topbar-h) + env(safe-area-inset-top) + 10px);
+    bottom: auto;
+    pointer-events: none;
   }
   .desktop-only-btn {
     display: none;
@@ -1309,37 +1364,143 @@ body {
   }
 }
 
-@media (max-width: 520px) {
-  .workspace {
-    padding: 4px calc(4px + env(safe-area-inset-right))
-      max(4px, calc(env(safe-area-inset-bottom) - 10px)) calc(4px + env(safe-area-inset-left));
-  }
-  .calc-shell {
-    padding: 11px 0 18px;
-    filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.58));
-  }
-  .calc-header {
-    margin-bottom: 7px;
-  }
-  .calc-upper {
-    padding: 11px 12px 11px;
-    margin-bottom: 6px;
-  }
-  .lcd-bezel {
-    padding: 8px 7px 8px;
-  }
-  .lcd-subtag {
-    margin: 5px 0 6px;
-  }
-  .keypad-upper {
-    gap: 6px;
-  }
-  .keypad-lower {
-    gap: 5px;
-  }
+/* Edge-to-edge fluid mobile portrait mode: reclaims decorative chassis/bezel space for larger keys */
+.workspace:has(.calc-shell.mobile-fluid) {
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  align-items: stretch;
 }
 
-@media (max-width: 420px) {
+.calc-stage:has(.calc-shell.mobile-fluid) {
+  width: 100%;
+  height: 100%;
+  display: flex;
+}
+
+.calc-shell.mobile-fluid {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 3px 0 max(6px, env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, #cfd4dc 0%, #c3c8d1 100%);
+  filter: none;
+}
+
+.calc-shell.mobile-fluid .calc-chassis-svg,
+.calc-shell.mobile-fluid .calc-header,
+.calc-shell.mobile-fluid .lcd-subtag {
+  display: none;
+}
+
+.calc-shell.mobile-fluid .calc-upper {
+  flex: 0 0 auto;
+  margin: 0 5px 4px;
+  padding: 5px 6px 7px;
+  border-radius: 12px 12px 16px 16px;
+}
+
+.calc-shell.mobile-fluid .lcd-bay {
+  padding: 2px;
+  border-radius: 9px 9px 5px 5px;
+}
+
+.calc-shell.mobile-fluid .lcd-bezel {
+  padding: 4px 5px 4px;
+}
+
+.calc-shell.mobile-fluid #lcd-canvas {
+  width: min(100%, 44dvh);
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 2 / 1;
+}
+
+.calc-shell.mobile-fluid .keypad-upper {
+  gap: 4px;
+  padding: 0 1px;
+  margin-top: 4px;
+}
+
+.calc-shell.mobile-fluid .key-legend,
+.calc-shell.mobile-fluid .key-legend.empty,
+.calc-shell.mobile-fluid .key-grid-fn .key-legend,
+.calc-shell.mobile-fluid .key-grid-num .key-legend {
+  min-height: 11px;
+  padding: 0 1px 2px;
+  font-size: 8.1px;
+}
+
+.calc-shell.mobile-fluid .key-grid-fn {
+  gap: 0 5px;
+  padding: 0;
+}
+
+.calc-shell.mobile-fluid .key-grid-top {
+  gap: 3px 5px;
+}
+
+.calc-shell.mobile-fluid .key-fn {
+  height: clamp(28px, 4.8dvh, 38px);
+}
+
+.calc-shell.mobile-fluid .key-shift,
+.calc-shell.mobile-fluid .key-alpha,
+.calc-shell.mobile-fluid .key-ctrl,
+.calc-shell.mobile-fluid .key-menu {
+  height: clamp(26px, 4.4dvh, 34px);
+}
+
+.calc-shell.mobile-fluid .replay-dpad {
+  width: clamp(80px, 12.8dvh, 110px);
+  height: clamp(80px, 12.8dvh, 110px);
+  align-self: center;
+  margin-bottom: 0;
+}
+
+.calc-shell.mobile-fluid .keypad-lower {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 7px 0;
+  gap: 4px;
+  justify-content: space-between;
+}
+
+.calc-shell.mobile-fluid .key-grid-sci {
+  flex: 2 1 0;
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 3px 5px;
+}
+
+.calc-shell.mobile-fluid .key-grid-num {
+  flex: 4.5 1 0;
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: 3px 6px;
+  padding-top: 1px;
+}
+
+.calc-shell.mobile-fluid .keypad-lower .key-cell {
+  height: 100%;
+  min-height: 0;
+}
+
+.calc-shell.mobile-fluid .key-sci {
+  height: auto;
+  flex: 1 1 auto;
+  min-height: 26px;
+  max-height: 40px;
+}
+
+.calc-shell.mobile-fluid .key-num,
+.calc-shell.mobile-fluid .key-op,
+.calc-shell.mobile-fluid .key-ac,
+.calc-shell.mobile-fluid .key-exe {
+  height: auto;
+  flex: 1 1 auto;
+  min-height: 33px;
+  max-height: 52px;
+}
+
+@media (max-width: 340px) {
   .badge {
     display: none;
   }

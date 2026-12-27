@@ -6,7 +6,13 @@ import {
   type RewindStatus,
   type SpeedMode,
 } from "./emu-client";
-import { ALL_KEYS, buildPcKeyMap, type CalcKey } from "./keypad";
+import {
+  ALL_KEYS,
+  buildPcKeyMap,
+  resolveDpadDirection,
+  type CalcKey,
+  type DpadDirection,
+} from "./keypad";
 import { DebuggerPanel } from "./debugger";
 import { FilesModal, isRomFile } from "./files";
 import { GifRecorder } from "./gif";
@@ -737,8 +743,10 @@ async function main() {
 
   // Bind pointer handlers to the pre-rendered keypad buttons
   const keyButtons = new Map<string, HTMLButtonElement>();
+  const keyById = new Map<string, CalcKey>();
   // True multi-touch tracking keyed by pointerId so simultaneous presses (e.g. SHIFT + key) work cleanly
   const activePointers = new Map<number, { key: CalcKey; btn: HTMLButtonElement }>();
+  const activeDpadPointers = new Set<number>();
   const activePcKeys = new Map<string, CalcKey>();
 
   const isKeyCurrentlyHeld = (keyId: string): boolean => {
@@ -751,9 +759,44 @@ async function main() {
     return false;
   };
 
+  const pressPointerKey = (
+    pointerId: number,
+    k: CalcKey,
+    btn: HTMLButtonElement,
+    pointerType: string,
+    vibrateMs = 8,
+  ) => {
+    const wasHeld = isKeyCurrentlyHeld(k.id);
+    activePointers.set(pointerId, { key: k, btn });
+    if (!wasHeld) {
+      btn.classList.add("pressed");
+      emu.setKey(k.row, k.col, true);
+      macrosModal.recordKey(k.row, k.col, true);
+    }
+    if (pointerType === "touch" && vibrateMs > 0 && typeof navigator.vibrate === "function") {
+      navigator.vibrate(vibrateMs);
+    }
+  };
+
+  const releasePointerKey = (pointerId: number) => {
+    const entry = activePointers.get(pointerId);
+    if (!entry) return;
+    activePointers.delete(pointerId);
+    if (!isKeyCurrentlyHeld(entry.key.id)) {
+      entry.btn.classList.remove("pressed");
+      emu.setKey(entry.key.row, entry.key.col, false);
+      macrosModal.recordKey(entry.key.row, entry.key.col, false);
+    }
+  };
+
   for (const k of ALL_KEYS) {
+    keyById.set(k.id, k);
     const btn = document.querySelector<HTMLButtonElement>(`[data-key-id="${k.id}"]`);
     if (!btn) continue;
+    keyButtons.set(k.id, btn);
+
+    // Nav keys are handled as a unified radial/slide surface on `.replay-dpad`
+    if (k.variant === "nav") continue;
 
     const press = (e: PointerEvent) => {
       e.preventDefault();
@@ -767,30 +810,91 @@ async function main() {
       } catch {
         // Ignore capture failure on synthetic or already-ended pointers
       }
-      activePointers.set(e.pointerId, { key: k, btn });
-      btn.classList.add("pressed");
-      emu.setKey(k.row, k.col, true);
-      macrosModal.recordKey(k.row, k.col, true);
-      if (e.pointerType === "touch" && typeof navigator.vibrate === "function") {
-        navigator.vibrate(8);
-      }
+      pressPointerKey(e.pointerId, k, btn, e.pointerType, 8);
     };
     const release = (e: PointerEvent) => {
-      const entry = activePointers.get(e.pointerId);
-      if (!entry) return;
-      activePointers.delete(e.pointerId);
-      if (!isKeyCurrentlyHeld(entry.key.id)) {
-        entry.btn.classList.remove("pressed");
-        emu.setKey(entry.key.row, entry.key.col, false);
-        macrosModal.recordKey(entry.key.row, entry.key.col, false);
-      }
+      releasePointerKey(e.pointerId);
     };
 
     btn.addEventListener("pointerdown", press, { signal: ac.signal });
     btn.addEventListener("pointerup", release, { signal: ac.signal });
     btn.addEventListener("pointercancel", release, { signal: ac.signal });
     btn.addEventListener("lostpointercapture", release, { signal: ac.signal });
-    keyButtons.set(k.id, btn);
+  }
+
+  // Unified radial + slide-to-steer touch/pointer surface for the circular REPLAY D-pad
+  const replayDpad = document.querySelector<HTMLElement>(".replay-dpad");
+  if (replayDpad) {
+    const directionFromEvent = (e: PointerEvent, allowTargetFallback: boolean): DpadDirection | null => {
+      const rect = replayDpad.getBoundingClientRect();
+      const radius = Math.min(rect.width, rect.height) / 2;
+      const dx = e.clientX - (rect.left + rect.width / 2);
+      const dy = e.clientY - (rect.top + rect.height / 2);
+      const resolved = resolveDpadDirection(dx, dy, radius);
+      if (resolved) return resolved;
+      if (allowTargetFallback && e.target instanceof Element) {
+        const navBtn = e.target.closest<HTMLButtonElement>(".key-nav[data-key-id]");
+        const id = navBtn?.dataset.keyId;
+        if (id === "up" || id === "down" || id === "left" || id === "right") {
+          return id;
+        }
+      }
+      return null;
+    };
+
+    const setDpadDirection = (
+      pointerId: number,
+      dir: DpadDirection | null,
+      pointerType: string,
+      vibrateMs: number,
+    ) => {
+      const current = activePointers.get(pointerId);
+      if (current?.key.id === dir) return;
+      if (current) {
+        releasePointerKey(pointerId);
+      }
+      if (!dir) return;
+      const key = keyById.get(dir);
+      const btn = keyButtons.get(dir);
+      if (key && btn) {
+        pressPointerKey(pointerId, key, btn, pointerType, vibrateMs);
+      }
+    };
+
+    replayDpad.addEventListener(
+      "pointerdown",
+      (e) => {
+        e.preventDefault();
+        if (activeDpadPointers.has(e.pointerId)) return;
+        try {
+          replayDpad.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore capture failure on synthetic or already-ended pointers
+        }
+        activeDpadPointers.add(e.pointerId);
+        setDpadDirection(e.pointerId, directionFromEvent(e, true), e.pointerType, 8);
+      },
+      { signal: ac.signal },
+    );
+
+    replayDpad.addEventListener(
+      "pointermove",
+      (e) => {
+        if (!activeDpadPointers.has(e.pointerId)) return;
+        e.preventDefault();
+        setDpadDirection(e.pointerId, directionFromEvent(e, false), e.pointerType, 5);
+      },
+      { signal: ac.signal },
+    );
+
+    const endDpad = (e: PointerEvent) => {
+      if (!activeDpadPointers.has(e.pointerId)) return;
+      activeDpadPointers.delete(e.pointerId);
+      releasePointerKey(e.pointerId);
+    };
+    replayDpad.addEventListener("pointerup", endDpad, { signal: ac.signal });
+    replayDpad.addEventListener("pointercancel", endDpad, { signal: ac.signal });
+    replayDpad.addEventListener("lostpointercapture", endDpad, { signal: ac.signal });
   }
 
   // Block iOS Safari double-tap zoom, long-press callout, and accidental text selection on the calculator
@@ -917,6 +1021,7 @@ async function main() {
       for (const btn of keyButtons.values()) btn.classList.remove("pressed");
       activePcKeys.clear();
       activePointers.clear();
+      activeDpadPointers.clear();
     },
     { signal: ac.signal },
   );
@@ -1430,20 +1535,46 @@ async function main() {
     dbgPanel.onMachineReset();
   });
 
-  // Speed selector (1×, 2×, 4×, Max)
+  // Speed selector (1×, 2×, 4×, Max) + compact mobile cycle pill
+  const SPEED_ORDER: readonly SpeedMode[] = [1, 2, 4, "max"];
+  let currentSpeedMode: SpeedMode = 1;
   const speedButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>("#speed-control .seg-btn"),
   );
+  const btnSpeedMobile = document.getElementById("btn-speed-mobile") as HTMLButtonElement | null;
+
+  const formatSpeedLabel = (mode: SpeedMode): string => (mode === "max" ? "Max" : `${mode}×`);
+
+  const applySpeedMode = (mode: SpeedMode) => {
+    currentSpeedMode = mode;
+    void emu.setSpeedMode(mode);
+    const label = formatSpeedLabel(mode);
+    for (const other of speedButtons) {
+      const otherMode: SpeedMode =
+        other.dataset.speed === "max" ? "max" : ((Number(other.dataset.speed) || 1) as 1 | 2 | 4);
+      other.classList.toggle("active", otherMode === mode);
+    }
+    if (btnSpeedMobile) {
+      btnSpeedMobile.textContent = label;
+      btnSpeedMobile.classList.toggle("active", mode !== 1);
+      btnSpeedMobile.setAttribute("aria-label", `Emulation speed: ${label}`);
+    }
+  };
+
   for (const btn of speedButtons) {
     btn.addEventListener("click", () => {
       const raw = btn.dataset.speed;
       const mode: SpeedMode = raw === "max" ? "max" : ((Number(raw) || 1) as 1 | 2 | 4);
-      void emu.setSpeedMode(mode);
-      for (const other of speedButtons) {
-        other.classList.toggle("active", other === btn);
-      }
+      applySpeedMode(mode);
     });
   }
+
+  btnSpeedMobile?.addEventListener("click", () => {
+    closeMenus();
+    const idx = SPEED_ORDER.indexOf(currentSpeedMode);
+    const next = SPEED_ORDER[(idx + 1) % SPEED_ORDER.length]!;
+    applySpeedMode(next);
+  });
 
   // GIF recording (captures frames on main thread, encodes off-main-thread in worker)
   const syncRecordingUi = (now = performance.now()) => {

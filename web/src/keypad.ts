@@ -114,6 +114,25 @@ export const KEYPAD_ROWS: { section: "fn" | "top" | "sci" | "num"; keys: CalcKey
 
 export const ALL_KEYS: CalcKey[] = KEYPAD_ROWS.flatMap((g) => g.keys);
 
+export type DpadDirection = "up" | "down" | "left" | "right";
+
+/**
+ * Resolves a pointer offset `(dx, dy)` relative to the center of the circular REPLAY D-pad
+ * into one of the four cardinal directions, with a small center deadzone.
+ */
+export function resolveDpadDirection(
+  dx: number,
+  dy: number,
+  radius: number,
+): DpadDirection | null {
+  if (!(radius > 0)) return null;
+  if (Math.hypot(dx, dy) < radius * 0.16) return null;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? "right" : "left";
+  }
+  return dy >= 0 ? "down" : "up";
+}
+
 export function buildPcKeyMap(): Map<string, CalcKey> {
   const map = new Map<string, CalcKey>();
   for (const k of ALL_KEYS) {

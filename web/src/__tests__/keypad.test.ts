@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ALL_KEYS, buildPcKeyMap, KEYPAD_ROWS, renderKeypadHtml } from "../keypad";
+import {
+  ALL_KEYS,
+  buildPcKeyMap,
+  KEYPAD_ROWS,
+  renderKeypadHtml,
+  resolveDpadDirection,
+} from "../keypad";
 
 describe("Calculator keypad definition (keypad.ts)", () => {
   it("defines 50 keys with unique ids and unique, valid SH7305 KEYSC matrix coordinates", () => {
@@ -146,5 +152,36 @@ describe("Calculator keypad definition (keypad.ts)", () => {
 
     // HTML escaping handles quote character in exp key's alphaLabel (`"`)
     expect(lower).toContain('<span class="legend-alpha">&quot;</span>');
+  });
+
+  it("resolves circular REPLAY D-pad coordinates into cardinal directions with center deadzone", () => {
+    const r = 50;
+
+    // Invalid / zero radius and center deadzone
+    expect(resolveDpadDirection(10, 0, 0)).toBeNull();
+    expect(resolveDpadDirection(10, 0, -5)).toBeNull();
+    expect(resolveDpadDirection(0, 0, r)).toBeNull();
+    expect(resolveDpadDirection(5, 5, r)).toBeNull(); // hypot ~7.07 < 8 (16% of 50)
+
+    // Four cardinal wedges (including off-axis taps inside the 45-degree quadrant)
+    expect(resolveDpadDirection(0, -30, r)).toBe("up");
+    expect(resolveDpadDirection(15, -30, r)).toBe("up");
+    expect(resolveDpadDirection(-15, -30, r)).toBe("up");
+
+    expect(resolveDpadDirection(0, 30, r)).toBe("down");
+    expect(resolveDpadDirection(15, 30, r)).toBe("down");
+    expect(resolveDpadDirection(-15, 30, r)).toBe("down");
+
+    expect(resolveDpadDirection(-30, 0, r)).toBe("left");
+    expect(resolveDpadDirection(-30, 15, r)).toBe("left");
+    expect(resolveDpadDirection(-30, -15, r)).toBe("left");
+
+    expect(resolveDpadDirection(30, 0, r)).toBe("right");
+    expect(resolveDpadDirection(30, 15, r)).toBe("right");
+    expect(resolveDpadDirection(30, -15, r)).toBe("right");
+
+    // Diagonal tie breaks deterministically to horizontal
+    expect(resolveDpadDirection(20, -20, r)).toBe("right");
+    expect(resolveDpadDirection(-20, 20, r)).toBe("left");
   });
 });

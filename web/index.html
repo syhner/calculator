@@ -119,6 +119,15 @@
             <button type="button" class="seg-btn" data-speed="max" title="Maximum speed">Max</button>
           </div>
           <button
+            id="btn-speed-mobile"
+            class="btn btn-speed-mobile"
+            type="button"
+            title="Cycle emulation speed (1×, 2×, 4×, Max)"
+            aria-label="Emulation speed: 1×"
+          >
+            1×
+          </button>
+          <button
             id="btn-rewind"
             class="btn btn-rewind"
             type="button"
@@ -367,6 +376,29 @@
           var stage = document.querySelector(".calc-stage");
           var shell = document.getElementById("calc-shell");
           if (!workspace || !stage || !shell) return;
+          var dbg = document.getElementById("debugger-panel");
+          var dbgOpen = dbg !== null && !dbg.classList.contains("hidden");
+          var mobileFluid = window.innerWidth <= 520 && !dbgOpen;
+          shell.classList.toggle("mobile-fluid", mobileFluid);
+          shell.style.height = "";
+          if (mobileFluid) {
+            shell.style.transform = "";
+            stage.style.width = "";
+            stage.style.height = "";
+            var wsStyleM = getComputedStyle(workspace);
+            var padYM = parseFloat(wsStyleM.paddingTop) + parseFloat(wsStyleM.paddingBottom);
+            var availHM = Math.max(120, workspace.clientHeight - padYM);
+            var contentHM = shell.scrollHeight;
+            if (contentHM > availHM + 1) {
+              var widthM = shell.offsetWidth;
+              var scaleM = availHM / contentHM;
+              shell.style.height = contentHM + "px";
+              shell.style.transform = "scale(" + scaleM + ")";
+              stage.style.width = Math.round(widthM * scaleM) + "px";
+              stage.style.height = Math.round(contentHM * scaleM) + "px";
+            }
+            return;
+          }
           var naturalW = shell.offsetWidth;
           var naturalH = shell.offsetHeight;
           if (naturalW === 0 || naturalH === 0) return;
@@ -374,8 +406,6 @@
           var padX = parseFloat(wsStyle.paddingLeft) + parseFloat(wsStyle.paddingRight);
           var padY = parseFloat(wsStyle.paddingTop) + parseFloat(wsStyle.paddingBottom);
           var gap = parseFloat(wsStyle.columnGap || wsStyle.gap) || 0;
-          var dbg = document.getElementById("debugger-panel");
-          var dbgOpen = dbg !== null && !dbg.classList.contains("hidden");
           var dbgW = dbgOpen && workspace.clientWidth > 720 ? dbg.offsetWidth + gap : 0;
           var availW = Math.max(120, workspace.clientWidth - padX - dbgW);
           var availH = Math.max(120, workspace.clientHeight - padY);
