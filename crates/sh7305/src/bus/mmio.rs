@@ -35,6 +35,9 @@ impl Bus {
 
     pub(super) fn read8_mmio(&mut self, addr: u32) -> u8 {
         match addr {
+            // Unimplemented SH-3 PFC/port space (`0xA400_0000..=0xA400_01FF`): RAZ/WI on SH7305
+            // (probed at `0xA400_0114` by `gint` / dual-target add-ins to distinguish SH3 vs SH4).
+            0xA400_0000..=0xA400_01FF => 0,
             0xA405_0100..=0xA405_01FF => self.gpio.read8(addr),
             0xA415_0000..=0xA415_0064 => {
                 let w = self.cpg.read32(addr & !3);
@@ -86,7 +89,7 @@ impl Bus {
             // Verified live on physical SH7305 silicon: 0xA452_0000..0xA452_0007 (RWDT) always reads 0
             // across all MSTPCR0/MSTPCR2 states and widths (RAZ/WI on SH7305).
             0xA452_0000 | 0xA452_0004 => 0,
-            0xA413_FEC0..=0xA413_FEDF => self.rtc.read8(addr - 0xA413_FEC0),
+            0xA413_FEC0..=0xA413_FEE7 => self.rtc.read8(addr - 0xA413_FEC0),
             0xA408_0080..=0xA408_00FF | 0xA414_0024 | 0xA414_0044 | 0xA414_0064 => {
                 self.intc.read8(addr)
             }
@@ -105,6 +108,7 @@ impl Bus {
 
     pub(super) fn read16_mmio(&mut self, addr: u32) -> u16 {
         match addr {
+            0xA400_0000..=0xA400_01FF => 0,
             0xA405_0100..=0xA405_01FF => self.gpio.read16(addr),
             0xA415_0000..=0xA415_0064 => {
                 let w = self.cpg.read32(addr & !3);
@@ -132,7 +136,7 @@ impl Bus {
             },
             0xA452_0000 | 0xA452_0004 => 0,
             0xA461_0080..=0xA461_009F => self.read16_adc(addr),
-            0xA413_FEC0..=0xA413_FEDF => self.rtc.read16(addr - 0xA413_FEC0),
+            0xA413_FEC0..=0xA413_FEE7 => self.rtc.read16(addr - 0xA413_FEC0),
             0xA4CB_0010..=0xA4CB_001F => self.bcd.read16(addr),
             0xA4CF_0000..=0xA4CF_00FF => {
                 if (self.cpg.mstpcr2 & (1 << 17)) == 0 {
@@ -174,6 +178,7 @@ impl Bus {
 
     pub(super) fn read32_mmio(&mut self, addr: u32) -> u32 {
         match addr {
+            0xA400_0000..=0xA400_01FF => 0,
             0xA405_0100..=0xA405_01FF => {
                 let hi = self.gpio.read16(addr) as u32;
                 let lo = self.gpio.read16(addr + 2) as u32;
@@ -497,6 +502,7 @@ impl Bus {
 
     pub(super) fn write8_mmio(&mut self, addr: u32, value: u8) {
         match addr {
+            0xA400_0000..=0xA400_01FF => {}
             0xA405_0100..=0xA405_01FF => self.gpio.write8(addr, value),
             0xA415_0000..=0xA415_0064 => {
                 let aligned = addr & !3;
@@ -548,7 +554,7 @@ impl Bus {
                     self.intc.clear(0xA20);
                 }
             }
-            0xA413_FEC0..=0xA413_FEDF => {
+            0xA413_FEC0..=0xA413_FEE7 => {
                 self.rtc.write8(addr - 0xA413_FEC0, value);
                 self.sync_rtc_irqs();
             }
@@ -570,6 +576,7 @@ impl Bus {
 
     pub(super) fn write16_mmio(&mut self, addr: u32, value: u16) {
         match addr {
+            0xA400_0000..=0xA400_01FF => {}
             0xA405_0100..=0xA405_01FF => self.gpio.write16(addr, value),
             0xA415_0000..=0xA415_0064 => {
                 let aligned = addr & !3;
@@ -616,7 +623,7 @@ impl Bus {
                 }
             }
             0xA461_0080..=0xA461_009F => self.write16_adc(addr, value),
-            0xA413_FEC0..=0xA413_FEDF => {
+            0xA413_FEC0..=0xA413_FEE7 => {
                 self.rtc.write16(addr - 0xA413_FEC0, value);
                 self.sync_rtc_irqs();
             }
@@ -659,6 +666,7 @@ impl Bus {
 
     pub(super) fn write32_mmio(&mut self, addr: u32, value: u32) {
         match addr {
+            0xA400_0000..=0xA400_01FF => {}
             0xA405_0100..=0xA405_01FF => {
                 self.gpio.write16(addr, (value >> 16) as u16);
                 self.gpio.write16(addr + 2, value as u16);
@@ -850,6 +858,11 @@ mod tests {
         assert_eq!(bus.read8(0xA452_0004).unwrap(), 0);
         assert_eq!(bus.read16(0xA452_0004).unwrap(), 0);
         assert_eq!(bus.read32(0xA452_0004).unwrap(), 0);
+
+        // Unimplemented SH-3 PFC/port space (`0xA400_0114` probed by `gint`) is RAZ/WI on SH7305
+        bus.write16(0xA400_0114, 0xFFFF).unwrap();
+        assert_eq!(bus.read16(0xA400_0114).unwrap(), 0);
+        assert!(bus.mmio_log_lines().is_empty());
     }
 
     #[test]

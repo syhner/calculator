@@ -24,10 +24,14 @@ pub struct Rtc {
     pub alarm_weekday: u8,
     pub alarm_day: u8,
     pub alarm_month: u8,
+    /// `RYRAR` (+0x20, 16-bit BCD year alarm register).
+    pub alarm_year: u16,
     /// `RCR1` (+0x1C): bit 7 = CF (carry flag), bit 4 = CIE, bit 3 = AIE, bit 0 = AF (alarm flag).
     pub rcr1: u8,
     /// `RCR2` (+0x1E): bit 7 = PEF, bits 6..4 = PES, bit 2 = ADJ, bit 1 = RESET, bit 0 = START.
     pub rcr2: u8,
+    /// `RCR3` (+0x24): bit 7 = ENB (year alarm compare enable).
+    pub rcr3: u8,
     pub cycle_acc: u64,
 }
 
@@ -55,8 +59,10 @@ impl Rtc {
             alarm_weekday: 0,
             alarm_day: 0,
             alarm_month: 0,
+            alarm_year: 0,
             rcr1: 0,
             rcr2: 0x01, // START = 1
+            rcr3: 0,
             cycle_acc: 0,
         }
     }
@@ -107,7 +113,8 @@ impl Rtc {
             | self.alarm_hour
             | self.alarm_weekday
             | self.alarm_day
-            | self.alarm_month)
+            | self.alarm_month
+            | self.rcr3)
             & 0x80)
             != 0
     }
@@ -238,6 +245,14 @@ impl Rtc {
                 }
             }
         }
+        if (self.rcr3 & 0x80) != 0 {
+            any_enabled = true;
+            let cur_year_bcd = ((to_bcd((self.year / 100) as u8) as u16) << 8)
+                | (to_bcd((self.year % 100) as u8) as u16);
+            if self.alarm_year != cur_year_bcd {
+                return false;
+            }
+        }
         any_enabled
     }
 
@@ -284,6 +299,9 @@ impl Rtc {
             0x1A => self.alarm_month,
             0x1C => self.rcr1,
             0x1E => self.rcr2,
+            0x20 => (self.alarm_year >> 8) as u8,
+            0x21 => self.alarm_year as u8,
+            0x24 => self.rcr3 & 0x80,
             _ => 0,
         }
     }
@@ -334,27 +352,34 @@ impl Rtc {
                     self.rcr2 &= !0x02;
                 }
             }
+            0x20 => self.alarm_year = (self.alarm_year & 0x00FF) | ((value as u16) << 8),
+            0x21 => self.alarm_year = (self.alarm_year & 0xFF00) | (value as u16),
+            0x24 => self.rcr3 = value & 0x80,
             _ => {}
         }
     }
 
     pub fn read16(&self, offset: u32) -> u16 {
-        if offset == 0x0E {
-            let hi = to_bcd((self.year / 100) as u8) as u16;
-            let lo = to_bcd((self.year % 100) as u8) as u16;
-            (hi << 8) | lo
-        } else {
-            (self.read8(offset) as u16) << 8
+        match offset {
+            0x0E => {
+                let hi = to_bcd((self.year / 100) as u8) as u16;
+                let lo = to_bcd((self.year % 100) as u8) as u16;
+                (hi << 8) | lo
+            }
+            0x20 => self.alarm_year,
+            _ => (self.read8(offset) as u16) << 8,
         }
     }
 
     pub fn write16(&mut self, offset: u32, value: u16) {
-        if offset == 0x0E {
-            let hi = from_bcd((value >> 8) as u8) as u16;
-            let lo = from_bcd(value as u8) as u16;
-            self.year = (hi * 100 + lo).clamp(1900, 9999);
-        } else {
-            self.write8(offset, (value >> 8) as u8);
+        match offset {
+            0x0E => {
+                let hi = from_bcd((value >> 8) as u8) as u16;
+                let lo = from_bcd(value as u8) as u16;
+                self.year = (hi * 100 + lo).clamp(1900, 9999);
+            }
+            0x20 => self.alarm_year = value,
+            _ => self.write8(offset, (value >> 8) as u8),
         }
     }
 }
@@ -421,6 +446,19 @@ mod tests {
         rtc.write8(0x1C, 0x18);
         assert!(!rtc.is_alarm_irq_pending());
         assert!(!rtc.is_carry_irq_pending());
+
+        // Year alarm (RYRAR +0x20 + RCR3.ENB +0x24): mismatched year blocks alarm, matching year fires
+        rtc.set_datetime(2026, 6, 15, 1, 8, 30, 59);
+        rtc.write16(0x20, 0x2027);
+        rtc.write8(0x24, 0x80);
+        assert_eq!(rtc.read16(0x20), 0x2027);
+        assert_eq!(rtc.read8(0x24), 0x80);
+        rtc.tick(58_982_400, 58_982_400);
+        assert!(!rtc.is_alarm_irq_pending());
+
+        rtc.set_datetime(2027, 6, 15, 1, 8, 30, 59);
+        rtc.tick(58_982_400, 58_982_400);
+        assert!(rtc.is_alarm_irq_pending());
     }
 
     #[test]

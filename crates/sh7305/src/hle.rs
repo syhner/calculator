@@ -51,6 +51,8 @@ pub(crate) const HLE_HEAP_START: u32 = 0x8807_1800;
 pub(crate) const HLE_HEAP_END: u32 = 0x8807_F800;
 
 pub(crate) const HLE_MAX_TIMERS: usize = 5;
+/// First user-allocatable Casio OS timer ID (`ID_USER_TIMER1 = 5`, slots `5..=9`; `1..=4` are OS-reserved).
+const HLE_TIMER_ID_BASE: i32 = 5;
 pub(crate) const HLE_MAX_OPEN_FILES: usize = 16;
 pub(crate) const HLE_MAX_FIND_HANDLES: usize = 8;
 pub(crate) const HLE_MAX_KEY_QUEUE: usize = 32;
@@ -815,8 +817,10 @@ impl Machine {
                 let assigned = self.hle.as_mut().and_then(|h| {
                     let slot = if id_req == 0 {
                         h.timers.iter().position(|t| !t.installed)?
-                    } else if (1..=HLE_MAX_TIMERS as i32).contains(&id_req) {
-                        (id_req - 1) as usize
+                    } else if (HLE_TIMER_ID_BASE..HLE_TIMER_ID_BASE + HLE_MAX_TIMERS as i32)
+                        .contains(&id_req)
+                    {
+                        (id_req - HLE_TIMER_ID_BASE) as usize
                     } else {
                         return None;
                     };
@@ -827,19 +831,39 @@ impl Machine {
                         period_ms,
                         next_fire_cycle: 0,
                     };
-                    Some((slot + 1) as u32)
+                    Some((slot as i32 + HLE_TIMER_ID_BASE) as u32)
                 });
                 self.cpu.r[0] = assigned.unwrap_or((-1i32) as u32);
                 self.cpu.pc = return_pc;
             }
-            // 0x0119: int Timer_Start(int id)
+            // 0x0119: int Timer_Deinstall(int id)
             0x0119 => {
+                let id_req = r4 as i32;
+                let ok = self.hle.as_mut().is_some_and(|h| {
+                    if (HLE_TIMER_ID_BASE..HLE_TIMER_ID_BASE + HLE_MAX_TIMERS as i32)
+                        .contains(&id_req)
+                    {
+                        let t = &mut h.timers[(id_req - HLE_TIMER_ID_BASE) as usize];
+                        if t.installed {
+                            *t = HleTimer::default();
+                            return true;
+                        }
+                    }
+                    false
+                });
+                self.cpu.r[0] = if ok { 0 } else { (-2i32) as u32 };
+                self.cpu.pc = return_pc;
+            }
+            // 0x011A: int Timer_Start(int id)
+            0x011A => {
                 let id_req = r4 as i32;
                 let now = self.cpu.cycles;
                 let cpu_hz = self.bus.cpg.cpu_hz() as u64;
                 let ok = self.hle.as_mut().is_some_and(|h| {
-                    if (1..=HLE_MAX_TIMERS as i32).contains(&id_req) {
-                        let t = &mut h.timers[(id_req - 1) as usize];
+                    if (HLE_TIMER_ID_BASE..HLE_TIMER_ID_BASE + HLE_MAX_TIMERS as i32)
+                        .contains(&id_req)
+                    {
+                        let t = &mut h.timers[(id_req - HLE_TIMER_ID_BASE) as usize];
                         if t.installed {
                             t.running = true;
                             let period_cycles = ((t.period_ms as u64).max(1) * cpu_hz) / 1000;
@@ -849,33 +873,25 @@ impl Machine {
                     }
                     false
                 });
-                self.cpu.r[0] = if ok { 0 } else { (-1i32) as u32 };
+                self.cpu.r[0] = if ok { 0 } else { (-2i32) as u32 };
                 self.cpu.pc = return_pc;
             }
-            // 0x011A: int Timer_Stop(int id)
-            0x011A => {
-                let id_req = r4 as i32;
-                let ok = self.hle.as_mut().is_some_and(|h| {
-                    if (1..=HLE_MAX_TIMERS as i32).contains(&id_req) {
-                        h.timers[(id_req - 1) as usize].running = false;
-                        return true;
-                    }
-                    false
-                });
-                self.cpu.r[0] = if ok { 0 } else { (-1i32) as u32 };
-                self.cpu.pc = return_pc;
-            }
-            // 0x011B: int Timer_Deinstall(int id)
+            // 0x011B: int Timer_Stop(int id)
             0x011B => {
                 let id_req = r4 as i32;
                 let ok = self.hle.as_mut().is_some_and(|h| {
-                    if (1..=HLE_MAX_TIMERS as i32).contains(&id_req) {
-                        h.timers[(id_req - 1) as usize] = HleTimer::default();
-                        return true;
+                    if (HLE_TIMER_ID_BASE..HLE_TIMER_ID_BASE + HLE_MAX_TIMERS as i32)
+                        .contains(&id_req)
+                    {
+                        let t = &mut h.timers[(id_req - HLE_TIMER_ID_BASE) as usize];
+                        if t.installed {
+                            t.running = false;
+                            return true;
+                        }
                     }
                     false
                 });
-                self.cpu.r[0] = if ok { 0 } else { (-1i32) as u32 };
+                self.cpu.r[0] = if ok { 0 } else { (-2i32) as u32 };
                 self.cpu.pc = return_pc;
             }
             // 0x0420: void Sleep(int milliseconds)
@@ -1166,14 +1182,8 @@ impl Machine {
                 self.cpu.r[0] = res as u32;
                 self.cpu.pc = return_pc;
             }
-            // 0x0432: int Bfile_ReadFile_OS(int handle, void *buf, int size, int readpos)
-            0x0432 => {
-                let res = self.hle_bfile_read(r4 as i32, r5, r6 as i32, r7 as i32);
-                self.cpu.r[0] = res as u32;
-                self.cpu.pc = return_pc;
-            }
-            // 0x0433: int Bfile_SeekFile_OS(int handle, int pos)
-            0x0433 => {
+            // 0x0431: int Bfile_SeekFile_OS(int handle, int pos) -> remaining bytes to EOF (`size - pos`)
+            0x0431 => {
                 let handle = r4 as i32;
                 let pos = r5 as i32;
                 let res = if pos < 0 {
@@ -1185,10 +1195,16 @@ impl Machine {
                 {
                     let clamped = (pos as usize).min(file.data.len());
                     file.pos = clamped;
-                    clamped as i32
+                    (file.data.len() - clamped) as i32
                 } else {
                     -1
                 };
+                self.cpu.r[0] = res as u32;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0432: int Bfile_ReadFile_OS(int handle, void *buf, int size, int readpos)
+            0x0432 => {
+                let res = self.hle_bfile_read(r4 as i32, r5, r6 as i32, r7 as i32);
                 self.cpu.r[0] = res as u32;
                 self.cpu.pc = return_pc;
             }
@@ -1263,8 +1279,33 @@ impl Machine {
                 self.cpu.r[0] = self.hle.as_mut().map_or(0, |h| h.heap_alloc(r4));
                 self.cpu.pc = return_pc;
             }
-            // 0x0ACE: void* realloc(void *ptr, size_t size)
-            0x0ACE => {
+            // 0x0E6B: void* calloc(size_t nmemb, size_t size)
+            0x0E6B => {
+                let total = r4.saturating_mul(r5);
+                let ptr = self.hle.as_mut().map_or(0, |h| h.heap_alloc(total));
+                if ptr != 0 {
+                    for off in 0..total {
+                        let _ = self.bus.write8(ptr.wrapping_add(off), 0);
+                    }
+                }
+                self.cpu.r[0] = ptr;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0E6C: void* memmove(void *dst, const void *src, size_t len)
+            0x0E6C => {
+                let len = r6.min(512 * 1024);
+                let mut tmp = vec![0u8; len as usize];
+                for (i, b) in tmp.iter_mut().enumerate() {
+                    *b = self.bus.read8(r5.wrapping_add(i as u32)).unwrap_or(0);
+                }
+                for (i, &b) in tmp.iter().enumerate() {
+                    let _ = self.bus.write8(r4.wrapping_add(i as u32), b);
+                }
+                self.cpu.r[0] = r4;
+                self.cpu.pc = return_pc;
+            }
+            // 0x0E6D: void* realloc(void *ptr, size_t size)
+            0x0E6D => {
                 let ptr = r4;
                 let new_size = r5;
                 let res = if ptr == 0 {
@@ -1296,31 +1337,6 @@ impl Machine {
                     0
                 };
                 self.cpu.r[0] = res;
-                self.cpu.pc = return_pc;
-            }
-            // 0x0E6B: void* calloc(size_t nmemb, size_t size)
-            0x0E6B => {
-                let total = r4.saturating_mul(r5);
-                let ptr = self.hle.as_mut().map_or(0, |h| h.heap_alloc(total));
-                if ptr != 0 {
-                    for off in 0..total {
-                        let _ = self.bus.write8(ptr.wrapping_add(off), 0);
-                    }
-                }
-                self.cpu.r[0] = ptr;
-                self.cpu.pc = return_pc;
-            }
-            // 0x0E6C: void* memmove(void *dst, const void *src, size_t len)
-            0x0E6C => {
-                let len = r6.min(512 * 1024);
-                let mut tmp = vec![0u8; len as usize];
-                for (i, b) in tmp.iter_mut().enumerate() {
-                    *b = self.bus.read8(r5.wrapping_add(i as u32)).unwrap_or(0);
-                }
-                for (i, &b) in tmp.iter().enumerate() {
-                    let _ = self.bus.write8(r4.wrapping_add(i as u32), b);
-                }
-                self.cpu.r[0] = r4;
                 self.cpu.pc = return_pc;
             }
 
@@ -1362,8 +1378,10 @@ impl Machine {
         }
         let handle = h.next_file_handle;
         h.next_file_handle += 1;
-        // mode: 0=READ, 1=READ_SHARE, 2=WRITE, 3=READWRITE, 4=READWRITE_SHARE
-        let writable = mode >= 2;
+        // Casio OS `Bfile_WriteFile_OS` allows writes on any valid open handle (verified against
+        // real fx-9860GII OS 02.09 ROM across modes 0x00, 0x01, 0x03, and 0x80).
+        let _ = mode;
+        let writable = true;
         h.open_files.insert(
             handle,
             OpenFile {
@@ -1411,6 +1429,14 @@ impl Machine {
             return -1;
         }
         let norm = name.to_ascii_uppercase();
+        if fls0::read_file(&self.bus.flash, &norm).is_ok()
+            || self
+                .hle
+                .as_ref()
+                .is_some_and(|h| h.empty_files.contains(&norm))
+        {
+            return -13; // IML_FILE_ALREADY_EXISTS
+        }
         if size == 0 {
             let _ = fls0::delete_file(
                 &mut self.bus.flash,
@@ -1712,10 +1738,11 @@ fn write_find_result(bus: &mut Bus, name_ptr: u32, info_ptr: u32, name: &str, si
         }
     }
     if info_ptr != 0 {
-        // FILE_INFO: u16 id, u16 type (1=file), u32 fsize, u32 dsize, u32 property, u32 address
+        // FILE_INFO: u16 id, u16 type (1=file), u32 fsize (allocated flash size incl. 64B header),
+        // u32 dsize (file data size), u32 property, u32 address
         let _ = bus.write16(info_ptr, 0);
         let _ = bus.write16(info_ptr.wrapping_add(2), 1);
-        let _ = bus.write32(info_ptr.wrapping_add(4), size as u32);
+        let _ = bus.write32(info_ptr.wrapping_add(4), (size + 64) as u32);
         let _ = bus.write32(info_ptr.wrapping_add(8), size as u32);
         let _ = bus.write32(info_ptr.wrapping_add(12), 0);
         let _ = bus.write32(info_ptr.wrapping_add(16), 0);
@@ -1767,12 +1794,12 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Translates SH7305 KEYSC `(row, col)` to Casio `Bkey_GetKeyWait` `(code1=col, code2=row)`.
+/// Translates SH7305 KEYSC `(row, col)` to Casio `Bkey_GetKeyWait` `(code1=col+1, code2=row+1)`.
 fn matrix_to_bkey_codes(row: u8, col: u8) -> (u32, u32) {
     if (row, col) == (0, 0) {
         (1, 1) // AC/ON
     } else {
-        ((col as u32) + 1, row as u32)
+        ((col as u32) + 1, (row as u32) + 1)
     }
 }
 
@@ -1816,7 +1843,7 @@ fn matrix_to_getkey_code(row: u8, col: u8, shift: bool, alpha: bool) -> u32 {
     }
     if shift {
         match (row, col) {
-            (7, 3) => return 30005, // KEY_CTRL_QUIT
+            (7, 3) => return 30029, // KEY_CTRL_QUIT
             (8, 3) => return 30037, // KEY_CTRL_SETUP
             (8, 4) => return 30028, // KEY_CTRL_PRGM
             (4, 3) => return 30026, // KEY_CTRL_INS
@@ -2019,26 +2046,41 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// Packs raw SH-4A code bytes into a valid clean-room `.g1a` image (512-byte header + code).
+/// Packs raw SH-4A code bytes into a valid clean-room `.g1a` image (512-byte header + code)
+/// with standard Casio OS header fields and checksum (`0x16..0x18`).
 pub fn pack_minimal_g1a(internal_name: &[u8], code: &[u8]) -> Vec<u8> {
-    let total_size = 0x200 + code.len();
-    let mut g1a = vec![0u8; total_size];
+    let total_size = (0x200 + code.len()) as u32;
+    let mut g1a = vec![0u8; total_size as usize];
 
     // Standard inverted 32-byte Casio `.g1a` header prefix
-    let mut hdr = [0u8; 32];
+    let mut hdr = [0xFFu8; 32];
     hdr[0..8].copy_from_slice(b"USBPower");
-    hdr[8] = 0xF3;
-    hdr[9] = 0x00;
-    hdr[16..20].copy_from_slice(&(total_size as u32).to_be_bytes());
+    hdr[8..14].copy_from_slice(&[0xF3, 0x00, 0x10, 0x00, 0x10, 0x00]);
+    hdr[0x0E] = total_size.wrapping_add(0x41) as u8;
+    hdr[0x0F] = 0x01;
+    hdr[16..20].copy_from_slice(&total_size.to_be_bytes());
+    hdr[0x14] = total_size.wrapping_add(0xB8) as u8;
     for i in 0..32 {
         g1a[i] = hdr[i] ^ 0xFF;
     }
 
     let name_len = internal_name.len().min(10);
     g1a[0x20..0x20 + name_len].copy_from_slice(&internal_name[..name_len]);
+    g1a[0x2B] = 0x01;
     g1a[0x30..0x3A].copy_from_slice(b"01.00.0000");
     g1a[0x3C..0x4A].copy_from_slice(b"2026.0101.0000");
+    g1a[0x1F0..0x1F4].copy_from_slice(&total_size.to_be_bytes());
     g1a[0x200..].copy_from_slice(code);
+
+    // G1A header checksum at 0x16..0x18 (inverted 16-bit BE sum of 8 words at 0x300..0x310)
+    if g1a.len() >= 0x310 {
+        let sum: u16 = (0x300..0x310).step_by(2).fold(0u16, |acc, off| {
+            acc.wrapping_add(u16::from_be_bytes([g1a[off], g1a[off + 1]]))
+        });
+        let raw_cksum = (!sum).to_be_bytes();
+        g1a[0x16] = raw_cksum[0];
+        g1a[0x17] = raw_cksum[1];
+    }
     g1a
 }
 
@@ -2188,13 +2230,13 @@ mod tests {
         assert_eq!(m.bus.read32(0x0810_0108).unwrap(), 2);
         assert!(m.cpu.sleeping);
 
-        // Press F1 (row=9, col=6 -> code1 = 7, code2 = 9)
+        // Press F1 (row=9, col=6 -> code1 = 7, code2 = 10)
         m.set_key(9, 6, true);
         m.step_cycles(10_000);
         assert!(m.cpu.halted);
         assert_eq!(m.bus.read32(0x0810_010C).unwrap(), 1);
         assert_eq!(m.bus.read32(0x0810_0110).unwrap(), 7);
-        assert_eq!(m.bus.read32(0x0810_0114).unwrap(), 9);
+        assert_eq!(m.bus.read32(0x0810_0114).unwrap(), 10);
     }
 
     #[test]
@@ -2217,7 +2259,7 @@ mod tests {
         emit_syscall(&mut a, 0x0118); // Timer_Install
         a.mov_reg(0, 11); // save timer id
         a.mov_reg(11, 4);
-        emit_syscall(&mut a, 0x0119); // Timer_Start
+        emit_syscall(&mut a, 0x011A); // Timer_Start
 
         // Record start RTC ticks
         emit_syscall(&mut a, 0x003B); // RTC_GetTicks
@@ -2230,9 +2272,9 @@ mod tests {
 
         // Stop & deinstall timer
         a.mov_reg(11, 4);
-        emit_syscall(&mut a, 0x011A); // Timer_Stop
+        emit_syscall(&mut a, 0x011B); // Timer_Stop
         a.mov_reg(11, 4);
-        emit_syscall(&mut a, 0x011B); // Timer_Deinstall
+        emit_syscall(&mut a, 0x0119); // Timer_Deinstall
 
         // Record end RTC ticks & RTC_HasElapsed_ms(start, 40)
         emit_syscall(&mut a, 0x003B);
@@ -2613,7 +2655,7 @@ mod tests {
 
         a.mov_reg(11, 4);
         a.mov_imm(5, 2);
-        emit_syscall(&mut a, 0x0433); // Bfile_SeekFile_OS
+        emit_syscall(&mut a, 0x0431); // Bfile_SeekFile_OS -> returns remaining bytes (4 - 2 = 2)
         a.mov_l_store_disp(0, 10, 1);
 
         a.mov_reg(11, 4);
@@ -2638,7 +2680,7 @@ mod tests {
         a.mov_l_store(1, 12);
         a.mov_reg(12, 4);
         a.mov_imm(5, 64);
-        emit_syscall(&mut a, 0x0ACE); // realloc
+        emit_syscall(&mut a, 0x0E6D); // realloc
         a.mov_l_load(0, 1);
         a.mov_l_store_disp(1, 10, 3);
 

@@ -23,7 +23,7 @@ use crate::lcd::{LCD_HEIGHT, LCD_RAM_COLS};
 use crate::rom_dumper::crc32_ieee;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const MAX_WDT_ACC: u64 = MAX_CPU_HZ * 8192;
 const MAX_KEYSC_MANUAL_SCAN_REM: u32 = 512;
 const MAX_FLASH_WRITE_BUFFER: usize = 32;
@@ -1021,8 +1021,10 @@ impl Machine {
         w.u8(self.bus.rtc.alarm_weekday);
         w.u8(self.bus.rtc.alarm_day);
         w.u8(self.bus.rtc.alarm_month);
+        w.u16(self.bus.rtc.alarm_year);
         w.u8(self.bus.rtc.rcr1);
         w.u8(self.bus.rtc.rcr2);
+        w.u8(self.bus.rtc.rcr3);
         w.u64(self.bus.rtc.cycle_acc);
 
         // BCD
@@ -1372,8 +1374,10 @@ impl Machine {
         next.bus.rtc.alarm_weekday = r.u8()?;
         next.bus.rtc.alarm_day = r.u8()?;
         next.bus.rtc.alarm_month = r.u8()?;
+        next.bus.rtc.alarm_year = r.u16()?;
         next.bus.rtc.rcr1 = r.u8()?;
         next.bus.rtc.rcr2 = r.u8()?;
+        next.bus.rtc.rcr3 = r.u8()? & 0x80;
         next.bus.rtc.cycle_acc = r.u64()?;
         validate_rtc(
             next.bus.rtc.r64cnt,
@@ -1681,9 +1685,9 @@ mod tests {
         a.mov_imm(4, 0);
         a.mov_l_label(5, "timer_cb");
         a.mov_imm(6, 10);
-        emit_sc(&mut a, 0x0118);
+        emit_sc(&mut a, 0x0118); // Timer_Install
         a.mov_reg(0, 4);
-        emit_sc(&mut a, 0x0119);
+        emit_sc(&mut a, 0x011A); // Timer_Start
 
         // Create 0-byte file \\fls0\SAV.DAT
         a.mov_l_lit(6, 0x0810_0840);
@@ -1947,6 +1951,8 @@ mod kani_proofs {
         rtc.cycle_acc = cycle_acc;
         rtc.rcr1 = kani::any();
         rtc.rcr2 = kani::any();
+        rtc.alarm_year = kani::any();
+        rtc.rcr3 = kani::any();
 
         // Tick with bounded cycles (<= 4096, matching Machine::step_cycles) at a valid CPU frequency
         // where at most 2 sub-second ticks occur in one step (avoids unbounded loop unwinding).

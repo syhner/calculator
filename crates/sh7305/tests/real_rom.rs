@@ -58,12 +58,17 @@ fn frame_cycles(m: &Machine) -> u32 {
     m.cpu_hz() / 60 // ~16.7 ms at live CPG clock (29.4912 MHz stock -> 491,520 cycles)
 }
 
-fn rom_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../roms/fx9860gii.rom")
-}
-
 fn load_real_rom() -> Option<Vec<u8>> {
-    std::fs::read(rom_path()).ok()
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../roms/fx9860gii.rom",
+        "../../fx-9860gii-02.09.0201.rom",
+    ] {
+        if let Ok(bytes) = std::fs::read(base.join(rel)) {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 fn render_ascii(m: &Machine) -> String {
@@ -887,9 +892,25 @@ fn flush_caches_for_savestate_baseline(m: &mut Machine) {
 
 #[test]
 fn real_rom_seeded_chaos_simulation() {
-    let Some(rom) = load_real_rom() else {
+    let Some(mut rom) = load_real_rom() else {
         return;
     };
+    // Strip our own fault-injection hardware test add-ins (PROBE.G1A / RPC.G1A) if present in
+    // the local ROM dump so chaos testing does not trip on their intentional EXPEVT=0x1A0 tests.
+    {
+        let mut prep = Machine::new();
+        prep.load_rom(&rom);
+        let mut stripped = false;
+        for f in prep.fls0_list().files {
+            if f.name.eq_ignore_ascii_case("PROBE.G1A") || f.name.eq_ignore_ascii_case("RPC.G1A") {
+                let _ = prep.fls0_delete_file(&f.name);
+                stripped = true;
+            }
+        }
+        if stripped {
+            rom = prep.export_flash().to_vec();
+        }
+    }
 
     let seeds: Vec<u64> = match std::env::var("SH7305_CHAOS_SEED") {
         Ok(val) => vec![val.parse().expect("SH7305_CHAOS_SEED must be a u64")],

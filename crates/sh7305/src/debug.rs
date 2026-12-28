@@ -162,9 +162,9 @@ pub fn casio_syscall_name(id: u32) -> Option<&'static str> {
         0x003B => Some("RTC_GetTicks"),
         0x003C => Some("RTC_HasElapsed_ms"),
         0x0118 => Some("Timer_Install"),
-        0x0119 => Some("Timer_Start"),
-        0x011A => Some("Timer_Stop"),
-        0x011B => Some("Timer_Deinstall"),
+        0x0119 => Some("Timer_Deinstall"),
+        0x011A => Some("Timer_Start"),
+        0x011B => Some("Timer_Stop"),
         0x0420 => Some("Sleep"),
         // Keyboard
         0x0247 => Some("Bkey_GetKeyWait"),
@@ -196,8 +196,8 @@ pub fn casio_syscall_name(id: u32) -> Option<&'static str> {
         0x042D => Some("Bfile_CloseFile_OS"),
         0x042E => Some("Bfile_GetMediaFree_OS"),
         0x042F => Some("Bfile_GetFileSize_OS"),
+        0x0431 => Some("Bfile_SeekFile_OS"),
         0x0432 => Some("Bfile_ReadFile_OS"),
-        0x0433 => Some("Bfile_SeekFile_OS"),
         0x0434 => Some("Bfile_CreateEntry_OS"),
         0x0435 => Some("Bfile_WriteFile_OS"),
         0x0438 => Some("Bfile_RenameEntry"),
@@ -211,9 +211,9 @@ pub fn casio_syscall_name(id: u32) -> Option<&'static str> {
         // Heap / Memory
         0x0ACC => Some("free"),
         0x0ACD => Some("malloc"),
-        0x0ACE => Some("realloc"),
         0x0E6B => Some("calloc"),
         0x0E6C => Some("memmove"),
+        0x0E6D => Some("realloc"),
         _ => None,
     }
 }
