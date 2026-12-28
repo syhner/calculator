@@ -8,6 +8,11 @@
  */
 
 import type { CapturedGifFrame } from "./gif";
+import type {
+  MacroPlaybackStatus,
+  RecordedKeyEvent,
+  ScheduledMacroEvent,
+} from "./macro-engine";
 import type { RewindEntryMeta, RewindStatus } from "./rewind";
 
 export type { RewindEntryMeta, RewindStatus } from "./rewind";
@@ -55,7 +60,8 @@ export type WorkerIncomingMessage =
 export type WorkerOutgoingMessage =
   | { readonly type: "reply"; readonly id: number; readonly ok: true; readonly result: unknown }
   | { readonly type: "reply"; readonly id: number; readonly ok: false; readonly error: string }
-  | { readonly type: "frame"; readonly frame: EmuFrameEvent };
+  | { readonly type: "frame"; readonly frame: EmuFrameEvent }
+  | { readonly type: "macroStatus"; readonly status: MacroPlaybackStatus };
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -66,6 +72,7 @@ export class EmuClient {
   private readonly worker: Worker;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly frameListeners = new Set<(frame: EmuFrameEvent) => void>();
+  private readonly macroStatusListeners = new Set<(status: MacroPlaybackStatus) => void>();
   private nextRpcId = 1;
   private _lastFrame: EmuFrameEvent | null = null;
   private disposed = false;
@@ -81,6 +88,13 @@ export class EmuClient {
         this._lastFrame = msg.frame;
         for (const listener of this.frameListeners) {
           listener(msg.frame);
+        }
+        return;
+      }
+
+      if (msg.type === "macroStatus") {
+        for (const listener of this.macroStatusListeners) {
+          listener(msg.status);
         }
         return;
       }
@@ -183,6 +197,34 @@ export class EmuClient {
     };
   }
 
+  onMacroStatus(listener: (status: MacroPlaybackStatus) => void): () => void {
+    this.macroStatusListeners.add(listener);
+    return () => {
+      this.macroStatusListeners.delete(listener);
+    };
+  }
+
+  macroStart(
+    events: ScheduledMacroEvent[],
+    totalSteps: number,
+    loop: boolean,
+    loopPauseCycles: number,
+  ): Promise<void> {
+    return this.call("macroStart", [events, totalSteps, loop, loopPauseCycles]);
+  }
+
+  macroStop(): Promise<void> {
+    return this.call("macroStop", []);
+  }
+
+  macroRecordStart(): Promise<void> {
+    return this.call("macroRecordStart", []);
+  }
+
+  macroRecordStop(): Promise<{ events: RecordedKeyEvent[]; cpuHz: number }> {
+    return this.call("macroRecordStop", []);
+  }
+
   // ---- Fire-and-forget hot input path ----
 
   setKey(row: number, col: number, pressed: boolean): void {
@@ -260,6 +302,7 @@ export class EmuClient {
     }
     this.pending.clear();
     this.frameListeners.clear();
+    this.macroStatusListeners.clear();
     this.worker.terminate();
   }
 

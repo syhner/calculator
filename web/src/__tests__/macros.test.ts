@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { ALL_KEYS } from "../keypad";
 import {
+  compileMacroEvents,
+  DEFAULT_CPU_HZ,
   DEFAULT_HOLD_GAP_MS,
   DEFAULT_TAP_GAP_MS,
   DEFAULT_TAP_HOLD_MS,
@@ -8,6 +10,8 @@ import {
   expandTypeText,
   formatMacroScript,
   MACRO_PRESETS,
+  MacroRunner,
+  msToCycles,
   parseMacroScript,
   resolveKeyToken,
   type MacroStep,
@@ -365,5 +369,96 @@ describe("eventsToMacroScript (macros.ts)", () => {
     // Generated script is always valid DSL
     const parsed = parseMacroScript(script);
     expect(parsed.errors).toEqual([]);
+  });
+
+  it("derives recorded wait/hold durations from exact emulator cycles when available", () => {
+    const hz = DEFAULT_CPU_HZ;
+    const events: RecordedKeyEvent[] = [
+      // Wall-clock timeMs is intentionally bogus (e.g. 4x speed), while cycles are exact!
+      { row: keyById("menu").row, col: keyById("menu").col, pressed: true, timeMs: 0, cycles: 1_000_000 },
+      {
+        row: keyById("menu").row,
+        col: keyById("menu").col,
+        pressed: false,
+        timeMs: 10,
+        cycles: 1_000_000 + msToCycles(80, hz),
+      },
+      {
+        row: keyById("up").row,
+        col: keyById("up").col,
+        pressed: true,
+        timeMs: 20,
+        cycles: 1_000_000 + msToCycles(380, hz),
+      },
+      {
+        row: keyById("up").row,
+        col: keyById("up").col,
+        pressed: false,
+        timeMs: 30,
+        cycles: 1_000_000 + msToCycles(880, hz),
+      },
+    ];
+
+    expect(eventsToMacroScript(events, hz)).toBe(["tap MENU", "wait 300ms", "hold UP 500ms"].join("\n"));
+  });
+});
+
+describe("cycle-stamped macro DSL & MacroRunner determinism", () => {
+  it("parses and round-trips explicit cycle durations (cyc / c / cycles)", () => {
+    const script = ["tap MENU 2000000cyc", "wait 500000c", "hold UP 10000000cycles"].join("\n");
+    const { steps, errors } = parseMacroScript(script);
+    expect(errors).toEqual([]);
+    expect(steps[0]).toMatchObject({ kind: "tap", key: keyById("menu"), holdCycles: 2_000_000 });
+    expect(steps[1]).toMatchObject({ kind: "wait", cycles: 500_000 });
+    expect(steps[2]).toMatchObject({ kind: "hold", key: keyById("up"), holdCycles: 10_000_000 });
+
+    const formatted = formatMacroScript(steps);
+    expect(formatted).toBe(["tap MENU 2000000cyc", "wait 500000cyc", "hold UP 10000000cyc"].join("\n"));
+    expect(parseMacroScript(formatted).steps).toEqual(steps);
+  });
+
+  it("fires every key event on the exact same CPU cycle regardless of frame chunk size or speed mode", () => {
+    const { steps, errors } = parseMacroScript(
+      ["tap MENU", "wait 250000cyc", "down SHIFT", "wait 50ms", "tap 7 100000cyc", "up SHIFT"].join("\n"),
+    );
+    expect(errors).toEqual([]);
+    const compiled = compileMacroEvents(steps, DEFAULT_CPU_HZ, 1);
+
+    const runWithBudgets = (budgets: number[]) => {
+      const runner = new MacroRunner(compiled, steps.length, false, 100_000);
+      let cycle = 0;
+      const log: string[] = [];
+      let i = 0;
+      while (!runner.isFinished()) {
+        const budget = budgets[i % budgets.length]!;
+        i++;
+        runner.advance(
+          budget,
+          (c) => {
+            cycle += c;
+            return c;
+          },
+          (row, col, pressed) => {
+            log.push(`@${cycle}:${pressed ? "D" : "U"}:${row},${col}`);
+          },
+          () => {
+            log.push(`@${cycle}:CLEAR`);
+          },
+        );
+      }
+      return log;
+    };
+
+    const at1x = runWithBudgets([491_520]); // 1x 60fps
+    const at2x = runWithBudgets([983_040]); // 2x
+    const at4x = runWithBudgets([1_966_080]); // 4x
+    const atMax = runWithBudgets([15_000_000]); // huge max-speed chunks
+    const jittery = runWithBudgets([1, 17, 4096, 123_456, 7, 999_999]);
+
+    expect(at1x.length).toBeGreaterThan(4);
+    expect(at2x).toEqual(at1x);
+    expect(at4x).toEqual(at1x);
+    expect(atMax).toEqual(at1x);
+    expect(jittery).toEqual(at1x);
   });
 });

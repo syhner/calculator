@@ -563,4 +563,66 @@ test.describe("SH7305 Calculator Web App E2E", () => {
 
     assertNoErrors();
   });
+
+  test("records and replays cycle-stamped keystroke macros inside the Web Worker", async ({
+    page,
+  }) => {
+    const assertNoErrors = attachErrorGuard(page);
+
+    await bootTestRom(page);
+
+    // Open Macros modal and start cycle-stamped recording in the worker
+    await page.locator("#btn-more").click();
+    await page.locator("#btn-macros").click();
+    const macrosModal = page.locator("#macros-modal");
+    await expect(macrosModal).toHaveAttribute("open", "");
+
+    await macrosModal.locator('[data-macro="record"]').click();
+    await expect(macrosModal).not.toHaveAttribute("open", "");
+    await expect(page.locator("#btn-macro-indicator")).toBeVisible();
+    await expect(page.locator("#macro-ind-label")).toHaveText("REC");
+
+    // Press and hold '7' briefly while worker records exact CPU cycle timestamps
+    await page.keyboard.down("7");
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 64, 40, 8, 1)).darkCount)
+      .toBeGreaterThanOrEqual(6);
+    await page.keyboard.up("7");
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 64, 40, 8, 1)).darkCount)
+      .toBe(0);
+
+    // Stop recording -> modal reopens with captured script referencing key 7
+    await page.locator("#btn-macro-indicator").click();
+    await expect(macrosModal).toHaveAttribute("open", "");
+    const editor = macrosModal.locator('[data-macro="editor"]');
+    await expect(editor).toHaveValue(/\b(tap|hold)\s+7\b/i);
+
+    // Replay an explicit cycle-stamped macro (F1 held for 15M CPU cycles ≈ 500ms at 29.5 MHz)
+    await editor.fill("hold F1 15000000cyc");
+    await macrosModal.locator('[data-macro="run"]').click();
+    await expect(page.locator("#btn-macro-indicator")).toBeVisible();
+    await expect(page.locator("#macro-ind-label")).toHaveText("PLAY");
+
+    // F1 (row 9, col 6) must light up LCD row 45, x=64..71 while the worker holds it
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 64, 45, 8, 1)).darkCount, {
+        message: "Expected worker-driven cycle-stamped macro to hold F1 on Test ROM LCD",
+      })
+      .toBeGreaterThanOrEqual(6);
+
+    // Once the 15M cycles elapse, playback stops automatically, progress reports Done, and F1 releases
+    await expect(macrosModal.locator('[data-macro="progress"]')).toHaveText("Done (1 / 1)");
+    await expect(page.locator("#btn-macro-indicator")).toBeHidden();
+    await expect
+      .poll(async () => (await readLcdRegionStats(page, 64, 45, 8, 1)).darkCount, {
+        message: "Expected F1 to release after cycle-stamped macro completes",
+      })
+      .toBe(0);
+
+    await macrosModal.locator('[data-macro="done"]').click();
+    await expect(macrosModal).not.toHaveAttribute("open", "");
+
+    assertNoErrors();
+  });
 });

@@ -504,8 +504,13 @@ async function main() {
   const macrosModal = new MacrosModal(
     macrosModalEl,
     {
-      setKey: (row, col, pressed) => emu.setKey(row, col, pressed),
-      clearKeys: () => emu.clearKeys(),
+      getCpuHz: () => emu.lastFrame?.cpuHz ?? 29_491_200,
+      startMacro: (events, totalSteps, loop, loopPauseCycles) =>
+        emu.macroStart(events, totalSteps, loop, loopPauseCycles),
+      stopMacro: () => emu.macroStop(),
+      startMacroRecording: () => emu.macroRecordStart(),
+      stopMacroRecording: () => emu.macroRecordStop(),
+      onMacroStatus: (listener) => emu.onMacroStatus(listener),
       showToast,
       onStateChange: ({ recording, playing }) => {
         macroRecording = recording;
@@ -771,7 +776,6 @@ async function main() {
     if (!wasHeld) {
       btn.classList.add("pressed");
       emu.setKey(k.row, k.col, true);
-      macrosModal.recordKey(k.row, k.col, true);
     }
     if (pointerType === "touch" && vibrateMs > 0 && typeof navigator.vibrate === "function") {
       navigator.vibrate(vibrateMs);
@@ -785,7 +789,6 @@ async function main() {
     if (!isKeyCurrentlyHeld(entry.key.id)) {
       entry.btn.classList.remove("pressed");
       emu.setKey(entry.key.row, entry.key.col, false);
-      macrosModal.recordKey(entry.key.row, entry.key.col, false);
     }
   };
 
@@ -980,7 +983,6 @@ async function main() {
       }
       activePcKeys.set(e.key, mapped);
       emu.setKey(mapped.row, mapped.col, true);
-      macrosModal.recordKey(mapped.row, mapped.col, true);
       keyButtons.get(mapped.id)?.classList.add("pressed");
     },
     { signal: ac.signal },
@@ -994,7 +996,6 @@ async function main() {
       activePcKeys.delete(e.key);
       if (!isKeyCurrentlyHeld(mapped.id)) {
         emu.setKey(mapped.row, mapped.col, false);
-        macrosModal.recordKey(mapped.row, mapped.col, false);
         keyButtons.get(mapped.id)?.classList.remove("pressed");
       }
     },
@@ -1004,19 +1005,6 @@ async function main() {
   window.addEventListener(
     "blur",
     () => {
-      const releasedIds = new Set<string>();
-      for (const k of activePcKeys.values()) {
-        if (!releasedIds.has(k.id)) {
-          releasedIds.add(k.id);
-          macrosModal.recordKey(k.row, k.col, false);
-        }
-      }
-      for (const p of activePointers.values()) {
-        if (!releasedIds.has(p.key.id)) {
-          releasedIds.add(p.key.id);
-          macrosModal.recordKey(p.key.row, p.key.col, false);
-        }
-      }
       emu.clearKeys();
       for (const btn of keyButtons.values()) btn.classList.remove("pressed");
       activePcKeys.clear();

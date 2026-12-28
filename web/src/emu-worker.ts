@@ -15,6 +15,12 @@ import initWasm, {
   rom_dumper_stub,
 } from "./wasm/calculator_wasm";
 import { encodeGif, type CapturedGifFrame } from "./gif";
+import {
+  MacroRunner,
+  type MacroPlaybackStatus,
+  type RecordedKeyEvent,
+  type ScheduledMacroEvent,
+} from "./macro-engine";
 import { DisplayChangeTracker, RewindBuffer } from "./rewind";
 import type {
   EmuFrameEvent,
@@ -52,6 +58,11 @@ let speedMode: SpeedMode = 1;
 let debugRunActive = false;
 let rewindEnabled = true;
 let rewindIntervalMs = DEFAULT_REWIND_INTERVAL_MS;
+let macroRunner: MacroRunner | null = null;
+let lastPostedMacroStep = -1;
+let lastPostedMacroIter = -1;
+let macroRecording = false;
+let recordedMacroEvents: RecordedKeyEvent[] = [];
 
 let loopTimer: ReturnType<typeof setTimeout> | null = null;
 let lastTickMs = 0;
@@ -250,7 +261,79 @@ function syncDisplayTracker(instance: Emulator): void {
   displayTracker.reset(instance.framebuffer());
 }
 
+function postMacroStatus(status: MacroPlaybackStatus): void {
+  workerSelf.postMessage({ type: "macroStatus", status });
+}
+
+function stopActiveMacro(instance: Emulator | null, done = false): void {
+  if (!macroRunner) return;
+  const st = macroRunner.status();
+  macroRunner = null;
+  lastPostedMacroStep = -1;
+  lastPostedMacroIter = -1;
+  if (instance) {
+    heldKeys.clear();
+    instance.clear_keys();
+  }
+  postMacroStatus({
+    playing: false,
+    stepIndex: st.stepIndex,
+    totalSteps: st.totalSteps,
+    iteration: st.iteration,
+    done,
+  });
+}
+
+function stepWithMacro(instance: Emulator, budgetCycles: number): string {
+  let stopReason = "";
+  const runSlice = (cycles: number): number => {
+    const before = instance.cycles();
+    if (debugRunActive) {
+      stopReason = instance.step_cycles_debug(cycles);
+      if (stopReason) {
+        paused = true;
+      }
+    } else {
+      instance.step_cycles(cycles);
+    }
+    return Math.max(0, instance.cycles() - before);
+  };
+
+  if (!macroRunner) {
+    runSlice(budgetCycles);
+    return stopReason;
+  }
+
+  macroRunner.advance(
+    budgetCycles,
+    runSlice,
+    (row, col, pressed) => handleSetKey(instance, row, col, pressed, false),
+    () => {
+      heldKeys.clear();
+      instance.clear_keys();
+    },
+    () => paused || stopReason !== "",
+  );
+
+  if (macroRunner.isFinished()) {
+    const st = macroRunner.status();
+    macroRunner = null;
+    lastPostedMacroStep = -1;
+    lastPostedMacroIter = -1;
+    postMacroStatus(st);
+  } else {
+    const st = macroRunner.status();
+    if (st.stepIndex !== lastPostedMacroStep || st.iteration !== lastPostedMacroIter) {
+      lastPostedMacroStep = st.stepIndex;
+      lastPostedMacroIter = st.iteration;
+      postMacroStatus(st);
+    }
+  }
+  return stopReason;
+}
+
 function resetRewindAfterLoad(instance: Emulator): void {
+  stopActiveMacro(instance, false);
   heldKeys.clear();
   rewindBuffer.clear();
   rewindBuffer.push(instance.export_state(), instance.cycles(), "init", Date.now(), true);
@@ -274,7 +357,40 @@ function maybePushDisplayRewind(instance: Emulator, lcdDirty: boolean, now: numb
   rewindBuffer.push(instance.export_state(), instance.cycles(), "display", Date.now(), false);
 }
 
-function handleSetKey(instance: Emulator, row: number, col: number, pressed: boolean): void {
+function handleClearKeys(instance: Emulator): void {
+  if (macroRecording && heldKeys.size > 0) {
+    const now = performance.now();
+    const cycles = instance.cycles();
+    for (const keyCode of heldKeys) {
+      recordedMacroEvents.push({
+        row: (keyCode >> 8) & 0xff,
+        col: keyCode & 0xff,
+        pressed: false,
+        timeMs: now,
+        cycles,
+      });
+    }
+  }
+  heldKeys.clear();
+  instance.clear_keys();
+}
+
+function handleSetKey(
+  instance: Emulator,
+  row: number,
+  col: number,
+  pressed: boolean,
+  recordable = true,
+): void {
+  if (recordable && macroRecording) {
+    recordedMacroEvents.push({
+      row,
+      col,
+      pressed,
+      timeMs: performance.now(),
+      cycles: instance.cycles(),
+    });
+  }
   const keyCode = ((row & 0xff) << 8) | (col & 0xff);
   const isKeyDown = pressed && !heldKeys.has(keyCode);
   if (isKeyDown && rewindEnabled) {
@@ -322,18 +438,13 @@ function runTick(): void {
   const keyHeld = heldKeys.size > 0;
   let stopReason = "";
 
-  if (speedMode === "max" && !keyHeld) {
+  if (speedMode === "max" && (!keyHeld || macroRunner !== null)) {
     const deadline = tickStart + MAX_SPEED_BUDGET_MS;
     const chunkCycles = Math.max(10_000, Math.round(instance.cpu_hz() / 60));
     do {
-      if (debugRunActive) {
-        stopReason = instance.step_cycles_debug(chunkCycles);
-        if (stopReason) {
-          paused = true;
-          break;
-        }
-      } else {
-        instance.step_cycles(chunkCycles);
+      stopReason = stepWithMacro(instance, chunkCycles);
+      if (stopReason) {
+        break;
       }
     } while (!paused && performance.now() < deadline);
 
@@ -360,17 +471,15 @@ function runTick(): void {
     return;
   }
 
-  const effectiveSpeed = speedMode === "max" ? 1 : keyHeld && speedMode > 2 ? 2 : speedMode;
+  const effectiveSpeed =
+    speedMode === "max"
+      ? 1
+      : keyHeld && macroRunner === null && speedMode > 2
+        ? 2
+        : speedMode;
   const cycles = Math.max(1, Math.round(instance.cpu_hz() * (dtMs / 1000) * effectiveSpeed));
 
-  if (debugRunActive) {
-    stopReason = instance.step_cycles_debug(cycles);
-    if (stopReason) {
-      paused = true;
-    }
-  } else {
-    instance.step_cycles(cycles);
-  }
+  stopReason = stepWithMacro(instance, cycles);
 
   const lcdDirty = collectPendingSignals(instance);
   const now = performance.now();
@@ -561,6 +670,40 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
     case "forceFrame": {
       postFrame(true);
       return undefined;
+    }
+    case "macroStart": {
+      const events = args[0] as ScheduledMacroEvent[];
+      const totalSteps = asNum(args[1]);
+      const loop = asBool(args[2]);
+      const loopPauseCycles = asNum(args[3]);
+      macroRecording = false;
+      recordedMacroEvents = [];
+      macroRunner = new MacroRunner(events, totalSteps, loop, loopPauseCycles);
+      lastPostedMacroStep = -1;
+      lastPostedMacroIter = -1;
+      if (paused) {
+        paused = false;
+        lastTickMs = performance.now();
+        ensureLoopRunning();
+      }
+      postMacroStatus(macroRunner.status());
+      return undefined;
+    }
+    case "macroStop": {
+      stopActiveMacro(instance, false);
+      return undefined;
+    }
+    case "macroRecordStart": {
+      stopActiveMacro(instance, false);
+      recordedMacroEvents = [];
+      macroRecording = true;
+      return undefined;
+    }
+    case "macroRecordStop": {
+      macroRecording = false;
+      const events = recordedMacroEvents;
+      recordedMacroEvents = [];
+      return { events, cpuHz: instance.cpu_hz() };
     }
 
     // ---- Emulator lifecycle & memory ----
@@ -829,8 +972,7 @@ async function dispatchRpc(method: string, args: readonly unknown[]): Promise<un
       return undefined;
     }
     case "clear_keys": {
-      heldKeys.clear();
-      instance.clear_keys();
+      handleClearKeys(instance);
       return undefined;
     }
     case "cpu_hz":
@@ -923,8 +1065,7 @@ workerSelf.onmessage = (ev: MessageEvent<WorkerIncomingMessage>) => {
     if (msg.type === "key") {
       handleSetKey(emu, msg.row, msg.col, msg.pressed);
     } else if (msg.type === "clearKeys") {
-      heldKeys.clear();
-      emu.clear_keys();
+      handleClearKeys(emu);
     }
     return;
   }
