@@ -322,14 +322,15 @@ impl Cpu {
             self.pc = fallthrough_pc;
         } else if arm_ready && (self.sr & SR_RC_MASK) != 0 {
             // SH4AL-DSP zero-overhead repeat loop end check (verified live on SH7305 silicon):
-            // - RE[0]==1 (0x8Aii/0x4n34/odd RE) or RF!=0: triggers at `RE & !1`
-            // - RE[0]==0 && RF==0: triggers at `RE - 2`
-            // - When RC > 1: decrements RC and branches back to RS
-            // - When RC == 1: falls through; for RE[0]==0 && RF>=2 clears RF only (leaving RC=1),
-            //   otherwise clears both RC and RF.
+            // - RE[0]==0 && RF==0: 1-insn repeat at `RE - 2` (re-executes `RE - 2`, then sets
+            //   `RS = RE = (RE - 2) | 1` and clears RC/RF on final iteration)
+            // - RE[0]==0 && RF>=2: triggers at `RE`; on final iteration clears RF, defers RC clear
+            //   by 1 instruction, and updates `RE = (RE + 2) | 1`
+            // - RE[0]==1 (0x8Aii/0x4n34/odd RE) or RF==1: triggers at `RE & !1`; clears RC/RF on end
             let rf = (self.sr & SR_RF_MASK) >> 2;
             let re_odd = (self.re & 1) != 0;
-            let end_pc = if !re_odd && rf == 0 {
+            let single_re_minus_2 = !re_odd && rf == 0;
+            let end_pc = if single_re_minus_2 {
                 self.re.wrapping_sub(2)
             } else {
                 self.re & !1
@@ -339,11 +340,17 @@ impl Cpu {
                 if rc > 1 {
                     let next_rc = rc - 1;
                     self.sr = (self.sr & !SR_RC_MASK) | (next_rc << 16);
-                    self.pc = self.rs;
+                    self.pc = if single_re_minus_2 { end_pc } else { self.rs };
                 } else {
                     if !re_odd && rf >= 2 {
                         self.sr &= !SR_RF_MASK;
+                        self.re = self.re.wrapping_add(2) | 1;
                         self.repeat_rc_clear_pending = true;
+                    } else if single_re_minus_2 {
+                        self.sr &= !(SR_RC_MASK | SR_RF_MASK);
+                        let end_odd = end_pc | 1;
+                        self.rs = end_odd;
+                        self.re = end_odd;
                     } else {
                         self.sr &= !(SR_RC_MASK | SR_RF_MASK);
                     }
@@ -1730,7 +1737,6 @@ impl Cpu {
                 }
                 let disp = (op & 0xFF) as u32;
                 self.rs = pc.wrapping_add(4).wrapping_add(disp * 2);
-                self.sr &= !SR_RF_MASK;
             }
             // BT/S disp (delayed)
             0xD => {
@@ -1755,7 +1761,6 @@ impl Cpu {
                 }
                 let disp = (op & 0xFF) as u32;
                 self.re = pc.wrapping_add(4).wrapping_add(disp * 2);
-                self.sr &= !SR_RF_MASK;
             }
             // BF/S disp (delayed)
             0xF => {
@@ -2410,6 +2415,41 @@ mod tests {
         assert_eq!(cpu.r[2], 6);
         assert_eq!(cpu.r[3] & (SR_RC_MASK | SR_RF_MASK), 1 << 16); // RE+2: RC=1, RF=0
         assert_eq!(cpu.r[4] & (SR_RC_MASK | SR_RF_MASK), 0); // RE+4: RC=0, RF=0
+        assert_eq!(cpu.re, (RESET_PC + 14) | 1); // RF>=2 completion sets RE = (RE + 2) | 1
+
+        // 4. Verified live on SH7305 silicon (`dsp-explore` A1 -> A2):
+        //    LDRS/LDRE preserve SR.RF, A1 leaves RE odd so A2's `SETRC #5` before `LDRS`/`LDRE`
+        //    sets RF=0, and RF=0 with even RE repeats only the single instruction at `RE - 2`
+        //    (setting RS = RE = (RE - 2) | 1 on completion, running the body prologue only once).
+        let base = RESET_PC + 18;
+        cpu.r[1] = 0;
+        cpu.r[2] = 0;
+        let ops: [u16; 9] = [
+            0x8205, // +0:  setrc #5 (RE is odd from A1 -> RF=0)
+            0x8C01, // +2:  ldrs +1 -> +8 (preserves RF=0)
+            0x8E03, // +4:  ldre +3 -> +14 (preserves RF=0)
+            0x0009, // +6:  nop
+            0x7107, // +8:  add #7, r1 (RS)
+            0x7201, // +10: add #1, r2
+            0x0009, // +12: nop (RE - 2: repeated 5 times!)
+            0x0009, // +14: nop (RE)
+            0x0009, // +16: sentinel
+        ];
+        for (i, &op) in ops.iter().enumerate() {
+            let off = 18 + i * 2;
+            bus.flash[off..off + 2].copy_from_slice(&op.to_be_bytes());
+        }
+        for _ in 0..32 {
+            if cpu.pc == base + 16 {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.r[1], 7);
+        assert_eq!(cpu.r[2], 1);
+        assert_eq!(cpu.sr & (SR_RC_MASK | SR_RF_MASK), 0);
+        assert_eq!(cpu.rs, (base + 12) | 1);
+        assert_eq!(cpu.re, (base + 12) | 1);
     }
 }
 

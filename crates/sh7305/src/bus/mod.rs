@@ -667,10 +667,14 @@ impl Bus {
                 is_write: false,
             });
         }
-        // Fast path for P1/P2/P4 or MMU disabled
+        // Verified live on physical SH7305 (SH-4A) silicon: P1 and P2 instruction fetches
+        // populate and hit the 4-entry ITLB with 512 MiB region entries (VPN=0x8000_0000 /
+        // 0xA000_0000, SZ=3, SH=1, C=1/0) and update MMUCR.LRUI even when MMUCR.AT == 0.
         let (paddr, cacheable) = if (0x8000_0000..0xA000_0000).contains(&vaddr) {
+            self.touch_itlb_region(0x8000_0000, true);
             (vaddr & 0x1FFF_FFFF, true)
         } else if (0xA000_0000..0xC000_0000).contains(&vaddr) {
+            self.touch_itlb_region(0xA000_0000, false);
             (vaddr & 0x1FFF_FFFF, false)
         } else if vaddr >= 0xE000_0000 {
             (vaddr, false)

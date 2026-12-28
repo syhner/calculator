@@ -138,13 +138,12 @@ impl Cache {
         Some(self.sets[set].data[way][off])
     }
 
-    /// Picks an invalid way if available, otherwise selects the LRU victim way.
+    /// Selects the replacement way purely via the 6-bit SH-4A LRU matrix.
+    /// Verified live on physical SH7305 silicon (`parity5`): hardware does not
+    /// scan for invalid ways before evicting the LRU way.
+    #[inline]
     fn pick_victim(&self, set: usize) -> usize {
-        let s = &self.sets[set];
-        if let Some(way) = (0..CACHE_WAYS).find(|&way| (s.meta[way] & BIT_VALID) == 0) {
-            return way;
-        }
-        s.lru_victim()
+        self.sets[set].lru_victim()
     }
 
     /// Reads 1, 2, or 4 bytes from cache, filling a line on miss (and writing back a dirty victim if needed).
@@ -396,17 +395,23 @@ mod tests {
         for k in 0..3u32 {
             cache.read_bytes(0x0FE0 + k * 0x2000, &mut buf, &mut mem);
         }
-        // Loading 0x8FE0 must evict LRU way 3 (0x6FE0), NOT way 0!
+        // Loading 0x8FE0 must evict the LRU line (0x6FE0 in way 0), keeping 0x0FE0, 0x2FE0, 0x4FE0!
         cache.read_bytes(0x8FE0, &mut buf, &mut mem);
         // Verify 19-bit ADDR_TAG_MASK metadata (bits 28..10 = 0x0C00..0x8C00 | V=1)
-        assert_eq!(cache.read_addr_array(0xF400_0FE0), 0x0000_0C01);
-        assert_eq!(cache.read_addr_array(0xF400_2FE0), 0x0000_2C01);
-        assert_eq!(cache.read_addr_array(0xF400_4FE0), 0x0000_4C01);
-        assert_eq!(cache.read_addr_array(0xF400_6FE0), 0x0000_8C01);
+        assert_eq!(cache.read_addr_array(0xF400_0FE0), 0x0000_8C01);
+        assert_eq!(cache.read_addr_array(0xF400_2FE0), 0x0000_4C01);
+        assert_eq!(cache.read_addr_array(0xF400_4FE0), 0x0000_2C01);
+        assert_eq!(cache.read_addr_array(0xF400_6FE0), 0x0000_0C01);
 
         // Invalidation clears V & U while preserving the 19-bit tag
         cache.invalidate_line(0x8FE0);
-        assert_eq!(cache.read_addr_array(0xF400_6FE0), 0x0000_8C00);
+        assert_eq!(cache.read_addr_array(0xF400_0FE0), 0x0000_8C00);
+
+        // Verified on SH7305 silicon: invalidating the MRU way (0x8FE0 in way 0) does NOT
+        // redirect the next miss away from the LRU valid way (0x0FE0 in way 3).
+        cache.read_bytes(0xAFE0, &mut buf, &mut mem);
+        assert_eq!(cache.read_addr_array(0xF400_0FE0), 0x0000_8C00);
+        assert_eq!(cache.read_addr_array(0xF400_6FE0), 0x0000_AC01);
 
         // I-Cache 0xF000 address array writes never store the dirty (U) bit
         let mut icache = Cache::new();

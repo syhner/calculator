@@ -118,7 +118,7 @@ impl CacheBusRef {
         Self {
             ram: vec![0; RAM_SIZE],
             sets: Default::default(),
-            lru: [[0, 1, 2, 3]; 2],
+            lru: [[3, 2, 1, 0]; 2],
             oce: true,
             wt: false,
         }
@@ -171,11 +171,7 @@ impl CacheBusRef {
             self.touch_lru(set, w);
             return w;
         }
-        let way = if let Some(empty) = self.sets[set].iter().position(|l| !l.valid) {
-            empty
-        } else {
-            self.lru[set][0]
-        };
+        let way = self.lru[set][0];
         if self.sets[set][way].valid && self.sets[set][way].dirty {
             let victim_paddr = self.sets[set][way].tag | ((set as u32) << 5);
             let data = self.sets[set][way].data;
@@ -295,7 +291,7 @@ impl CacheBusRef {
                 l.dirty = false;
             }
         }
-        self.lru = [[0, 1, 2, 3]; 2];
+        self.lru = [[3, 2, 1, 0]; 2];
     }
 }
 

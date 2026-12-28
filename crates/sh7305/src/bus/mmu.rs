@@ -240,6 +240,34 @@ impl Bus {
         Self::pick_itlb_lru_victim(self.mmucr >> 26)
     }
 
+    /// Looks up or installs a 512 MiB P1/P2 ITLB region entry and updates `MMUCR.LRUI`.
+    /// Verified live on SH7305 silicon (`0xF200_0x00`/`0xF300_0x00` & `lrui-itlb`):
+    /// P1 installs `addr=0x8000_0100, data=0x0000_019A`; P2 installs `addr=0xA000_0100, data=0x0000_0192`.
+    #[inline]
+    pub(super) fn touch_itlb_region(&mut self, region_vpn: u32, cacheable: bool) {
+        for i in 0..4 {
+            let e = &self.itlb[i];
+            if e.valid && e.vpn == region_vpn {
+                self.touch_itlb_lru(i);
+                return;
+            }
+        }
+        let victim = self.itlb_lru_victim();
+        self.itlb[victim] = TlbEntry {
+            vpn: region_vpn,
+            asid: 0,
+            valid: true,
+            shared: true,
+            ppn: 0,
+            size: 3,
+            dirty: false,
+            pr: 0,
+            c: cacheable,
+            wt: false,
+        };
+        self.touch_itlb_lru(victim);
+    }
+
     // ---- Memory-mapped ITLB / UTLB arrays (0xF200..0xF3FF, 0xF600..0xF7FF) ----
 
     pub(super) fn read_itlb_addr_array(&self, addr: u32) -> u32 {
@@ -561,6 +589,30 @@ mod tests {
                 is_write: false
             })
         );
+    }
+
+    #[test]
+    fn p1_and_p2_fetches_populate_itlb_and_update_lrui_even_when_at_is_zero() {
+        let mut bus = Bus::new();
+        bus.mmucr = 0; // AT = 0, LRUI = 0
+        bus.write16(0xA800_0000, 0x0009).unwrap();
+
+        // P2 fetch with LRUI=0 fills ITLB way 3 with P2 region entry (0xA000_0100 / 0x0000_0192)
+        assert_eq!(bus.fetch16(0xA800_0000).unwrap(), 0x0009);
+        assert_eq!(bus.read32(0xF200_0300).unwrap(), 0xA000_0100);
+        assert_eq!(bus.read32(0xF300_0300).unwrap(), 0x0000_0192);
+        assert_eq!(bus.mmucr >> 26, 0b00_1011);
+
+        // P1 fetch next fills ITLB way 2 (victim of 0b00_1011) with P1 region entry (0x8000_0100 / 0x0000_019A)
+        assert_eq!(bus.fetch16(0x8800_0000).unwrap(), 0x0009);
+        assert_eq!(bus.read32(0xF200_0200).unwrap(), 0x8000_0100);
+        assert_eq!(bus.read32(0xF300_0200).unwrap(), 0x0000_019A);
+        assert_eq!(bus.mmucr >> 26, 0b01_1110);
+
+        // Re-fetching from P2 hits way 3 without replacing way 2
+        assert_eq!(bus.fetch16(0xA800_0000).unwrap(), 0x0009);
+        assert_eq!(bus.read32(0xF200_0200).unwrap(), 0x8000_0100);
+        assert_eq!(bus.mmucr >> 26, 0b01_1111);
     }
 }
 

@@ -40,7 +40,7 @@ use probes::dsp::*;
 use probes::isa_sweep::*;
 use probes::mmu_mbt::*;
 use probes::periph::*;
-use probes::run_live_probe;
+use probes::{ProbeSpec, capture_silicon_fixtures, run_live_probe};
 use protocol::*;
 use rpc_g1a::build_rpc_g1a;
 use usb_client::UsbRpcClient;
@@ -506,6 +506,64 @@ fn main() {
                     process::exit(1);
                 }
             }
+        }
+        "capture-fixtures" => {
+            let out = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("crates/sh7305/tests/fixtures/silicon_probes.sh73fix");
+            let mut dsp_disabled = Asm::new();
+            dsp_disabled.emit(0xF800);
+            dsp_disabled.emit(0xB005);
+            dsp_disabled.rts();
+            dsp_disabled.nop();
+            let dsp_disabled_code = dsp_disabled.finish(0);
+
+            let make = |name: &'static str, flags: u32, (code, fields): (Vec<u8>, Vec<String>)| {
+                ProbeSpec {
+                    name,
+                    flags,
+                    code,
+                    fields,
+                }
+            };
+            let u = EXEC_FLAG_CATCH_EXC | EXEC_FLAG_UNCACHED;
+            let c = EXEC_FLAG_CATCH_EXC;
+            let specs = vec![
+                make("cmt-gpio", c, build_probe_cmt_gpio_wdt_scif()),
+                make("dsp", c, build_probe_dsp_basic()),
+                make("dsp-enc", c, build_probe_dsp_enc()),
+                ProbeSpec {
+                    name: "dsp-disabled",
+                    flags: c,
+                    code: dsp_disabled_code,
+                    fields: vec!["DUMMY".to_string()],
+                },
+                make("dsp-ops", c, build_probe_dsp_ops()),
+                make("dsp-ops2", c, build_probe_dsp_ops2()),
+                make("dsp-dual-mod", c, build_probe_dsp_dual_mod()),
+                make("dsp-regs", c, build_probe_dsp_regs()),
+                make("dsp-dsr", c, build_probe_dsp_dsr()),
+                make("dsp-edge", c, build_probe_dsp_edge()),
+                make("cache", u, build_probe_cache()),
+                make("wdt-scif-lcd", c, build_probe_wdt_scif_lcd()),
+                make("mmu-exc", u, build_probe_mmu_exc()),
+                make("dmac-periph", u, build_probe_dmac_periph()),
+                make("silicon-mbt", u, build_probe_silicon_mbt()),
+                make("sweep-decode-0", u, build_sweep_decode_0()),
+                make("sweep-decode-4-8", u, build_sweep_decode_4_8()),
+                make("sweep-decode-f", u, build_sweep_decode_f()),
+                make("sweep-slot", u, build_sweep_slot()),
+                make("sweep-user", u, build_sweep_user()),
+                make("sweep-edges", u, build_sweep_edges()),
+                make("mystery-ops", u, build_probe_mystery_ops()),
+                make("mystery-ops2", u, build_probe_mystery_ops2()),
+                make("repeat-re", u, build_probe_repeat_re()),
+                make("periph-deep", u, build_probe_periph_deep()),
+                make("parity3", u, build_probe_parity3()),
+                make("parity4", u, build_probe_parity4()),
+            ];
+            capture_silicon_fixtures(&specs, std::path::Path::new(out));
         }
         "fuzz" => {
             let mode = args.get(2).map(String::as_str).unwrap_or("cpu");
