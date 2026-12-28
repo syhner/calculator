@@ -1,5 +1,7 @@
 //! SH7305 (fx-9860GII SH-4A) hardware emulator core.
 
+#![forbid(unsafe_code)]
+
 pub mod asm;
 pub mod basic;
 pub mod bcd;
@@ -30,7 +32,7 @@ pub mod usb;
 pub mod usb_host;
 
 use bus::Bus;
-use cpu::Cpu;
+use cpu::{Cpu, SR_BL};
 use debug::DebugState;
 use etmu::ETMU_INT_EVENTS;
 use lcd::{LCD_HEIGHT, LCD_VISIBLE_COLS};
@@ -44,7 +46,6 @@ pub struct Machine {
     pub bus: Bus,
     pub rom_loaded: bool,
     pub using_test_rom: bool,
-    pub(crate) pphi_acc: u64,
     pub debug: DebugState,
     pub hle: Option<hle::HleRuntime>,
 }
@@ -62,7 +63,6 @@ impl Machine {
             bus: Bus::new(),
             rom_loaded: false,
             using_test_rom: false,
-            pphi_acc: 0,
             debug: DebugState::default(),
             hle: None,
         }
@@ -96,7 +96,6 @@ impl Machine {
         }
         self.cpu.reset();
         self.bus.reset_volatile();
-        self.pphi_acc = 0;
         self.debug.temp_breakpoint = None;
         self.debug.last_stop = debug::StopReason::None;
         self.debug.clear_trace();
@@ -129,6 +128,10 @@ impl Machine {
     }
 
     /// Runs approximately `budget` CPU cycles, servicing peripheral timers and interrupts.
+    ///
+    /// Batches pure CPU/memory instructions in chunks up to `CHUNK` cycles, flushing immediately
+    /// on any MMIO/DMAC access, `SR` change, or scheduled interrupt/HLE deadline so execution is
+    /// bit-for-bit identical to calling `step_instruction` repeatedly.
     pub fn step_cycles(&mut self, budget: u32) -> u32 {
         const CHUNK: u32 = 128;
         let mut done = 0u32;
@@ -150,23 +153,52 @@ impl Machine {
                 done += skip;
                 continue;
             }
-            let chunk_target = (budget - done).min(CHUNK);
+            let max_chunk = (budget - done).min(CHUNK);
+            let chunk_target = self.cycles_until_chunk_end(max_chunk);
             let mut chunk_done = 0u32;
             while chunk_done < chunk_target && !self.cpu.halted && !self.cpu.sleeping {
                 if has_hle && let Some(c) = self.hle_intercept_step() {
                     self.cpu.cycles += c as u64;
+                    self.bus.pending_periph_cycles += c;
                     chunk_done += c;
                     break;
                 }
-                chunk_done += self.cpu.step(&mut self.bus);
+                let prev_sr = self.cpu.sr;
+                self.bus.periph_sync_needed = false;
+                let c = self.cpu.step(&mut self.bus);
+                self.bus.pending_periph_cycles += c;
+                chunk_done += c;
+                if self.bus.periph_sync_needed || self.cpu.sr != prev_sr {
+                    break;
+                }
             }
-            self.tick_peripherals(chunk_done);
+            self.bus.flush_pending_peripherals();
+            self.cpu.check_interrupt(&mut self.bus);
             if has_hle {
                 self.hle_poll();
             }
             done += chunk_done;
         }
         done
+    }
+
+    /// Upper bound on cycles that can safely run in a single `step_cycles` chunk without missing
+    /// an unmasked hardware interrupt or HLE timer deadline.
+    fn cycles_until_chunk_end(&self, max_cycles: u32) -> u32 {
+        if max_cycles <= 1 {
+            return max_cycles;
+        }
+        if (self.cpu.sr & SR_BL) == 0 {
+            return self.cycles_until_sleep_wakeup(max_cycles);
+        }
+        // With SR.BL == 1 outside SLEEP, hardware interrupts are blocked until SR changes,
+        // so only HLE timer deadlines can interrupt a chunk.
+        if let Some(hle) = self.hle.as_ref()
+            && let Some(cyc) = hle.cycles_until_wakeup(self.cpu.cycles)
+        {
+            return (cyc.min(max_cycles as u128) as u32).clamp(1, max_cycles);
+        }
+        max_cycles
     }
 
     /// Computes the exact number of CPU cycles (clamped to `1..=max_cycles`) until the next
@@ -206,7 +238,7 @@ impl Machine {
                 0
             } else if pphi_hz > 0 {
                 (pphi_needed * (cpu_hz as u128))
-                    .saturating_sub(self.pphi_acc as u128)
+                    .saturating_sub(self.bus.pphi_acc as u128)
                     .div_ceil(pphi_hz as u128)
             } else {
                 best
@@ -263,69 +295,7 @@ impl Machine {
     }
 
     fn tick_peripherals(&mut self, cpu_cycles: u32) {
-        let cpu_hz = self.bus.cpg.cpu_hz();
-        let pphi_hz = self.bus.cpg.pphi_hz();
-
-        self.pphi_acc += (cpu_cycles as u64) * (pphi_hz as u64);
-        let pphi = (self.pphi_acc / (cpu_hz as u64)) as u32;
-        self.pphi_acc %= cpu_hz as u64;
-
-        if pphi > 0 {
-            let tmu_irqs = self.bus.tmu.tick(pphi, pphi_hz);
-            for (ch, &intevt) in TMU_INT_EVENTS.iter().enumerate() {
-                if (tmu_irqs & (1 << ch)) != 0 {
-                    self.bus.intc.raise(intevt);
-                } else {
-                    self.bus.intc.clear(intevt);
-                }
-            }
-            // Verified on real SH7305 silicon: MSTPCR0 bit 14 gates CMT clock (bit 21 does not gate TMU0)
-            if (self.bus.cpg.mstpcr0 & (1 << 14)) == 0 {
-                self.bus.cmt.tick(pphi);
-            }
-        }
-
-        let etmu_irqs = self.bus.etmu.tick(cpu_cycles, cpu_hz);
-        for (ch, &intevt) in ETMU_INT_EVENTS.iter().enumerate() {
-            if (etmu_irqs & (1 << ch)) != 0 {
-                self.bus.intc.raise(intevt);
-            } else {
-                self.bus.intc.clear(intevt);
-            }
-        }
-
-        self.bus.rtc.tick(cpu_cycles, cpu_hz);
-        if self.bus.rtc.is_alarm_irq_pending() {
-            self.bus.intc.raise(0xA80); // RTC alarm interrupt (ATI)
-        } else {
-            self.bus.intc.clear(0xA80);
-        }
-        if self.bus.rtc.is_periodic_irq_pending() {
-            self.bus.intc.raise(0xAA0); // RTC periodic interrupt (PRI)
-        } else {
-            self.bus.intc.clear(0xAA0);
-        }
-        if self.bus.rtc.is_carry_irq_pending() {
-            self.bus.intc.raise(0xAC0); // RTC carry interrupt (CUI)
-        } else {
-            self.bus.intc.clear(0xAC0);
-        }
-
-        self.bus.keysc.tick(cpu_cycles, cpu_hz);
-        if self.bus.keysc.is_irq_pending() {
-            self.bus.intc.raise(0xBE0); // KEYSC interrupt
-        } else {
-            self.bus.intc.clear(0xBE0);
-        }
-
-        self.bus.tick_wdt(cpu_cycles, cpu_hz);
-        self.bus.sync_scif_irq();
-        if self.bus.usb.is_irq_pending() {
-            self.bus.intc.raise(0xA20); // USB 2.0 Function interrupt
-        } else {
-            self.bus.intc.clear(0xA20);
-        }
-
+        self.bus.tick_peripherals(cpu_cycles);
         self.cpu.check_interrupt(&mut self.bus);
     }
 

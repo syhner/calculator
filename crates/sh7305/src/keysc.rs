@@ -117,13 +117,15 @@ impl Keysc {
         if (self.regs[0] & 0x8000) == 0 {
             return;
         }
-        // ~20 ms nominal scan interval (scales dynamically with CPU clock)
-        let interval_cycles = (cpu_hz / 50).max(1);
-        self.scan_acc = self.scan_acc.saturating_add(cpu_cycles);
-        if self.scan_acc >= interval_cycles {
-            self.scan_acc %= interval_cycles;
+        // UNPINNED: ~20 ms nominal scan interval (scales dynamically with CPU clock)
+        let interval_cycles = (cpu_hz / 50).max(1) as u64;
+        let total = (self.scan_acc as u64) + (cpu_cycles as u64);
+        if total >= interval_cycles {
+            self.scan_acc = (total % interval_cycles) as u32;
             self.regs[4] |= 0x0002;
             self.update_irq();
+        } else {
+            self.scan_acc = total as u32;
         }
     }
 
@@ -228,6 +230,7 @@ impl Keysc {
                 self.regs[idx - 6] = stored;
                 // KIUMODEREG (offset 0x10): writing 0x0800 while KIUCNTREG.EN (bit 15) is set
                 // initiates a forced key-matrix scan (polled via KIUINTREG bit 1 = 0x02).
+                // UNPINNED: 512-cycle forced-scan duration is approximate, not silicon-measured.
                 if offset == 0x10 && (stored & 0x0800) != 0 && (self.regs[0] & 0x8000) != 0 {
                     self.manual_scan_rem = 512;
                 }

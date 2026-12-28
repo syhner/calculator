@@ -25,10 +25,10 @@ pub const CRYSTAL_HZ: u64 = 32_768;
 /// Default fx-9860GII SH7305 stock CPU frequency: 29.4912 MHz.
 pub const DEFAULT_CPU_HZ: u32 = 29_491_200;
 
-/// Upper clamp bound for emulated CPU (`Iphi`) clock frequency.
+/// Upper clamp bound for emulated CPU (`Iphi`) clock frequency (UNPINNED: safety clamp, not a hardware limit).
 pub(crate) const MAX_CPU_HZ: u64 = 400_000_000;
 
-/// Upper clamp bound for emulated peripheral (`Pphi`) clock frequency.
+/// Upper clamp bound for emulated peripheral (`Pphi`) clock frequency (UNPINNED: safety clamp, not a hardware limit).
 pub(crate) const MAX_PPHI_HZ: u64 = 200_000_000;
 
 #[derive(Clone)]
@@ -116,7 +116,7 @@ impl Cpg {
             0xA415_0030 => self.mstpcr0,
             0xA415_0038 => self.mstpcr2,
             0xA415_0050 => self.fllfrq,
-            0xA415_0060 => 0, // LSTATS: bit 0 = 0 (frequency change complete)
+            0xA415_0060 => 0, // LSTATS: UNPINNED (instant lock; bit 0 = 0, transition delay not modelled)
             _ => self.extra.get(&addr).copied().unwrap_or(0),
         }
     }

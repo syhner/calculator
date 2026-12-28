@@ -23,7 +23,7 @@ use crate::lcd::{LCD_HEIGHT, LCD_RAM_COLS};
 use crate::rom_dumper::crc32_ieee;
 
 const MAGIC: &[u8; 8] = b"SH7305ST";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const MAX_WDT_ACC: u64 = MAX_CPU_HZ * 8192;
 const MAX_KEYSC_MANUAL_SCAN_REM: u32 = 512;
 const MAX_FLASH_WRITE_BUFFER: usize = 32;
@@ -93,6 +93,7 @@ fn validate_intc_masks(imr: &[u8; 13], intmsk00: u8) -> Result<(), &'static str>
 #[allow(clippy::too_many_arguments)]
 fn validate_rtc(
     r64cnt: u8,
+    sub256: u8,
     sec: u8,
     min: u8,
     hour: u8,
@@ -100,9 +101,11 @@ fn validate_rtc(
     day: u8,
     month: u8,
     year: u16,
+    rcr3: u8,
     cycle_acc: u64,
 ) -> Result<(), &'static str> {
     if r64cnt > 127
+        || r64cnt != (sub256 >> 1)
         || sec >= 60
         || min >= 60
         || hour >= 24
@@ -110,6 +113,7 @@ fn validate_rtc(
         || !(1..=31).contains(&day)
         || !(1..=12).contains(&month)
         || !(1900..=9999).contains(&year)
+        || (rcr3 & !0x80) != 0
         || cycle_acc >= MAX_CPU_HZ
     {
         return Err("invalid rtc state");
@@ -385,15 +389,19 @@ fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'st
             let has_deadline = r.bool()?;
             let deadline_val = r.u64()?;
             let return_pc = r.u32()?;
+            let deadline_cycle = if has_deadline {
+                Some(deadline_val)
+            } else {
+                if deadline_val != 0 {
+                    return Err("invalid hle option padding");
+                }
+                None
+            };
             HleWait::GetKeyWait {
                 code1_ptr,
                 code2_ptr,
                 wait_type,
-                deadline_cycle: if has_deadline {
-                    Some(deadline_val)
-                } else {
-                    None
-                },
+                deadline_cycle,
                 return_pc,
             }
         }
@@ -430,6 +438,9 @@ fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'st
         }
         Some(quit_cb_addr)
     } else {
+        if quit_cb_addr != 0 {
+            return Err("invalid hle option padding");
+        }
         None
     };
 
@@ -475,11 +486,16 @@ fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'st
         return Err("invalid hle open files count");
     }
     let mut open_files = BTreeMap::new();
+    let mut prev_file_handle: Option<i32> = None;
     for _ in 0..open_files_len {
         let handle = r.i32()?;
         if handle < 1 || handle >= next_file_handle {
             return Err("invalid hle file handle");
         }
+        if prev_file_handle.is_some_and(|p| handle <= p) {
+            return Err("unsorted or duplicate hle file handle");
+        }
+        prev_file_handle = Some(handle);
         let name = read_hle_string(r)?;
         let data_len = r.u32()? as usize;
         if data_len > HLE_MAX_OPEN_FILE_BYTES {
@@ -515,11 +531,16 @@ fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'st
         return Err("invalid hle find handles count");
     }
     let mut find_handles = BTreeMap::new();
+    let mut prev_find_handle: Option<i32> = None;
     for _ in 0..find_handles_len {
         let handle = r.i32()?;
         if handle < 1 || handle >= next_find_handle {
             return Err("invalid hle find handle");
         }
+        if prev_find_handle.is_some_and(|p| handle <= p) {
+            return Err("unsorted or duplicate hle find handle");
+        }
+        prev_find_handle = Some(handle);
         let entry_count = r.u16()? as usize;
         if entry_count > MAX_HLE_FIND_ENTRIES {
             return Err("invalid hle find entries count");
@@ -555,8 +576,14 @@ fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'st
         return Err("invalid hle empty files count");
     }
     let mut empty_files = BTreeSet::new();
+    let mut prev_empty: Option<String> = None;
     for _ in 0..empty_len {
-        empty_files.insert(read_hle_string(r)?);
+        let name = read_hle_string(r)?;
+        if prev_empty.as_ref().is_some_and(|p| name <= *p) {
+            return Err("unsorted or duplicate hle empty file");
+        }
+        prev_empty = Some(name.clone());
+        empty_files.insert(name);
     }
 
     let heap_len = r.u16()? as usize;
@@ -578,9 +605,14 @@ fn read_hle_runtime(r: &mut Reader<'_>, flash: &[u8]) -> Result<HleRuntime, &'st
         return Err("invalid hle unhandled syscalls count");
     }
     let mut unhandled_syscalls = BTreeMap::new();
+    let mut prev_unhandled: Option<u32> = None;
     for _ in 0..unhandled_len {
         let id = r.u32()?;
         let count = r.u32()?;
+        if prev_unhandled.is_some_and(|p| id <= p) {
+            return Err("unsorted or duplicate hle unhandled syscall");
+        }
+        prev_unhandled = Some(id);
         unhandled_syscalls.insert(id, count);
     }
     let syscall_count = r.u64()?;
@@ -767,7 +799,11 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
     fn bool(&mut self) -> Result<bool, &'static str> {
-        Ok(self.u8()? != 0)
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("invalid boolean byte"),
+        }
     }
     fn u16(&mut self) -> Result<u16, &'static str> {
         let b: [u8; 2] = self.take(2)?.try_into().unwrap();
@@ -793,7 +829,7 @@ impl Machine {
         let mut w = Writer::new();
         w.bytes(MAGIC);
         w.u32(VERSION);
-        w.u64(self.pphi_acc);
+        w.u64(self.bus.pphi_acc);
 
         // CPU
         for &r in &self.cpu.r {
@@ -1084,13 +1120,16 @@ impl Machine {
         w.u8(self.bus.dmac_te_read);
         write_flash_state(&mut w, &self.bus.flash_state);
 
-        // Optional clean-room HLE Casio OS runtime state (v7+)
+        // Optional clean-room HLE Casio OS runtime state (v7+) or OS ROM CRC32 (v9+)
         match self.hle.as_ref() {
             Some(hle) => {
                 w.bool(true);
                 write_hle_runtime(&mut w, hle);
             }
-            None => w.bool(false),
+            None => {
+                w.bool(false);
+                w.u32(self.bus.os_rom_crc());
+            }
         }
 
         w.0
@@ -1103,7 +1142,9 @@ impl Machine {
         validate_header(&mut r)?;
 
         let mut next = self.clone();
-        next.pphi_acc = r.u64()?;
+        next.bus.pphi_acc = r.u64()?;
+        next.bus.pending_periph_cycles = 0;
+        next.bus.periph_sync_needed = false;
 
         // CPU
         for reg in &mut next.cpu.r {
@@ -1142,13 +1183,23 @@ impl Machine {
         next.cpu.cycles = r.u64()?;
         next.cpu.ll_active = r.bool()?;
         let repeat_meta = r.u8()?;
-        next.cpu.repeat_arm_delay = repeat_meta & 0x7F;
+        let repeat_arm_delay = repeat_meta & 0x7F;
+        if repeat_arm_delay > 3 {
+            return Err("invalid cpu repeat arm delay");
+        }
+        next.cpu.repeat_arm_delay = repeat_arm_delay;
         next.cpu.repeat_rc_clear_pending = (repeat_meta & 0x80) != 0;
         let has_delay = r.bool()?;
         let delay_val = r.u32()?;
+        if !has_delay && delay_val != 0 {
+            return Err("invalid option padding");
+        }
         next.cpu.delayed_target = if has_delay { Some(delay_val) } else { None };
         let has_rte_sr = r.bool()?;
         let rte_sr_val = r.u32()?;
+        if !has_rte_sr && rte_sr_val != 0 {
+            return Err("invalid option padding");
+        }
         next.cpu.pending_rte_sr = if has_rte_sr { Some(rte_sr_val) } else { None };
         next.cpu.branch_pc = r.u32()?;
         next.cpu.last_illegal = None;
@@ -1215,9 +1266,14 @@ impl Machine {
             return Err("invalid gpio ctrl length");
         }
         let mut g_ctrl = BTreeMap::new();
+        let mut prev_k: Option<u32> = None;
         for _ in 0..ctrl_len {
             let k = r.u32()?;
             let v = r.u16()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             g_ctrl.insert(k, v);
         }
         next.bus.gpio.ctrl16 = g_ctrl;
@@ -1226,9 +1282,14 @@ impl Machine {
             return Err("invalid gpio out length");
         }
         let mut g_out = BTreeMap::new();
+        prev_k = None;
         for _ in 0..out_len {
             let k = r.u32()?;
             let v = r.u8()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             g_out.insert(k, v);
         }
         next.bus.gpio.out8 = g_out;
@@ -1237,9 +1298,14 @@ impl Machine {
             return Err("invalid gpio ext length");
         }
         let mut g_ext = BTreeMap::new();
+        prev_k = None;
         for _ in 0..ext_len {
             let k = r.u32()?;
             let v = r.u8()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             g_ext.insert(k, v);
         }
         next.bus.gpio.ext_in8 = g_ext;
@@ -1250,9 +1316,14 @@ impl Machine {
             return Err("invalid mmio map length");
         }
         let mut mmio = BTreeMap::new();
+        prev_k = None;
         for _ in 0..mmio_len {
             let k = r.u32()?;
             let v = r.u32()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             mmio.insert(k, v);
         }
         next.bus.mmio_fallback = mmio;
@@ -1267,7 +1338,9 @@ impl Machine {
         next.bus.lcd.display_on = r.bool()?;
         next.bus.lcd.start_line = r.u8()?;
         next.bus.lcd.regs.copy_from_slice(r.take(16)?);
-        let _ = r.u8()?; // reserved
+        if r.u8()? != 0 {
+            return Err("invalid lcd reserved byte");
+        }
         next.bus.lcd.contrast = r.u8()?;
         validate_lcd(
             next.bus.lcd.reg_sel,
@@ -1325,9 +1398,14 @@ impl Machine {
             return Err("invalid intc ipr length");
         }
         let mut ipr = BTreeMap::new();
+        prev_k = None;
         for _ in 0..ipr_len {
             let k = r.u32()?;
             let v = r.u16()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             ipr.insert(k, v);
         }
         next.bus.intc.ipr = ipr;
@@ -1340,9 +1418,14 @@ impl Machine {
             return Err("invalid intc ctrl length");
         }
         let mut ctrl = BTreeMap::new();
+        prev_k = None;
         for _ in 0..ctrl_len {
             let k = r.u32()?;
             let v = r.u32()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             ctrl.insert(k, v);
         }
         next.bus.intc.ctrl = ctrl;
@@ -1351,9 +1434,14 @@ impl Machine {
             return Err("invalid intc pending length");
         }
         let mut pending = BTreeMap::new();
+        prev_k = None;
         for _ in 0..pend_len {
             let k = r.u32()?;
             let v = r.u8()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             pending.insert(k, v);
         }
         next.bus.intc.pending = pending;
@@ -1377,10 +1465,11 @@ impl Machine {
         next.bus.rtc.alarm_year = r.u16()?;
         next.bus.rtc.rcr1 = r.u8()?;
         next.bus.rtc.rcr2 = r.u8()?;
-        next.bus.rtc.rcr3 = r.u8()? & 0x80;
+        next.bus.rtc.rcr3 = r.u8()?;
         next.bus.rtc.cycle_acc = r.u64()?;
         validate_rtc(
             next.bus.rtc.r64cnt,
+            next.bus.rtc.sub256,
             next.bus.rtc.sec,
             next.bus.rtc.min,
             next.bus.rtc.hour,
@@ -1388,6 +1477,7 @@ impl Machine {
             next.bus.rtc.day,
             next.bus.rtc.month,
             next.bus.rtc.year,
+            next.bus.rtc.rcr3,
             next.bus.rtc.cycle_acc,
         )?;
 
@@ -1411,9 +1501,14 @@ impl Machine {
             return Err("invalid cpg map length");
         }
         let mut cpg_extra = BTreeMap::new();
+        prev_k = None;
         for _ in 0..cpg_extra_len {
             let k = r.u32()?;
             let v = r.u32()?;
+            if prev_k.is_some_and(|p| k <= p) {
+                return Err("unsorted or duplicate map key");
+            }
+            prev_k = Some(k);
             cpg_extra.insert(k, v);
         }
         next.bus.cpg.extra = cpg_extra;
@@ -1421,7 +1516,7 @@ impl Machine {
         next.bus.wdt_csr = r.u8()?;
         next.bus.wdt_acc = r.u64()?;
         validate_timer_accs(
-            next.pphi_acc,
+            next.bus.pphi_acc,
             next.bus.etmu.cycle_acc,
             next.bus.wdt_acc,
             next.bus.tmu.tstr,
@@ -1490,12 +1585,16 @@ impl Machine {
         next.bus.dmac_te_read = r.u8()?;
         next.bus.flash_state = read_flash_state(&mut r)?;
 
-        // Optional clean-room HLE Casio OS runtime state (v7+)
+        // Optional clean-room HLE Casio OS runtime state (v7+) or OS ROM CRC32 (v9+)
         if r.bool()? {
             next.hle = Some(read_hle_runtime(&mut r, &next.bus.flash)?);
             next.rom_loaded = true;
             next.using_test_rom = false;
         } else {
+            let rom_crc = r.u32()?;
+            if rom_crc != next.bus.os_rom_crc() {
+                return Err("savestate does not match loaded ROM");
+            }
             next.hle = None;
         }
 
@@ -1644,6 +1743,28 @@ mod tests {
                 .is_err()
         );
         assert_eq!(dst.cpu.pc, 0x1234_5678);
+
+        // 5. Non-0/1 boolean byte is rejected (sleeping sits right after DSP regs at offset 220)
+        let mut bad_bool = valid_blob.clone();
+        bad_bool[220] = 2;
+        assert_eq!(dst.import_state(&bad_bool), Err("invalid boolean byte"));
+        assert_eq!(dst.cpu.pc, 0x1234_5678);
+
+        // 6. Mismatched ROM rejects savestate atomically
+        let mut other_rom = Machine::new();
+        other_rom.load_rom(&[0x00, 0x09, 0x00, 0x09]);
+        let before_pc = other_rom.cpu.pc;
+        assert_eq!(
+            other_rom.import_state(&valid_blob),
+            Err("savestate does not match loaded ROM")
+        );
+        assert_eq!(other_rom.cpu.pc, before_pc);
+
+        // 7. Valid savestate round-trips byte-for-byte
+        let mut rt = Machine::new();
+        rt.load_test_rom();
+        rt.import_state(&valid_blob).unwrap();
+        assert_eq!(rt.export_state(), valid_blob);
     }
 
     #[test]
@@ -1821,7 +1942,16 @@ mod kani_proofs {
                     let _ = r.u8();
                 }
                 1 => {
-                    let _ = r.bool();
+                    let prev_pos = r.pos;
+                    match r.bool() {
+                        Ok(b) => {
+                            assert!(prev_pos < len);
+                            assert_eq!(buf[prev_pos], u8::from(b));
+                        }
+                        Err(_) => {
+                            assert!(prev_pos >= len || buf[prev_pos] > 1);
+                        }
+                    }
                 }
                 2 => {
                     let _ = r.u16();
@@ -1932,9 +2062,14 @@ mod kani_proofs {
         let day: u8 = kani::any();
         let month: u8 = kani::any();
         let year: u16 = kani::any();
+        let rcr3: u8 = kani::any();
         let cycle_acc: u64 = kani::any();
 
-        if validate_rtc(r64cnt, sec, min, hour, weekday, day, month, year, cycle_acc).is_err() {
+        if validate_rtc(
+            r64cnt, sub256, sec, min, hour, weekday, day, month, year, rcr3, cycle_acc,
+        )
+        .is_err()
+        {
             return;
         }
 
@@ -1952,7 +2087,7 @@ mod kani_proofs {
         rtc.rcr1 = kani::any();
         rtc.rcr2 = kani::any();
         rtc.alarm_year = kani::any();
-        rtc.rcr3 = kani::any();
+        rtc.rcr3 = rcr3;
 
         // Tick with bounded cycles (<= 4096, matching Machine::step_cycles) at a valid CPU frequency
         // where at most 2 sub-second ticks occur in one step (avoids unbounded loop unwinding).

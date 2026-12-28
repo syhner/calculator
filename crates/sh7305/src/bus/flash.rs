@@ -1,5 +1,7 @@
 //! AMD/Spansion S29GL032N NOR Flash command state machine (`0x0000_0000..0x0040_0000`).
 
+use crate::fls0::FLS0_START;
+
 use super::Bus;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +142,9 @@ impl Bus {
             self.flash[off] = bytes[0];
             self.flash[off + 1] = bytes[1];
             self.flash_dirty_sectors |= 1u64 << ((off >> 16) & 63);
+            if off < FLS0_START {
+                self.os_rom_crc = None;
+            }
             if failed {
                 // Spansion S29GL: DQ7 = !written_bit7, DQ5 = 1 (Exceeded Timing Limits)
                 Some((!value & 0x0080) | 0x0020)
@@ -152,6 +157,9 @@ impl Bus {
             let failed = (!existing & v) != 0;
             self.flash[off] = existing & v;
             self.flash_dirty_sectors |= 1u64 << ((off >> 16) & 63);
+            if off < FLS0_START {
+                self.os_rom_crc = None;
+            }
             if failed {
                 Some(((!v & 0x80) | 0x20) as u16)
             } else {
@@ -168,6 +176,9 @@ impl Bus {
         if sector < self.flash.len() {
             self.flash[sector..end].fill(0xFF);
             self.flash_dirty_sectors |= 1u64 << ((sector >> 16) & 63);
+            if sector < FLS0_START {
+                self.os_rom_crc = None;
+            }
         }
     }
 

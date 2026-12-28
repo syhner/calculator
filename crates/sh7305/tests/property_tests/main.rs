@@ -6,6 +6,7 @@ pub(crate) const SR_ALLOWED_MASK: u32 = 0x7FFF_1FF3 | SR_RF_MASK;
 
 mod cpg;
 mod cpu_dsp;
+mod determinism;
 mod icache;
 mod rtc;
 mod savestate;

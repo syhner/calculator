@@ -34,6 +34,8 @@ impl Bus {
     }
 
     pub(super) fn read8_mmio(&mut self, addr: u32) -> u8 {
+        self.flush_pending_peripherals();
+        self.periph_sync_needed = true;
         match addr {
             // Unimplemented SH-3 PFC/port space (`0xA400_0000..=0xA400_01FF`): RAZ/WI on SH7305
             // (probed at `0xA400_0114` by `gint` / dual-target add-ins to distinguish SH3 vs SH4).
@@ -107,6 +109,8 @@ impl Bus {
     }
 
     pub(super) fn read16_mmio(&mut self, addr: u32) -> u16 {
+        self.flush_pending_peripherals();
+        self.periph_sync_needed = true;
         match addr {
             0xA400_0000..=0xA400_01FF => 0,
             0xA405_0100..=0xA405_01FF => self.gpio.read16(addr),
@@ -177,6 +181,8 @@ impl Bus {
     }
 
     pub(super) fn read32_mmio(&mut self, addr: u32) -> u32 {
+        self.flush_pending_peripherals();
+        self.periph_sync_needed = true;
         match addr {
             0xA400_0000..=0xA400_01FF => 0,
             0xA405_0100..=0xA405_01FF => {
@@ -217,7 +223,7 @@ impl Bus {
     }
 
     /// SH7305 ADC (`0xA461_0080..0xA461_009F`): `ADDRA..ADDRD` (+0x80..+0x86) and `ADCSR` (+0x88).
-    /// Populates the selected channel with a healthy battery level (`0xFFC0`) on conversion start (`ADST`).
+    /// UNPINNED: conversion completes immediately with synthetic full-battery reading (`0xFFC0`).
     fn read16_adc(&self, addr: u32) -> u16 {
         let aligned = addr & !3;
         let word = self.mmio_fallback.get(&aligned).copied().unwrap_or(0);
@@ -501,6 +507,8 @@ impl Bus {
     }
 
     pub(super) fn write8_mmio(&mut self, addr: u32, value: u8) {
+        self.flush_pending_peripherals();
+        self.periph_sync_needed = true;
         match addr {
             0xA400_0000..=0xA400_01FF => {}
             0xA405_0100..=0xA405_01FF => self.gpio.write8(addr, value),
@@ -575,6 +583,8 @@ impl Bus {
     }
 
     pub(super) fn write16_mmio(&mut self, addr: u32, value: u16) {
+        self.flush_pending_peripherals();
+        self.periph_sync_needed = true;
         match addr {
             0xA400_0000..=0xA400_01FF => {}
             0xA405_0100..=0xA405_01FF => self.gpio.write16(addr, value),
@@ -665,6 +675,8 @@ impl Bus {
     }
 
     pub(super) fn write32_mmio(&mut self, addr: u32, value: u32) {
+        self.flush_pending_peripherals();
+        self.periph_sync_needed = true;
         match addr {
             0xA400_0000..=0xA400_01FF => {}
             0xA405_0100..=0xA405_01FF => {

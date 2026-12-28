@@ -11,14 +11,16 @@ use crate::bcd::Bcd;
 use crate::cache::{CACHE_LINE_BYTES, Cache, CacheMem};
 use crate::cmt::Cmt;
 use crate::cpg::Cpg;
-use crate::etmu::Etmu;
+use crate::etmu::{ETMU_INT_EVENTS, Etmu};
+use crate::fls0::FLS0_START;
 use crate::gpio::Gpio;
 use crate::intc::Intc;
 use crate::keysc::Keysc;
 use crate::lcd::Lcd;
+use crate::rom_dumper::crc32_ieee;
 use crate::rtc::Rtc;
 use crate::scif::Scif;
-use crate::tmu::Tmu;
+use crate::tmu::{TMU_INT_EVENTS, Tmu};
 use crate::usb::Usb;
 
 pub(crate) use flash::FlashState;
@@ -196,11 +198,22 @@ pub struct Bus {
     /// Extra bus wait-state cycles accumulated during the current CPU instruction
     /// (calibrated from real fx-9860GII SH7305 silicon benchmarks).
     pub wait_cycles: u32,
+    /// Fractional accumulator converting CPU cycles (`Iphi`) to peripheral cycles (`Pphi`).
+    pub(crate) pphi_acc: u64,
+    /// Unflushed CPU cycles accumulated during a batched `step_cycles` chunk; flushed
+    /// automatically before any MMIO access so batched and single-step execution stay identical.
+    pub(crate) pending_periph_cycles: u32,
+    /// Set whenever an instruction touches a peripheral MMIO or DMAC register so `step_cycles`
+    /// flushes and checks interrupts immediately after that instruction.
+    pub(crate) periph_sync_needed: bool,
 
     // NOR flash command state machine (AMD/Spansion S29GL032N)
     pub(crate) flash_state: FlashState,
     /// Bitmask of 64 KiB flash sectors modified since last `load_rom` / `take_flash_dirty`.
     pub flash_dirty_sectors: u64,
+    /// Cached CRC32 of the immutable OS ROM region (`flash[..FLS0_START]`) for O(1) savestate matching.
+    /// `None` if flash below `FLS0_START` was mutated and needs recomputing on next savestate check.
+    pub(crate) os_rom_crc: Option<u32>,
 
     // Scratchpad for unimplemented MMIO registers (CPG, BSC, PFC, USB, etc.)
     pub(crate) mmio_fallback: BTreeMap<u32, u32>,
@@ -224,8 +237,9 @@ impl Default for Bus {
 
 impl Bus {
     pub fn new() -> Self {
+        let flash = vec![0xFF; FLASH_SIZE];
         let mut bus = Self {
-            flash: vec![0xFF; FLASH_SIZE],
+            flash,
             ram: vec![0; RAM_SIZE],
             xram: vec![0; XRAM_SIZE],
             yram: vec![0; YRAM_SIZE],
@@ -273,8 +287,12 @@ impl Bus {
             icache: Cache::new(),
             privileged: true,
             wait_cycles: 0,
+            pphi_acc: 0,
+            pending_periph_cycles: 0,
+            periph_sync_needed: false,
             flash_state: FlashState::ReadArray,
             flash_dirty_sectors: 0,
+            os_rom_crc: None,
             mmio_fallback: BTreeMap::new(),
             mmio_log: VecDeque::with_capacity(128),
             debug_pc: 0,
@@ -344,6 +362,9 @@ impl Bus {
         self.icache.reset();
         self.privileged = true;
         self.wait_cycles = 0;
+        self.pphi_acc = 0;
+        self.pending_periph_cycles = 0;
+        self.periph_sync_needed = false;
         self.flash_state = FlashState::ReadArray;
         self.init_mmio_defaults();
         self.mmio_log.clear();
@@ -356,6 +377,88 @@ impl Bus {
         self.flash[..len].copy_from_slice(&data[..len]);
         self.flash_state = FlashState::ReadArray;
         self.flash_dirty_sectors = 0;
+        self.os_rom_crc = Some(crc32_ieee(&self.flash[..FLS0_START]));
+    }
+
+    pub(crate) fn os_rom_crc(&self) -> u32 {
+        self.os_rom_crc
+            .unwrap_or_else(|| crc32_ieee(&self.flash[..FLS0_START]))
+    }
+
+    /// Advances all clocked peripherals by `cpu_cycles` and syncs their IRQ lines into `INTC`.
+    pub(crate) fn tick_peripherals(&mut self, cpu_cycles: u32) {
+        let cpu_hz = self.cpg.cpu_hz();
+        let pphi_hz = self.cpg.pphi_hz();
+
+        self.pphi_acc += (cpu_cycles as u64) * (pphi_hz as u64);
+        let pphi = (self.pphi_acc / (cpu_hz as u64)) as u32;
+        self.pphi_acc %= cpu_hz as u64;
+
+        if pphi > 0 {
+            let tmu_irqs = self.tmu.tick(pphi, pphi_hz);
+            for (ch, &intevt) in TMU_INT_EVENTS.iter().enumerate() {
+                if (tmu_irqs & (1 << ch)) != 0 {
+                    self.intc.raise(intevt);
+                } else {
+                    self.intc.clear(intevt);
+                }
+            }
+            // Verified on real SH7305 silicon: MSTPCR0 bit 14 gates CMT clock (bit 21 does not gate TMU0)
+            if (self.cpg.mstpcr0 & (1 << 14)) == 0 {
+                self.cmt.tick(pphi);
+            }
+        }
+
+        let etmu_irqs = self.etmu.tick(cpu_cycles, cpu_hz);
+        for (ch, &intevt) in ETMU_INT_EVENTS.iter().enumerate() {
+            if (etmu_irqs & (1 << ch)) != 0 {
+                self.intc.raise(intevt);
+            } else {
+                self.intc.clear(intevt);
+            }
+        }
+
+        self.rtc.tick(cpu_cycles, cpu_hz);
+        if self.rtc.is_alarm_irq_pending() {
+            self.intc.raise(0xA80); // RTC alarm interrupt (ATI)
+        } else {
+            self.intc.clear(0xA80);
+        }
+        if self.rtc.is_periodic_irq_pending() {
+            self.intc.raise(0xAA0); // RTC periodic interrupt (PRI)
+        } else {
+            self.intc.clear(0xAA0);
+        }
+        if self.rtc.is_carry_irq_pending() {
+            self.intc.raise(0xAC0); // RTC carry interrupt (CUI)
+        } else {
+            self.intc.clear(0xAC0);
+        }
+
+        self.keysc.tick(cpu_cycles, cpu_hz);
+        if self.keysc.is_irq_pending() {
+            self.intc.raise(0xBE0); // KEYSC interrupt
+        } else {
+            self.intc.clear(0xBE0);
+        }
+
+        self.tick_wdt(cpu_cycles, cpu_hz);
+        self.sync_scif_irq();
+        if self.usb.is_irq_pending() {
+            self.intc.raise(0xA20); // USB 2.0 Function interrupt
+        } else {
+            self.intc.clear(0xA20);
+        }
+    }
+
+    /// Flushes any deferred cycles from a batched `step_cycles` chunk before a peripheral access.
+    #[inline]
+    pub(crate) fn flush_pending_peripherals(&mut self) {
+        let pending = self.pending_periph_cycles;
+        if pending != 0 {
+            self.pending_periph_cycles = 0;
+            self.tick_peripherals(pending);
+        }
     }
 
     pub fn take_flash_dirty(&mut self) -> u64 {
@@ -530,6 +633,7 @@ impl Bus {
 
     /// Adds uncached P2 (`0xA000_0000..0xBFFF_FFFF`) bus wait-state cycles calibrated
     /// against physical fx-9860GII SH7305 silicon (BSC CS0/CS2/MMIO timings).
+    /// UNPINNED: exact cycle counts per access width are benchmark averages, not cycle-exact BSC timings.
     #[inline]
     fn add_p2_wait_states(&mut self, vaddr: u32, is_32bit: bool) {
         if (0xA000_0000..0xC000_0000).contains(&vaddr) {
@@ -964,6 +1068,8 @@ impl Bus {
             return self.read16_mmio(p2);
         }
         if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            self.flush_pending_peripherals();
+            self.periph_sync_needed = true;
             if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
                 return 0;
             }
@@ -1049,6 +1155,8 @@ impl Bus {
             return self.ocache.read_data_array(addr);
         }
         if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            self.flush_pending_peripherals();
+            self.periph_sync_needed = true;
             if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
                 return 0;
             }
@@ -1159,6 +1267,8 @@ impl Bus {
             return;
         }
         if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            self.flush_pending_peripherals();
+            self.periph_sync_needed = true;
             if (self.cpg.mstpcr0 & (1 << 21)) != 0 {
                 return;
             }
@@ -1210,6 +1320,8 @@ impl Bus {
             return;
         }
         if (0xFE00_8000..0xFE00_8100).contains(&addr) {
+            self.flush_pending_peripherals();
+            self.periph_sync_needed = true;
             if (self.cpg.mstpcr0 & (1 << 21)) == 0 {
                 self.write32_dmac(addr, value);
             }

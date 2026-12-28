@@ -371,7 +371,7 @@ impl Machine {
         // Reset CPU & volatile peripherals cleanly
         self.cpu.reset();
         self.bus.reset_volatile();
-        self.pphi_acc = 0;
+        self.bus.pphi_acc = 0;
         self.debug.temp_breakpoint = None;
         self.debug.last_stop = crate::debug::StopReason::None;
         self.debug.clear_trace();
@@ -442,14 +442,17 @@ impl Machine {
         }
         match self.cpu.pc {
             CASIO_SYSCALL_DISPATCH => {
+                self.bus.flush_pending_peripherals();
                 self.hle_dispatch_syscall();
                 Some(16)
             }
             HLE_TIMER_RETURN_PC => {
+                self.bus.flush_pending_peripherals();
                 self.hle_finish_timer_callback();
                 Some(4)
             }
             HLE_EXIT_PC => {
+                self.bus.flush_pending_peripherals();
                 self.hle_flush_vram_to_lcd();
                 if let Some(hle) = self.hle.as_mut() {
                     hle.exited = true;

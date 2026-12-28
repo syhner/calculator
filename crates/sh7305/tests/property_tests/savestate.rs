@@ -122,6 +122,12 @@ proptest! {
                 prop_assert_eq!(after_blob, before_blob, "Failed import_state mutated target machine");
             }
             Ok(()) => {
+                // Canonical round-trip invariant: any accepted savestate must re-export identically
+                prop_assert_eq!(
+                    dst.export_state(),
+                    mutated,
+                    "Accepted savestate must round-trip canonically"
+                );
                 // Post-import safety invariant: any accepted savestate must step, render, and re-export without panicking
                 let _ = dst.cpu_hz();
                 let mut fb = [0u8; 1024];
@@ -227,6 +233,11 @@ proptest! {
                 );
             }
             Ok(()) => {
+                prop_assert_eq!(
+                    dst.export_state(),
+                    mutated,
+                    "Accepted HLE savestate must round-trip canonically"
+                );
                 let _ = dst.cpu_hz();
                 let mut fb = [0u8; 1024];
                 dst.copy_framebuffer(&mut fb);

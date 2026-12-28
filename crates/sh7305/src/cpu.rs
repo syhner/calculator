@@ -257,6 +257,7 @@ impl Cpu {
         }
 
         let current_pc = self.pc;
+        let entry_sr = self.sr;
         bus.debug_pc = current_pc;
         let in_delay_slot = self.delayed_target.is_some();
         let rc_clear_armed = self.repeat_rc_clear_pending;
@@ -304,6 +305,7 @@ impl Cpu {
 
         let fallthrough_pc = current_pc.wrapping_add(step_len);
         // Advance PC (+1 extra cycle for taken branches)
+        // UNPINNED: per-instruction cycle cost (1 base + 1 branch + wait states) is approximate, not full SH-4A pipeline timing.
         let mut cycles = 1 + bus.wait_cycles;
         bus.wait_cycles = 0;
         let arm_ready = self.repeat_arm_delay == 0;
@@ -363,6 +365,16 @@ impl Cpu {
         let _ = next_pc;
 
         self.cycles += cycles as u64;
+        // If this instruction unblocked interrupts (cleared SR.BL or lowered SR.IMASK),
+        // flush any deferred cycles from prior instructions in a `step_cycles` chunk first
+        // so interrupt priority matches single-instruction stepping exactly.
+        if bus.pending_periph_cycles != 0
+            && self.delayed_target.is_none()
+            && (self.sr & SR_BL) == 0
+            && ((entry_sr & SR_BL) != 0 || self.imask() < (((entry_sr >> 4) & 0xF) as u8))
+        {
+            bus.flush_pending_peripherals();
+        }
         // Service any already-pending unmasked interrupt immediately (e.g. right after LDC SR / RTE clears SR.BL)
         if !bus.intc.pending.is_empty() && self.delayed_target.is_none() && (self.sr & SR_BL) == 0 {
             self.check_interrupt(bus);
