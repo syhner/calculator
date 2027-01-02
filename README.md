@@ -23,14 +23,14 @@ No proprietary ROMs, fonts, or assets are included. Out of the box you can run b
 ```bash
 nix develop
 cargo test --workspace
-cd web && npm ci && npm run dev
+cd web && pnpm install --frozen-lockfile && pnpm run dev
 ```
 
 Additional checks:
 
 ```bash
 cargo kani -p sh7305 --lib --output-format=terse --jobs 4
-cd web && npm test && npm run build && npm run test:e2e
+cd web && pnpm test && pnpm run build && pnpm run test:e2e
 ```
 
 Real-ROM integration tests use a gitignored `roms/fx9860gii.rom` and skip automatically if absent.

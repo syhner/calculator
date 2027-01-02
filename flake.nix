@@ -267,6 +267,7 @@ PYEOF
               pkgs.wasm-bindgen-cli
               pkgs.binaryen
               pkgs.nodejs_22
+              pkgs.pnpm
               pkgs.python3
               pkgs.pkg-config
               pkgs.libusb1
